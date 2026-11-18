@@ -84,11 +84,16 @@ def test_lowestpath_uses_fragment_energy_for_hom_sci(output_directory, monkeypat
             return 0, -1
         return 1, l3energies[job]
 
+    def energy_reader(jobs, job, *args, **kwargs):
+        if kwargs.get('with_l3'):
+            return (*energies[job], l3_energy(job, None))
+        return energies[job]
+
     captured = {}
     monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
     monkeypatch.setattr(pes, 'ensure_current_run', lambda *args: None)
     monkeypatch.setattr(pes, 'validate_theory_restart', lambda *args: None)
-    monkeypatch.setattr(pes, 'get_energy', lambda jobs, job, *args, **kwargs: energies[job])
+    monkeypatch.setattr(pes, 'get_energy', energy_reader)
     monkeypatch.setattr(pes, 'get_zpe', lambda well, job, *args: energies[job][1])
     monkeypatch.setattr(pes, 'get_l3energy', l3_energy)
     monkeypatch.setattr(pes, 'copy_from_kinbot', lambda *args: None)

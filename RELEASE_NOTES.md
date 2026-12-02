@@ -200,6 +200,13 @@ still load on restart, including unexpected connections. Earlier association
 minima are reclassified without repeating their optimizations; newly eligible
 L1 orientations are appended without renumbering completed poses.
 
+For two separated products, the existing MESS abstraction program receives a
+PST barrier with its threshold at the higher separated endpoint E + ZPE.
+Product pairs and covalent adducts divide the same approximate capture flux.
+Larger product sets remain in the network, with an explicit warning that their
+rates cannot yet be written by the two-fragment rate exporter. These changes
+apply only to bimolecular searches; ordinary molecular searches are unchanged.
+
 Association restarts use the existing scientific theory record. Matching
 records permit CPU/GPU, executable and resource changes while preserving
 method/model/grid checks and completed worker inputs. Older association

@@ -743,6 +743,123 @@ class TestBimol(unittest.TestCase):
         self.assertIsInstance(result, BimolecularIRCResult)
         self.assertFalse(result.product_matches_expected)
 
+    def test_abstraction_rotor_bypasses_transferred_hydrogen(self):
+        atom = ['C', 'O', 'O', 'H', 'H', 'H',
+                'C', 'O', 'H', 'H', 'H', 'H']
+        geom = np.array([
+            [3.4893204, .6036982, -.4948179],
+            [3.1696910, -.6841238, .0100114],
+            [2.2738556, -.5269153, 1.0593594],
+            [4.2394292, .4348445, -1.2661997],
+            [3.9002077, 1.2307904, .2975766],
+            [2.6070159, 1.0776537, -.9300171],
+            [.0254758, -.5559212, -.0919514],
+            [-.1666782, .6737621, -.6835423],
+            [1.1902319, -.5706644, .5402898],
+            [.1591444, -1.3220532, -.8503892],
+            [-.6882728, -.8151854, .6908030],
+            [-.4462984, 1.3115785, -.0191018],
+        ])
+        reactant_bonds = [
+            (0, 1), (1, 2), (0, 3), (0, 4), (0, 5),
+            (6, 7), (6, 8), (6, 9), (6, 10), (7, 11),
+        ]
+
+        def point(name, bonds, wellorts=0):
+            species = StationaryPoint(
+                name, 0, 2, atom=atom, geom=geom, wellorts=wellorts)
+            matrix = np.zeros((len(atom), len(atom)), dtype=int)
+            for first, second in bonds:
+                matrix[first, second] = matrix[second, first] = 1
+            species.bond = matrix
+            species.bond01 = matrix.copy()
+            species.bonds = [matrix.copy()]
+            species.characterize(bond_mx=matrix)
+            return species
+
+        reactant = point('reactant', reactant_bonds)
+        product = point(
+            'product',
+            [bond for bond in reactant_bonds if bond != (7, 11)]
+            + [(2, 11)])
+        reaction = Abstraction(
+            reactant, None, {'scan_step': 20}, [2, 11, 7], 'test')
+        reaction.irc_reactant = reactant
+        reaction.irc_prod = product
+        reaction.ts = point('ts', reactant_bonds + [(2, 11)], wellorts=1)
+
+        rotor = reaction.prepare_hir_rotors()
+
+        self.assertEqual(rotor, [6, 7, 2, 1])
+        self.assertTrue(all(11 not in item for item in reaction.ts.dihed))
+        _, _, _, order = zmatrix.make_zmat_from_cart(
+            reaction.ts, reaction.ts.dihed.index(rotor), geom, 0)
+        self.assertEqual(sorted(order), list(range(len(atom))))
+
+    def test_methane_abstraction_rotor_uses_another_hydrogen(self):
+        reactant = combined(self.hydroxyl, self.methane)
+        product = copy.deepcopy(reactant)
+        product.bond[2, 3] = product.bond[3, 2] = 0
+        product.bond[0, 3] = product.bond[3, 0] = 1
+        product.bond01 = (product.bond > 0).astype(int)
+        product.bonds = [product.bond.copy()]
+        product.characterize(bond_mx=product.bond)
+        reaction = Abstraction(
+            reactant, None, {'scan_step': 20}, [0, 3, 2], 'test')
+        reaction.irc_reactant = reactant
+        reaction.irc_prod = product
+        reaction.ts = copy.deepcopy(reactant)
+        bimol.update_ts_topology_from_irc(reaction)
+
+        rotor = reaction.prepare_hir_rotors()
+
+        self.assertEqual(rotor[1:3], [2, 0])
+        self.assertEqual(reaction.ts.atom[rotor[0]], 'H')
+        self.assertEqual(reaction.ts.atom[rotor[3]], 'H')
+        self.assertNotEqual(rotor[0], 3)
+        self.assertNotIn(3, rotor)
+
+    def test_terminal_transferred_hydrogen_preserves_rotor_axis(self):
+        atom = ['H', 'C', 'O', 'H', 'H', 'H', 'H']
+        geom = np.array([
+            [1.1835208457, -1.9348098265, 1.2141312249],
+            [-.1311901453, -.6527442162, -.1266704555],
+            [.0478598973, .6695002198, .2355193476],
+            [.5991135594, -1.4151544987, .6269793071],
+            [.1867250011, -.9039052140, -1.1396078245],
+            [-1.1487191912, -.9610381242, .0923166505],
+            [.9109040165, .9707515896, -.0637243247],
+        ])
+
+        def point(name, bonds):
+            species = StationaryPoint(
+                name, 0, 2, atom=atom, geom=geom, wellorts=1)
+            matrix = np.zeros((len(atom), len(atom)), dtype=int)
+            for first, second in bonds:
+                matrix[first, second] = matrix[second, first] = 1
+            species.bond = matrix
+            species.bond01 = matrix.copy()
+            species.bonds = [matrix.copy()]
+            species.characterize(bond_mx=matrix)
+            return species
+
+        methanol = [(1, 2), (1, 3), (1, 4), (1, 5), (2, 6)]
+        reactant = point('reactant', methanol)
+        product = point('product', [bond for bond in methanol
+                                    if bond != (1, 3)] + [(0, 3)])
+        reaction = Abstraction(
+            reactant, None, {'scan_step': 20}, [0, 3, 1], 'test')
+        reaction.irc_reactant = reactant
+        reaction.irc_prod = product
+        reaction.ts = point('ts', methanol + [(0, 3)])
+
+        rotor = reaction.prepare_hir_rotors()
+
+        self.assertEqual(rotor[1:3], [1, 2])
+        self.assertIn(rotor[0], [4, 5])
+        self.assertEqual(rotor[3], 6)
+        self.assertNotIn(3, rotor)
+
     def test_stereotopic_hydrogen_classes_are_refined_selectively(self):
         ethanol = StationaryPoint('ethanol', 0, 1, smiles='CCO')
         ethanol.characterize()

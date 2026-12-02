@@ -11,6 +11,15 @@ from kinbot.stereo_identity import UnsupportedStereochemistry
 def counting_view(species):
     """Evaluate current MC arrays without changing selection or writing files."""
     view = copy.copy(species)
+    if hasattr(view, 'bimol_reactant_only'):
+        # Working refinements can discover other products. Rate contributions
+        # must be classified against the endpoints of the completed IRC.
+        view.bimol_reactant_only = False
+    if species.natom == 1:
+        # Atomic fragments have no vibrational conformers. The optimizer can
+        # leave a [None] frequency entry under the global MC option.
+        view.conformer_representation = 'selected conformer'
+        return view
     if getattr(view, 'conformer_representation', None) == 'MC-RRHO':
         try:
             indices = getattr(view, 'conformer_index', [])
@@ -178,7 +187,8 @@ def optical_counting(species, hir, tolerance=OPTICAL_RMSD_TOLERANCE, energy_tole
     return data
 
 
-def site_counting(degeneracy, members, relations, stereopath_id, *, conflict=False):
+def site_counting(degeneracy, members, relations, stereopath_id, *, conflict=False,
+                  site_tuples=None):
     """Convert labelled replicas of ONE declared unlabelled contribution.
 
     This is not a test of physical path or conformer completeness. Rotational,
@@ -190,6 +200,8 @@ def site_counting(degeneracy, members, relations, stereopath_id, *, conflict=Fal
                   'convention': 'canonical unlabelled stationary-state partition functions',
                   'additional_site_multiplier': None, 'labelled_replica_normalization': None}}
     conversion = result['unlabelled_model_conversion']
+    if site_tuples is not None:
+        result['site_tuples'] = site_tuples
     if conflict:
         conversion['reason'] = 'endpoint, energy or site-class observations conflict'
     elif (not isinstance(stereopath_id, str) or not stereopath_id
@@ -204,12 +216,32 @@ def site_counting(degeneracy, members, relations, stereopath_id, *, conflict=Fal
               or any(not isinstance(i, (int, np.integer)) or isinstance(i, (bool, np.bool_))
                      or i < 0 for i in atoms)
               or len(atoms) != len(set(atoms)) for atoms in members.values())
-          or int(np.prod([len(atoms) for atoms in members.values()])) != degeneracy
+          or (site_tuples is None and
+              int(np.prod([len(atoms) for atoms in members.values()])) != degeneracy)
           or any(not isinstance(r, str) or r not in {'homotopic', 'enantiotopic', 'diastereotopic', 'singleton'}
                  for r in relations.values())):
         conversion['reason'] = 'site-class members, relations and degeneracy disagree'
+    elif site_tuples is not None and not _valid_site_tuples(site_tuples, members, degeneracy):
+        conversion['reason'] = 'joint reacting-atom selections and degeneracy disagree'
     else:
         conversion.update(status='defined_for_declared_unlabelled_model',
             additional_site_multiplier=1., labelled_replica_normalization=1. / degeneracy,
             reason='No additional raw site factor. The 1/d conversion only splits this same canonical contribution into labelled replicas; it does not equate independent TS basins.')
     return result
+
+
+def _valid_site_tuples(tuples, members, degeneracy):
+    """Count actual joint selections when roles cannot vary independently."""
+    if not isinstance(tuples, (list, tuple)) or not tuples:
+        return False
+    for item in tuples:
+        if not isinstance(item, dict) or set(item) != set(members):
+            return False
+        if any(not isinstance(atom, (int, np.integer))
+               or isinstance(atom, (bool, np.bool_)) or atom not in members[role]
+               for role, atom in item.items()):
+            return False
+    unique = {tuple(sorted(item.items())) for item in tuples}
+    return (len(unique) == len(tuples) == degeneracy and
+            all({item[role] for item in tuples} == set(atoms)
+                for role, atoms in members.items()))

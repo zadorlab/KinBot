@@ -1,6 +1,371 @@
 # Unreleased
 
+Unimolecular `r32_cycloaddition` opens neutral singlet five-membered
+rings containing a candidate N, O or divalent S centre. KinBot stretches
+the two single bonds separating a three-atom 1,3-dipole from a two-atom
+pi system and follows the saddle in both directions. Symmetry-equivalent
+cuts use one search. Different cuts of the same ring can produce different
+molecules, for example ozone + ethene or formaldehyde + carbonyl oxide
+from ethene primary ozonide. Isotope-resolved rates and loss of bare
+O₂, S₂ or SO are outside this family.
+
+Bimolecular cycloadditions enumerate mapped cyclic products and use L1
+reverse-reaction searches. Diels–Alder enumeration includes heteroatoms and
+alkyne dienophiles; reverse four- and three-membered-ring searches reuse the
+existing reaction classes. New five-membered-ring searches cover gas-phase
+1,3-dipoles, including ozone and carbonyl oxides, and cheletropic SO2
+addition. Reacting faces, regioisomers and distinct product configurations
+are enumerated without a separate product-geometry limit; the
+`bimol_adduct_conformers` input option has been removed. When
+`conformer_search` is off, one geometry per product configuration proceeds
+to L1 optimization and reverse search. When it is on, the existing ring and
+torsional conformer searches also run on each product. Each mapped reverse
+reaction starts from the single L1 structure selected by KinBot's ordinary
+conformer search, which can retain the original optimized product.
+This also applies to reverse beta scission for radical pi-bond additions.
+For a retro-Diels–Alder search from a flexible cyclohexene, KinBot folds a
+copy of the selected ring toward a boat before stretching the two breaking
+bonds. KinBot tries up to three MMFF94 folds and keeps those that preserve
+all bonds and stereochemistry. The fold with the smallest heavy-atom RMS
+displacement supplies one L1 opening search. If none passes, the search
+uses the original geometry.
+This applies both when the input is the ring and when KinBot builds the
+ring from the diene and dienophile. The optimized well supplies its energy
+and frequencies.
+Equivalent minima use one reverse search for
+the same bond cut, while different product configurations remain distinct.
+If a bimolecular reverse scan reaches its last point without selecting a
+saddle guess, KinBot releases the constraints and tries one L1 saddle
+optimization. KinBot uses the last geometry when the final energy rises or
+stays level and the preceding geometry when it falls.
+The final IRC assigns the actual connection. Once the IRC confirms the
+expected ring, KinBot compares its L1 energy plus ZPE with the minima
+already optimized for that product configuration. The selected ring
+supplies its geometry and vibrations together. With conformer sampling on,
+the prepared ring participates in the ordinary conformer comparison.
+For addition from achiral reactants to two enantiomers with a single
+TS conformer per pathway, MESS uses the lower valid entrance saddle and
+its reflection. Unexpected reactions remain in the network. No PST
+fallback is applied to these cycloaddition families.
+
+Before using an optimized addition product for reverse beta scission,
+KinBot checks its bonds, specified stereochemistry, and number of
+vibrational modes. It rejects a recorded optimization failure or an
+imaginary frequency whose magnitude exceeds `imagfreq_threshold` (cm⁻¹).
+
+A completed addition IRC can reuse the previously optimized L1 minimum for
+the same product if repeating that optimization fails the frequency check.
+For reactants equivalent to their mirror images, a measured entrance to a
+product also covers its mirror when deciding whether to add a PST estimate.
+A failed force calculation leaves the corresponding search incomplete.
+
+FairChem now loads the L1 model once for the twelve constrained beta-scission
+steps of a reverse radical-addition search. KinBot applies the same constraints
+and still optimizes the final saddle and follows its IRC separately. If Sella raises an error during a constrained reverse search,
+the FairChem worker marks the step failed even if a trajectory frame
+was already saved.
+
+Bimolecular product preparation and unconstrained minimum optimizations use
+small, reproducible coordinate displacements before optimization to avoid
+remaining at unstable planar or linear structures. This includes the separate
+minimum optimization after an IRC; the IRC itself, frequency checks and
+ordinary unimolecular calculations are unchanged.
+
+When a completed calculation record identifies changed connectivity or a
+failed minimum-frequency check, the proposed cycloadduct's original cyclic
+geometry can still start the constrained reverse search. The output
+distinguishes that guess from an optimized minimum. A worker error without
+those diagnostics stops that product attempt. The saddle and its IRC must
+pass the ordinary checks before the reaction is exported.
+
+Bimolecular reverse scans retain their assigned L1 method instead of the
+older unimolecular scan-method override. Bimolecular summaries and PES plots
+also use the reactant-pair reference rather than a unimolecular MP2 reference
+for these reaction names. Ordinary unimolecular scans and references are
+unchanged.
+
+Bimolecular MESS export rounds each bound-well energy to two decimals in
+kcal/mol before applying `correct_submerged`. Corrected transition states
+therefore cannot fall below their connected wells because of different
+rounding. Saved calculation energies and ordinary unimolecular output are
+unchanged.
+
+
 Each KinBot and PES run starts its log with the KinBot and RDKit versions.
+
+With `multi_conf_tst: 1`, KinBot now handles an isolated atom such as H
+without looking for vibrational conformers. The atom has optical weight one
+and retains its electronic spin multiplicity.
+
+## 1,1-H2 loss from singly charged cations
+
+KinBot can remove two H atoms bonded to the same carbon, optimize the two
+products and estimate a phase-space theory (PST) rate. Select
+`h2_elim_barrierless` explicitly or through `families: ["all"]`. To turn it
+off, use `skip_families`. As for homolytic scission, the dissociation energy
+must fall below `barrier_threshold + hom_sci_threshold_add` in kcal/mol.
+
+KinBot compares product charge and spin assignments compatible with the parent
+and selects the lowest sum of electronic energy and ZPE. A fragment can
+rearrange during optimization. If one state fails or breaks into several
+fragments, the summary names the affected calculation and KinBot continues
+with the remaining states. Multiply charged parents require a comparison
+that includes charges on both fragments, so this family skips those parents.
+An optimized saddle connecting the same species takes precedence over the
+PST estimate. Assigning a PST rate alone does not establish a barrierless path.
+
+For a positive ion and neutral singlet H2, capture uses ion-induced-dipole
+attraction. With separation R and ion charge q, the potential is -C4/R^4,
+where C4 = 5.437*q^2/2 in atomic units and 5.437 is the fixed static
+polarizability of neutral H2 in bohr cubed. Other pairs retain -0.6/R^6. For
+H2+ plus a neutral molecule KinBot warns about the approximate potential.
+The potential omits H2 quadrupole and rotational-state effects. MESS output
+containing H2 permits a 0.5-A atom separation unless the input sets a limit,
+including when H2 forms through a saddle.
+
+All phase-space theory barriers now use MESS's `TSTLevel EJ`, which conserves
+energy and angular momentum. KinBot gives each fragment the same rotational
+symmetry number and optical weight on the capture surface as in its separated
+partition function, including each conformer in a multi-conformer calculation.
+For two identical fragments, exchanging their positions counts the same pair
+twice. KinBot divides the capture state count by two in that case. These changes
+also affect homolytic scission and dissociation of van der Waals complexes.
+Bimolecular PST capture uses the same divisor for identical reactants.
+For A + A, the association-event rate is k[A]² and the loss of A is
+2k[A]². A localized saddle uses its own symmetry number. With complexes
+omitted, the exchange divisor applies to the selected outer PST surface.
+KinBot also exports saddle pathways with identical separated fragments.
+For ethane dissociating to two methyl radicals the divisor is now 72
+(6 × 6 × 2), compared with 1 previously. Before reusing a PES calculation
+that includes an older phase-space barrier, rerun KinBot in the indicated
+well directory to regenerate its MESS files from the saved calculations.
+
+Only isolated doublet H2+ receives a 1.3-A bond-assignment cutoff. UMA molecular
+task minima use a 1.058-A bond and a 2321.7-cm^-1 stretch; energy plus ZPE is
+referenced to neutral H2 from the same UMA model plus its measured 15.42593-eV
+ionization energy. Gaussian/ORCA energies and larger UMA systems are unchanged.
+Old H2 results that could be uncorrected UMA H2+ require fresh calculations.
+The check uses saved model and charge/spin information, even if a local
+checkpoint was moved or deleted. Corrected results, verified neutral H2 and
+recorded non-UMA results remain reusable. Complete selected-conformer records
+now preserve charge, spin, Hessian and correction data for every calculator.
+The first restart can write a complete selected-conformer record using the
+original calculation. For neutral H2, KinBot can also recover the spin from
+the original calculation name. FairChem well and conformer workers record the
+model family and electronic state. Atomic-energy failures produce an error
+record that the driver can read.
+
+With `rotor_scan: 1`, KinBot and MESS use the selected diatomic calculation's
+single harmonic stretch. Earlier Gaussian runs could project a checkpoint
+Hessian onto coordinates in a different orientation and report an erroneous
+H2 or OH frequency. Before using `pes ... no-kinbot` on those calculations,
+rerun the affected KinBot wells from their saved Gaussian results to rewrite
+the fragment data, including wells with only saddle-point exits.
+For isolated gas-phase H+ (one H nucleus, charge +1, multiplicity 1), KinBot
+uses zero electronic energy, zero ZPE and no vibrational frequencies at every
+gas-phase electronic structure level, including the FairChem OMol models.
+A proton calculation needs no worker. H atoms, hydride ions and molecular
+ions such as H2+ retain their own electronic energies. Older FairChem workers
+assigned zero to H− when its filename matched H+. If KinBot detects that
+value for a hydride, recalculate it in a fresh directory. During PES
+postprocessing, an older selected conformer can take its charge and spin from
+the original calculation or the well input. PES uses the exact gas-phase
+proton energy and stops if it cannot distinguish H+ from H−.
+
+If a submitted PBS or Slurm refinement leaves the queue without writing a
+result, KinBot allows 60 seconds for the worker's files to appear. After a
+successful queue check confirms the job is gone, KinBot reports the failed
+refinement and can finish the other reactions. Bimolecular search workers
+also require a successful queue listing before their 60-second wait starts
+and again before KinBot reports a missing result. If PBS or Slurm cannot
+list its jobs, KinBot keeps waiting and can still read a completed result.
+
+## C-H-C bridges in positive ions
+
+Keep both carbon contacts of a bridging H in positive-ion wells while
+assigning ordinary bond orders with H attached to one carbon at a time.
+Geometric and valence checks distinguish these bridges from ordinary C-H
+bonds and longer secondary contacts. Bridges across rings and between
+fragments are supported; their C-H-C triangles are excluded from ring
+puckering and free-rotor searches. External symmetry uses proper rotations
+of the full bridged geometry. Transition states retain only bridges confirmed
+at both endpoints.
+
+PES creates the worker directory from the input structure. If the initial
+optimization changes the connectivity, KinBot stops and identifies the
+calculation containing the optimized coordinates. To search from that
+structure, supply those coordinates in a fresh directory. A saved run from
+before bridge recognition can have a different species identity; use a
+fresh directory when KinBot reports this mismatch.
+
+H₂ loss involving the bridging H retains its electron pair in the remaining
+C–C bond. KinBot skips H migrations to a carbon that already holds that
+bridging H and reports homolytic cuts that would leave the ion connected.
+CH₅⁺ has a different three-centre interaction between one carbon and two
+hydrogens. Its reaction pathways are outside the scope of the C–H–C rule.
+
+## Homolytic-scission energy references
+
+PES now calculates homolytic-scission thresholds from product energies
+relative to the molecule that started the PES search. Previously, PES
+converted a summary value already in kcal/mol a second time and failed to
+include the energy difference between the reacting molecule and that starting
+molecule. This affected reaction filtering and path selection; retained MESS
+PST energies were calculated separately. Summaries and PES also use the
+corresponding reactant and product energies when L3 results are available.
+
+## Addition search sequence and assumed capture
+
+With `bimol_addition_search: "auto"`, optimize enumerated products and try
+ordinary L1 beta scission first. For missing configured products, run the
+bounded forward force search. Keep unexpected saddles and continue looking
+for missing products. If neither search establishes an entrance saddle,
+assign PST only when the exact intended product remains a stable minimum
+through ordinary conformer, rotor and optional L2 preparation.
+
+Warn in the log, summary, saved network and MESS input that this final capture
+connection is assumed. A failed saddle search does not establish a barrierless
+surface. An actual entrance saddle or independently found association takes
+precedence; a saddle rejected later by energy or product processing is not
+replaced by this assumption. `"scission"` and `"force"` retain their individual
+search behavior. No GSM package or GSM execution path is included.
+
+## PES searches after association
+
+`pes` accepts the two-fragment bimolecular input and preserves each fragment's
+charge and multiplicity, together with the total multiplicity, in its initial
+worker. Writing initial and kept inputs preserves collision-energy units.
+Accepted association products and stable products receiving the warned
+PST fallback now enter the existing PES job list, just like molecular products
+of calculated reactions. All distinct configured products are eligible; repeated
+discoveries of the same product start one search. A file lock on the existing
+job list prevents concurrent bimolecular and molecular workers from adding
+duplicates, including ordinary PES searches.
+
+Each molecular input keeps the assigned theory profiles, selected product
+geometry, charge, multiplicity and stereochemical reference. Its search limit
+is the preceding search's limit minus the product's energy plus ZPE relative
+to the preceding reactants; the initial bimolecular reference is the sum of
+the isolated reactant energies plus ZPE. Ordinary product dispatch retains its
+existing starting-geometry choice, energy calculation and I/O retry behavior.
+
+The initial bimolecular network and MESS calculation remain in the reactant-pair
+directory. Subsequent molecular reactions use ordinary PES processing, including
+its existing separation of disconnected MESS networks. Capture and subsequent
+molecular rates are separate calculations. Bimolecular PES workers use the same
+Python environment and KinBot source as their controller. `no-kinbot` reads
+prepared association children from the saved network, retaining the original
+stereochemical reference even when the selected geometry is its mirror; it
+warns about missing child inputs and does not start new KinBot searches.
+MESS execution follows the current `me` and `run_me` settings. Before
+writing the network, PES checks the reaction summary for each selected
+molecular search. If the adduct has a well energy but its search is
+unfinished, PES names the missing summary and preserves the pair calculation.
+
+## Barrierless reactions from separated reactants
+
+New unforced approach optimizations use Sella in minimum mode, as do KinBot's
+bimolecular IRC endpoints. The existing atomic-step bound, force threshold
+and orientation budget remain in effect. Previously
+completed BFGS calculations remain usable and are not relabelled as Sella
+calculations. Ordinary molecular optimization settings are unchanged.
+An uphill optimizer step no longer rejects an otherwise converged unforced
+approach: Sella can raise the energy while relaxing intramolecular bonds
+before the fragments approach. The largest rise remains recorded for
+inspection. Saved minima and farther-distance checks are reclassified under
+this rule without repeating their calculations. This can recover products
+previously excluded by the optimizer-step rule. Finding an unforced approach
+in this finite search does not prove the absence of every entrance saddle.
+
+Select `barrierless` in `bimol_families` to optimize rigidly rotated
+reactants from a 4 Å minimum interfragment distance. KinBot submits one
+queue job per distinct L0 orientation, then checks each eligible orientation
+at L1. UMA workers use the global `fc_compile` option, which defaults to
+`false`. The controller combines their products in the order of the starting
+orientations. Distinct products receive ordinary conformer, rotor and
+optional L2 refinement. New searches write their results under
+`bimol/barrierless/`. KinBot also accepts the earlier family name
+`association`, including in `skip_families`, and reuses calculations in
+existing `bimol/association/` directories. The input options
+`bimol_barrierless_kwargs` and `bimol_barrierless_branching` also accept
+their earlier `bimol_association_*` spellings. Finite pose budgets and equal capture
+branching are explicit approximations. Keep earlier saddle searches so their
+unexpected connections remain available.
+
+The search also retains reactions ending in separate molecules, such as
+H abstraction. KinBot optimizes each product through its existing fragment
+charge/spin selection and minimum checks; an atomic product has no vibrations.
+The complete configured product set identifies a channel, including repeated
+fragments, isotope labels and multiplicities. Validated barrierless channels
+prevent new reverse searches or L1 saddle refinements for identical products
+across the bimolecular families. A whole site search is skipped only when no
+other product configuration or fragment state can be lost. Older saddle jobs
+still load on restart, including unexpected connections. Earlier association
+minima are reclassified without repeating their optimizations; newly eligible
+L1 orientations are appended without renumbering completed poses.
+
+For two separated products, the existing MESS abstraction program receives a
+PST barrier with its threshold at the higher separated endpoint E + ZPE.
+Product pairs and covalent adducts divide the same approximate capture flux.
+Larger product sets remain in the network, with an explicit warning that their
+rates cannot yet be written by the two-fragment rate exporter. These changes
+apply only to bimolecular searches; ordinary molecular searches are unchanged.
+
+Association restarts use the existing scientific theory record. Matching
+records permit CPU/GPU, executable and resource changes while preserving
+method/model/grid checks and completed worker inputs. Older association
+input records without this scientific record require a fresh directory;
+existing results are retained. Supplied isotope and formal-charge arrays
+remain attached to identities, workers and product copies. Other charged
+pairs retain the approximate neutral capture model with a warning; an actual
+cation plus neutral H2 uses the same ion-induced-dipole model as H2 loss.
+
+## Find addition saddles by reverse beta scission
+
+Generate covalent addition products from the isolated reactant conformers
+and both attack faces. Bend newly formed linear vinyl-radical centres before
+L1 optimization. Once a minimum is established, reuse ordinary L1 beta-scission
+constraints, saddle refinement and final IRC checks. Keep distinct product
+configurations and bond-cutting instructions; merge equivalent optimized
+minima before repeating their scission. Product conformer and seed budgets
+are finite and reported. Set `bimol_addition_search: "scission"` for this
+procedure or `"force"` for the earlier forward procedure.
+
+## Bimolecular radical addition
+
+Add radical addition to double/triple bonds, including heteroatom multiple
+bonds, cumulenes and rings. Enumerate distinct attachments and both faces,
+retain specified reactant stereochemistry, and identify the actual products
+from IRC endpoints. Migrations and other unexpected connections remain in
+the network. Encounter positions and incoming-radical rotations are varied
+independently within a fixed pose budget; clashes and equivalent poses are
+removed before quantum-chemistry calculations. Ordinary unimolecular
+addition retains its existing treatment.
+
+## H-abstraction encounter and product handling
+
+Keep the two input fragments separated during initial assembly, including
+methane with atomic O or Cl. Force searches start farther apart, continue
+past the first connectivity change, and try that change geometry first.
+Keep remaining poses available after an archived saddle or failed refinement.
+Use ordinary fragment optimizations to compare allowed charge/spin states
+by final energy plus ZPE, replacing redundant spin single-point workers.
+Keep actual IRC connections, including unexpected products, in the network.
+
+With `correct_submerged: 0`, preserve below-well pathways for MESS to diagnose.
+Bimolecular TS copies retain only C-H-C bridges confirmed at both endpoints
+and still present in the current geometry. Relaxed L0 cation endpoints use
+the same validated bridge connectivity as their input fragments; force-path
+connectivity thresholds are unchanged. Both MESS writers use the same
+ion-H2 capture potential; their existing rotational and optical divisors
+remain consistent with the separated fragments.
+
+## Bimolecular calculation diagnostics
+
+Bimolecular FairChem TS failures now retain the optimization convergence flag
+and checked frequencies. The log distinguishes failed optimization from rejected
+frequencies instead of reporting both as an invalid geometry; acceptance checks
+and retries are unchanged.
 
 ## Conformer restart shortcut for every QC code
 
@@ -52,8 +417,13 @@ results remain usable if this option changes on restart.
   extend the same interface to `l0_profile`. Each level can select its own
   calculator, method, basis, command or FairChem model/task/device.
 - Use assigned profile settings in TS and IRC workers as well as well workers.
-  Read results and Hessians through their recorded level. Global submission
-  resources and L3 remain unchanged.
+  Read results and Hessians through their recorded level; final bimolecular
+  IRCs use the selected TS surface. Global submission resources and L3 remain
+  unchanged.
+- Include the selected L1/L2 level in final bimolecular IRC job names. An L2
+  refinement with unchanged TS coordinates must not reuse an L1 IRC. Earlier
+  geometry-only IRC files are kept, but restarting requests new IRC jobs with
+  the level in their names, even when the requested level has not changed.
 - Standardize preliminary conformer controls on lowercase `l0_*`, retaining
   all previous input aliases, including `semi_emp_confomer_threshold`.
   Ordinary inputs without profiles keep their existing calculator and command.
@@ -162,12 +532,6 @@ optical check still determines whether the chosen treatment includes the mirror.
 KinBot does not distinguish fixed atropisomers of biaryls; molecules with a high
 barrier to this rotation use the same rotor approximation.
 
-The existing absolute phase-space symmetry convention for `hom_sci` is unchanged.
-For a chiral parent that forms one chiral fragment, it can give different
-specified and racemic rate ratios even when the complete mirror reactions
-should have equal rates. Axial identity support does not correct that separate
-normalization limit.
-
 ### Reproducible stereoisomer names from SMILES
 
 SMILES inputs now use RDKit with a fixed embedding seed. Repeated runs from
@@ -184,6 +548,88 @@ reports missing force-field parameters or incomplete refinement; QC can still
 use the generated coordinates. Disconnected fragments are placed apart so
 the generated coordinates do not create false bonds between them. OpenBabel
 remains in use for other helpers.
+
+## Bimolecular worker startup and endpoint properties
+
+ORCA L0 search and validation scripts now launch the complete worker path
+from the calculation directory, including with a queue header that changes
+directory. Product-spin workers use the same directory treatment.
+
+At L1, FairChem endpoints must have a successful endpoint optimization before
+KinBot can retain them as bound complexes. Missing or false convergence records
+omit the optional complex; they do not change the allowance for early IRC
+termination.
+
+Q-Chem's own bimolecular IRC worker now calculates harmonic frequencies and
+ZPE at each optimized endpoint before publishing a complete result. Failed
+endpoint optimizations or frequency calculations remain errors. Ordinary
+unimolecular Q-Chem workers retain their existing behavior.
+
+Start new calculation directories after this rebase: master uses calculation
+format v4. Existing energy-only Q-Chem endpoint records are not supplemented
+automatically; rerun them in a fresh directory to obtain complex properties.
+
+## MESS rate model for H abstraction
+
+For an abstraction such as CH₄ + OH → CH₃ + H₂O, KinBot uses the H-transfer
+saddle whose IRC connects the reactants and products. It compares each optimized reactant or product
+complex with its own separated fragments. A complex qualifies as a bound well
+when its binding energy, including harmonic zero-point energy (ZPE), exceeds
+`vdW_detection`. All energies below include harmonic ZPE.
+
+| Bound complexes and setting | Rate calculation |
+| --- | --- |
+| At least one bound complex, `me_skip_vdW: 0` (default) | Include each accepted complex as a well. Connect it to its separated fragments with a phase-space theory (PST) capture barrier. Place the H-transfer saddle between the two wells, or between the single well and the fragments on the other side. MESS can then describe collisional stabilization. |
+| At least one bound complex, `me_skip_vdW: 1` | Omit both complex wells. Choose the outer PST surface on the side with the higher **separated-fragment energy**. Combine that surface and the inner H-transfer saddle using MESS’s statistical two-transition-state model. This approximation omits collisional stabilization. |
+| Neither side has a bound complex | Use direct transition-state theory if the saddle lies above both separated fragment pairs. If it lies at or below either pair, KinBot records the reason in `me/bimol_models.json` and gives no direct rate for that path. |
+
+In the explicit-well model, a saddle at or below the separated reactants
+requires a bound entrance complex.
+
+The two-transition-state model uses the chosen fragment pair as its energy
+zero. MESS combines the sum of the inner saddle states with the outer PST
+states at each energy. Competing product channels that use the same outer
+surface divide this flux in proportion to their inner state counts. Forward
+and reverse rates use the same surfaces. For Eckart tunneling, KinBot uses
+the complex energy on each side where a complex was retained and the
+separated fragments elsewhere.
+
+For each reactant or product pair with a specified stereochemistry, use the
+complex with the lowest electronic energy plus ZPE. Represent that complex
+as one harmonic minimum, including when multi-conformer TST is enabled.
+KinBot keeps the other optimized geometries on disk. On restart, completed
+IRCs of duplicate saddles can still supply a lower complex. KinBot can
+reuse a converged L2 minimum with energy, ZPE and frequencies at the selected
+level, and requests a minimum calculation when these are missing.
+
+For the inner saddle, sum distinct retained TS conformers in a MESS Union.
+Preserve distinct stereochemical pathways with either hindered rotors or
+multi-conformer TST. Remove duplicate saddles before summing, apply each
+optical weight once and keep the relative configurations of racemic paths.
+The rotational and vibrational data come from the selected calculations.
+Harmonic ZPE sets the energy reference even when a vibration is replaced by
+a hindered rotor.
+
+The neutral PST attraction is −0.6/R⁶ in atomic units, where R is the
+fragment separation. A positive ion and neutral H₂ use the ion-induced-dipole
+attraction −C₄/R⁴ already used for H₂ loss. Both MESS writers apply the
+identical-pair divisor only when the two fragments also match in isotope
+labels and stereochemistry.
+
+`mess_command` runs MESS for the explicit wells and for the two-surface
+state counts. `mess_abstraction_command` selects the Argonne abstraction
+program for direct and two-transition-state thermal rates. KinBot writes a
+separate MESS job for each connected set of wells and lists the accepted
+jobs and omitted channels in `me/bimol_models.json`.
+
+## Bimolecular Gaussian IRC calculations
+
+- Use only accepted Gaussian IRC points to start endpoint optimization.
+  Corrector trial geometries do not establish a reaction path. If no point
+  was accepted, retry from the original TS with a smaller step and a fresh
+  Hessian. Keep a second failure as a failed path. A usable partial IRC can
+  still supply its last accepted point. An old endpoint calculation cannot
+  override a failed IRC; the bimolecular search can try another pose.
 
 ## Stereochemistry and symmetry
 
@@ -389,7 +835,7 @@ otherwise disconnected well networks. Each requested disconnected network gets
 its own MESS input and output. For example, this prevents specified R-butanol from acquiring
 an unrelated S-butanol network through a common product.
 
-**New feature: choose whether MESS includes product complexes.**
+**Product complexes in unimolecular MESS calculations**
 `me_skip_vdW: 0` is the default. It includes accepted product complexes and
 their barrierless exits in both single-well and PES MESS output.
 `me_skip_vdW: 1` omits these wells and exits and connects each inner TS to the

@@ -98,12 +98,82 @@ To run a full PES search, make an input file (e.g. input.json) and run:
 
 You can find additional command line arguments in the manual. 
 
+For bimolecular H abstraction, start with the two inputs in
+[`examples/bimol_abstraction`](examples/bimol_abstraction).
+Add your theory profiles and machine settings before running a copied input in
+a new calculation directory.
+
+Bimolecular searches start from the one optimized geometry KinBot selects for
+each reactant. With conformer sampling enabled, ordinary KinBot ranks the
+accepted structures by electronic energy plus zero-point energy. If no sampled
+structure reproduces that quantity for the original minimum within
+`difference_threshold` (default 0.1 kcal/mol), KinBot can retain the original minimum.
+
+KinBot identifies the requested H-abstraction pathway by its IRC connection
+to the configured reactants, including their specified stereochemistry.
+Equivalent transferred hydrogens are recognized. Valid connections to other
+reactants or products are also retained in the bimolecular network, and the
+remaining placements are tried for the original H-abstraction target.
+The final IRC determines product stereochemistry; conformers contributing to
+one rate model must belong to that observed product channel. Products outside
+the supported H-abstraction rate model remain in the network with an explicit
+message explaining why no rate was exported.
+
 SMILES inputs use RDKit with a fixed seed to generate the starting geometry.
 The same SMILES and RDKit version give the same starting stereoisomer and
 calculation name. Explicit tetrahedral and double-bond SMILES assignments are
 retained. Unspecified stereochemistry selects one reproducible starting
 structure; it does not request all stereoisomers. Supply coordinates to select
 a particular cumulene orientation. Coordinate inputs are not changed.
+
+### Bimolecular radical addition
+
+Use `examples/bimol_addition/ethene_oh.json` and supply your theory profiles
+and machine settings. Select `bimol_families: ["R_Addition_MultipleBond"]`
+for radical addition to double or triple bonds. Equivalent attachments are
+grouped; both attack faces and distinct product configurations are retained.
+The default `bimol_addition_search: "auto"` tries reverse beta scission, then
+forward forces, then warns before assigning PST to a stable intended product
+whose entrance saddle was not found. Use `"scission"` or `"force"` to select
+only that search.
+Add `"barrierless"` to that family list to try unforced approaches from
+separated reactants before searching for saddles. KinBot submits one
+optimization per distinct orientation. `queue_job_limit` limits submissions
+by counting all queued or running jobs for the user. `ppn` sets the requested
+cores per job. KinBot tries every selected orientation, including those
+remaining after a product is found.
+The search retains covalent adducts and reactions giving separate molecules,
+including H transfer. Once KinBot validates a barrierless channel, it skips
+new saddle searches for those same products and still tries other product
+configurations and spins.
+See `RELEASE_NOTES.md` for the search procedure and rate approximations.
+Use `pes input.json` to continue reaction searches from associated molecules.
+The initial worker keeps both reactants; each optimized adduct receives an
+ordinary molecular search with the same theory profiles.
+
+For cycloadditions, select `Diels_alder_addition`, `r32_cycloaddition`,
+`r22_cycloaddition`, `r12_cycloaddition`, or `cheletropic_addition` in
+`bimol_families`. KinBot builds cyclic products, samples distinct reacting
+faces and orientations, and searches their reverse reactions at L1.
+These families include Diels–Alder addition to alkenes or alkynes,
+1,3-dipolar addition, four- and three-membered-ring formation, and
+cheletropic SO2 addition. With `conformer_search: 0`, one geometry per
+distinct product configuration starts its L1 optimization and reverse search.
+With `conformer_search: 1`, KinBot also searches the product's ring and
+torsional conformers. Each mapped reverse reaction starts from the one L1
+structure selected by KinBot's ordinary conformer search. The same procedure
+applies to reverse beta-scission searches for radical pi-bond additions.
+Final IRC endpoints identify the actual reaction, including an
+unexpected product. Failed cycloaddition searches do not receive PST rates.
+The inputs in `examples/bimol_cycloaddition` search for stationary points.
+Choose theory profiles and execution settings for your system. To also
+calculate rates, set `me` and `run_me` to 1 and supply the Lennard-Jones
+collision diameter `sigma` (Å) and well depth `epsilon` (K by default)
+for the reacting complex.
+
+For an ordinary unimolecular run starting from a five-membered ring, select
+`"families": ["r32_cycloaddition"]` to search for retro-1,3-dipolar
+cycloaddition. The default `"all"` family selection includes this search.
 
 ### Product complexes in MESS
 
@@ -127,6 +197,11 @@ rates. `correct_submerged` only raises barriers to connected bound-well ground
 energies; it does not raise an inner TS merely because it lies below the
 separated fragments. This option does not add support for a MESS barrier
 between two sets of separated reactants and products.
+
+Bimolecular MESS export rounds bound-well energies to two decimals in
+kcal/mol before applying `correct_submerged`, so the raised TS uses the
+energy actually written for its connected wells. Saved calculation energies
+are unchanged.
 
 ### Preliminary conformer searches (L0)
 
@@ -197,11 +272,12 @@ Changing it on restart applies to new jobs; completed results remain usable.
 For Gaussian AM1 exploration use `l0_profile` with `calculator: "gaussian"`,
 `method: "AM1"`, `basis: ""` and the desired Gaussian `command`.
 
-L0 covers preliminary conformers and ring preparation.
+L0 covers preliminary conformers, ring preparation and bimolecular exploration.
 L1 covers ordinary well/conformer optimization, reaction discovery and its IRC.
 L2 is enabled by `high_level: 1`; it refines stationary points. Hindered rotors
-use the selected stationary point's level. The preliminary conformer switch
-remains restricted to wells.
+and the final bimolecular IRC use the selected stationary point's level.
+The preliminary conformer switch remains restricted to wells; bimolecular
+L0 saddle exploration is a separate stage.
 
 Explicit profile fields override the corresponding legacy settings for the
 selected optimization level. Adding `l1: "gauss"` alone does not change the
@@ -213,7 +289,7 @@ generated calculator keywords. A FairChem L1 profile uses its UMA model
 throughout the search. L0 does not control the constrained TS steps.
 `l0`, `l1` and `l2` also accept calculator aliases such as `gauss`, `fc` and `uma`.
 Ordinary inputs without profiles retain their previous settings, including the
-Gaussian command used by preliminary searches. Flat `l0_qc`,
+Gaussian command used by preliminary searches. Old bimolecular `l0_qc`,
 `l0_qc_command`, `l0_basis` and `l0_calc_kwargs` inputs remain accepted;
 `l0_method` is a fallback beneath `l0_profile.method`.
 

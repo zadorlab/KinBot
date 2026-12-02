@@ -1,4 +1,4 @@
-from kinbot.species_routing import routing_key, routing_name
+from kinbot.species_routing import routing_key, routing_name, conformer_name
 import os
 import re
 import random
@@ -14,6 +14,7 @@ from ase.units import invcm, Hartree, kcal, mol, kB
 from ase.thermochemistry import IdealGasThermo
 import rmsd
 
+from kinbot.exceptions import is_proton
 from kinbot import geometry
 from kinbot import zmatrix
 from kinbot.stationary_pt import StationaryPoint
@@ -38,6 +39,7 @@ class Conformers:
         semi_emp: is this search at L0 or at L1. The latter is the default.
         """
         self.species = species
+        self.bimol = bool(par.get('bimol'))
         self.optical_population = par.get('optical_population', 'specified')
         self.strict_counting = bool(par.get('multi_conf_tst', 0))
         if not getattr(species, 'wellorts', 0):
@@ -108,6 +110,48 @@ class Conformers:
         self.selected_job = None
         self.selected_conf = None
         self.calculation_records = {}
+        self.hir_restart_count = 0
+
+    def _published_hir_result(self):
+        """Keep an accepted L1 HIR refinement when revisiting older samples.
+
+        Publication already saves the complete result and its source under
+        ``conf/..._low``. An ordinary conformer or an L2 result is not evidence
+        of an L1 HIR refinement.
+        """
+        if not self.bimol or self.semi_emp or self.strict_counting:
+            return None
+        name = str(self.get_name())
+        rows = list(self.db.select(name=f'conf/{name}_low'))
+        if not rows:
+            return None
+        row = rows[-1]
+        parent = name if self.species.wellorts else name + '_well'
+        match = re.fullmatch(re.escape(parent) + r'_hir_restart_(\d+)(?:_freq_recovery_\d+)?',
+                             row.data.get('copied_from_job', ''))
+        if not match or row.data.get('status') != 'normal':
+            return None
+        if (list(row.symbols) != list(self.species.atom)
+                or not configured_geometry_allowed(
+                    self.species, row.positions, self.optical_population)):
+            return None
+        for key in ('energy', 'zpe', 'frequencies'):
+            value = row.data.get(key)
+            if value is None or not np.all(np.isfinite(value)):
+                return None
+        if self.species.natom > 1 and not len(row.data['frequencies']):
+            return None
+        self.hir_restart_count = int(match[1])
+        return row
+
+    def _keep_hir_result(self, row, energy, zpe):
+        if (row is None or row.data['energy'] * constants.EVtoHARTREE
+                + row.data['zpe'] > energy + zpe):
+            return False
+        self.selected_job, self.selected_conf = row.name, 'low'
+        logger.info('Keeping accepted HIR-refined calculation %s from %s.',
+                    row.name, row.data['copied_from_job'])
+        return True
 
     def generate_ring_conformers(self, cart):
         """
@@ -231,6 +275,8 @@ class Conformers:
                                        self.species.mult,
                                        atom=self.species.atom,
                                        geom=geom)
+                from kinbot.hydrogen_bridges import copy_ts_bridges
+                copy_ts_bridges(self.species, dummy)
                 dummy.bond_mx()
                 dummy.calc_chemid()
                 if geometry.equal_geom(self.species, dummy, 0.10):
@@ -398,6 +444,8 @@ class Conformers:
                                     self.species.mult,
                                     atom=self.species.atom,
                                     geom=geom)
+            from kinbot.hydrogen_bridges import copy_ts_bridges
+            copy_ts_bridges(self.species, dummy)
             dummy.bond_mx()
             dummy.calc_chemid()
             if geometry.equal_geom(self.species, dummy, 0.10):
@@ -430,6 +478,13 @@ class Conformers:
                     status[i] = self.test_conformer(i)[1]
             # problem: if the first sample has 2 imaginary frequencies, what to do then?
             if all([si >= 0 for si in status]):
+                ring_job = (getattr(self.species, 'cycloadduct_minimum_job', None)
+                            if self.bimol and not self.semi_emp else None)
+                if ring_job:
+                    # This mapped ring already passed the L1 minimum checks.
+                    # Include it once in selection and MC counting, keeping
+                    # the stored number of ordinary conformer jobs unchanged.
+                    status = [*status, 0]
                 if not self.species.wellorts:
                     lowest_job = f'{name}_well'
                 else:
@@ -452,20 +507,24 @@ class Conformers:
                 final_geoms = []  # list of all final conformer geometries
                 totenergies = []
                 frequencies = []
+                accepted_hir = self._published_hir_result()
 
                 if all(status) and not self.semi_emp:
+                    if accepted_hir is not None:
+                        parent_energy = (last_row.data['energy'] * constants.EVtoHARTREE
+                                         if parent_allowed else np.inf)
+                        if self._keep_hir_result(accepted_hir, parent_energy, last_row.data['zpe']):
+                            return (1, 'low', accepted_hir.positions,
+                                    accepted_hir.data['energy'] * constants.EVtoHARTREE,
+                                    final_geoms, totenergies, frequencies, status)
                     if not parent_allowed:
                         from kinbot.stereo_routing import StereoRoutingError
                         raise StereoRoutingError(f'No valid conformer or compatible parent for {name}.')
+                    # The selected record must retain charge, spin and any
+                    # corrected H2+ reference, not only thermochemistry.
+                    row_id = self.qc.publish_result(last_row, f'conf/{name}_low')
+                    self.db.update(row_id, data={'nconf': self.conf})
                     self.copy_low_log(lowest_job)
-                    mol = Atoms(symbols=last_row.symbols, positions=last_row.positions)
-                    data = {'energy': last_row.data.get('energy'),
-                            'frequencies': last_row.data.get('frequencies'),
-                            'zpe': last_row.data.get('zpe'),
-                            'status': last_row.data.get('status'),
-                            'nconf': self.conf}
-                    self.db.write(mol, name='conf/{}_low'.format(name), 
-                                  data=data)
                     #logger.warning(f'All conformer optimizations failed for {name}.')
 
                     self.selected_job = lowest_job
@@ -473,12 +532,12 @@ class Conformers:
                     return 1, lowest_conf, lowest_e_geom, last_row.data.get('energy') * constants.EVtoHARTREE,\
                            final_geoms, totenergies, frequencies, status
 
-                for ci in range(self.conf):
+                for ci in range(self.conf + bool(ring_job)):
                     if status[ci] == 0:  # this is a valid confomer
                         add = ''
                         if self.semi_emp:
                             add = 'semi_emp_'
-                        job = self.get_job_name(ci, add=add)
+                        job = ring_job if ci == self.conf else self.get_job_name(ci, add=add)
                         if self.strict_counting and not self.semi_emp:
                             rows = list(self.db.select(name=job))
                             data = rows[-1].data if rows else {}
@@ -536,10 +595,10 @@ class Conformers:
                                 else:
                                     logger.warning("Conformer {} failed due to empty freq array".format(ci))
                                     err = -1
-                            if err == 0 and not self.semi_emp:
+                            if not self.bimol and err == 0 and not self.semi_emp:
                                 lowest_energy = energy
                                 lowest_zpe = zpe
-                        if energy + zpe <= lowest_energy + lowest_zpe:
+                        if (not self.bimol or err == 0) and energy + zpe <= lowest_energy + lowest_zpe:
                             err, freq = self.qc.get_qc_freq(job, self.species.natom)
                             ratio = 0.8
                             # job fails if conformers freq array is empty
@@ -590,15 +649,19 @@ class Conformers:
                 if self.species.wellorts:
                     *_, l1_last_row = self.db.select(name=self.species.name)
                 else:
-                    *_, l1_last_row = self.db.select(name=f'{routing_name(self.species)}_well')
+                    *_, l1_last_row = self.db.select(name=f'{name}_well')
                 l1energy = l1_last_row.data.get('energy') * constants.EVtoHARTREE
                 l1energy += l1_last_row.data.get('zpe')
                 parent_allowed = configured_geometry_allowed(
                     self.species, l1_last_row.positions, self.optical_population)
-                if not parent_allowed and not np.isfinite(lowest_energy):
+                if not parent_allowed and not np.isfinite(lowest_energy) and accepted_hir is None:
                     from kinbot.stereo_routing import StereoRoutingError
                     raise StereoRoutingError(f'No valid conformer or compatible parent for {name}.')
-                if parent_allowed and (not np.isfinite(lowest_energy) or not any([abs(en - l1energy) < self.diffthrs * constants.KCALtoHARTREE for en in totenergies])): # 0.1 kcal/mol
+                keep_parent = not np.isfinite(lowest_energy) or not any(
+                    abs(en - l1energy) < self.diffthrs * constants.KCALtoHARTREE for en in totenergies)
+                if ring_job:
+                    keep_parent = l1energy < lowest_energy + lowest_zpe
+                if parent_allowed and keep_parent:
                     if self.print_warning:
                         logger.warning(f'\tNone of {self.species.name} '
                                        'conformers has the same energy as its '
@@ -610,33 +673,18 @@ class Conformers:
                     # This return field is electronic energy in Hartree;
                     # only totenergies and the comparison above include ZPE.
                     lowest_energy = l1_last_row.data.get('energy') * constants.EVtoHARTREE
+                    if self.bimol:
+                        lowest_zpe = l1_last_row.data['zpe']
+
+                if self.bimol and self._keep_hir_result(accepted_hir, lowest_energy, lowest_zpe):
+                    return (1, 'low', accepted_hir.positions,
+                            accepted_hir.data['energy'] * constants.EVtoHARTREE,
+                            final_geoms, totenergies, frequencies, status)
                 
-                low_row = None
-                low_rows = self.db.select(name='conf/{}_low'.format(name))
-                for lrow in low_rows:
-                    low_row = lrow
-                try:
-                    self.copy_low_log(lowest_job)
-                    rows = self.db.select(name='{}'.format(lowest_job))
-                    logger.debug(f'Looking at {name} in conformers')
-                    for row in rows:
-                        row_last = row
-                    mol = Atoms(symbols=row_last.symbols, positions=row_last.positions)
-                    data = {'energy': row_last.data.get('energy'),
-                            'frequencies': row_last.data.get('frequencies'),
-                            'zpe': row_last.data.get('zpe'),
-                            'status': row_last.data.get('status'),
-                            'nconf': self.conf}
-                    if low_row and hasattr(low_row, 'data') \
-                            and low_row.data.get('nconf') == self.conf \
-                            and all((np.all(data.get(k) == v) 
-                                     for k, v in low_row.data.items())):
-                        pass
-                    else:
-                        self.db.write(mol, name='conf/{}_low'.format(name), 
-                                      data=data)
-                except UnboundLocalError:
-                    pass
+                row = next(self.db.select(name=lowest_job, sort='-id', limit=1))
+                row_id = self.qc.publish_result(row, f'conf/{name}_low')
+                self.db.update(row_id, data={'nconf': self.conf})
+                self.copy_low_log(lowest_job)
 
                 self.selected_job = lowest_job
                 self.selected_conf = lowest_conf
@@ -824,10 +872,7 @@ class Conformers:
         r = ''
         if ring:
             r = 'r'
-        if self.species.wellorts:
-            ff = open('conf/' + self.species.name + r + '.xyz', 'w')
-        else:
-            ff = open('conf/' + routing_name(self.species) + r + '.xyz', 'w')
+        ff = open('conf/' + str(self.get_name()) + r + '.xyz', 'w')
         for i, st in enumerate(status):
             s = str(self.species.natom) + '\n'
             s += 'energy = ' + str(energies[i]) + '\n'
@@ -839,11 +884,9 @@ class Conformers:
         ff.close()
 
     def get_name(self):
-        if self.species.wellorts:
-            name = self.species.name
-        else:
-            name = routing_key(self.species)
-        return name
+        if self.bimol and getattr(self.species, 'bimol_product_job', None):
+            return conformer_name(self.species, True)
+        return self.species.name if self.species.wellorts else routing_key(self.species)
 
     def log_ext(self, job):
         """Extension of the output file that marks a finished job of this backend."""
@@ -877,7 +920,11 @@ class Conformers:
         failed here instead of hiding the conformers after it.
         """
         if not os.path.exists(self.low_log()):
-            return 0
+            if not is_proton(self.species.atom, self.species.charge, self.species.mult):
+                return 0
+            low = next(self.db.select(name=f'conf/{self.get_name()}_low', sort='-id', limit=1), None)
+            if low is None or not low.data.get('proton_reference'):
+                return 0
         add = 'semi_emp_' if self.semi_emp else ''
         # conf/<name>_low belongs to the L1 search; its count does not apply
         # to the L0 (_semi_emp_) search, which is found by name instead.
@@ -912,6 +959,11 @@ class Conformers:
         source = lowest_job + self.log_ext(lowest_job)
         if os.path.isfile(source):
             copyfile(source, self.low_log())
+        elif is_proton(self.species.atom, self.species.charge, self.species.mult):
+            # The gas-phase proton has no worker log to copy.
+            low = next(self.db.select(name=lowest_job, sort='-id', limit=1), None)
+            if low is not None and low.data.get('proton_reference'):
+                return
         else:
             logger.warning('%s is missing; %s not written, so a restart will '
                            'check every conformer again.', source, self.low_log())

@@ -22,6 +22,17 @@ def geometry_reference(species, geometry=None):
     }
 
 
+def calculation_details(row):
+    """Read method details saved with this result, not the current input settings."""
+    parameters = getattr(row, 'calculator_parameters', {}) or {}
+    backend = row.data.get('backend') or getattr(row, 'calculator', None)
+    return {
+        'backend': {'gaussian': 'gauss', 'fairchemcalculator': 'fc'}.get(backend, backend),
+        'method': row.data.get('method') or parameters.get('method'),
+        'basis': row.data.get('basis') or parameters.get('basis'),
+    }
+
+
 def load_calculation_record(species, qc, job):
     """Load geometry and molecular properties from one calculation record."""
     rows = list(qc.db.select(name=job))
@@ -63,13 +74,23 @@ def load_calculation_record(species, qc, job):
         # read_qc_hess also understands existing native-backend Hessian files.
         if optical_hessian.get('hessian') is not None:
             species.hess = np.asarray(optical_hessian['hessian']).tolist()
+    parameters = getattr(qc, 'par', {})
     species.calculation_provenance = {
         'source_job': row.name, 'source_row_id': row.id,
         'record_status': data.get('status'),
-        'backend': data.get('backend'), 'method': data.get('method'),
-        'basis': data.get('basis'),
+        **(calculation_details(row) if parameters.get('bimol') or parameters.get('rotor_scan')
+           else {key: data.get(key) for key in ('backend', 'method', 'basis')}),
         'description': 'selected database row; absent electronic-structure details are unknown',
     }
+    if parameters.get('rotor_scan'):
+        backend = qc.for_job(row.name) if hasattr(qc, 'for_job') else qc
+        level = getattr(backend, 'theory_level', None)
+        if level in ('l0', 'l1', 'l2'):
+            profile = getattr(backend, 'theory_profile', None) or getattr(qc, 'profiles', {}).get(level)
+            if profile is not None:
+                from kinbot.profiled_qc import _profile_payload
+                species.calculation_provenance.update(level=level,
+                    theory_profile=_profile_payload(profile, parameters))
     if row.name != job:
         species.requested_source_job = job
     else:

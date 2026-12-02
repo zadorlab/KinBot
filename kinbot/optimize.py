@@ -1,4 +1,4 @@
-from kinbot.species_routing import routing_name
+from kinbot.species_routing import routing_name, conformer_name
 import os
 import copy
 import logging
@@ -9,6 +9,7 @@ import rmsd
 import numpy as np
 
 from kinbot import frequencies
+from kinbot.exceptions import is_proton
 from kinbot import geometry
 from kinbot import symmetry
 from kinbot.conformer_records import update_member, hessian_record, ConformerDataError, finite_energy
@@ -27,6 +28,22 @@ from kinbot import constants
 logger = logging.getLogger('KinBot')
 
 
+def same_ts_geometry(reference, refined, mode=None, refined_mode=None):
+    """Apply the ordinary TS bond-length and, when available, mode checks."""
+    return ((mode is not None and refined_mode is not None
+             and geometry.matrix_corr(mode, refined_mode) > 0.9
+             and geometry.equal_geom(reference, refined, 0.3))
+            or geometry.equal_geom(reference, refined, 0.2))
+
+
+def valid_ts_frequencies(freq, threshold):
+    """Retain the ordinary TS tolerance for one small extra imaginary mode."""
+    values = np.asarray(freq)
+    return not (np.count_nonzero(values < 0) >= 3
+                or np.count_nonzero(values < -threshold) >= 2
+                or np.count_nonzero(values < 0) == 0)
+
+
 class Optimize:
     """
     This class does the following:
@@ -37,12 +54,14 @@ class Optimize:
     4. Repeat steps 2-3 as long as lower energy structures are found
     """
 
-    def __init__(self, species, par, qc, wait=0, just_high=False):
+    def __init__(self, species, par, qc, wait=0, just_high=False,
+                 defer_hir=False, conformers_only=False):
         """
         just_high: ony do high_level calculation
         """
         self.species = species
-        self.species.conformer_representation = ('MC-RRHO' if par.get('multi_conf_tst', 0)
+        bimol_endpoint = par.get('bimol') and just_high
+        self.species.conformer_representation = ('MC-RRHO' if par.get('multi_conf_tst', 0) and not bimol_endpoint
                                                 else 'selected conformer')
         self.species.optical_population = par.get('optical_population', 'specified')
 
@@ -56,7 +75,10 @@ class Optimize:
             self.name = str(self.species.name)
         else:
             self.species.characterize()
-            self.name = routing_name(self.species)
+            # Bimolecular IRC complexes retain their endpoint job names.
+            # Their L2 jobs are submitted from species.name as well.
+            self.name = (str(self.species.name) if bimol_endpoint
+                         else routing_name(self.species))
         if not self.species.wellorts:
             optical_scope(self.species, self.species.optical_population)
         from kinbot.optical import bind_assumption
@@ -68,6 +90,10 @@ class Optimize:
 
         self.shigh = -1
         self.just_high = just_high
+        self.defer_hir = defer_hir
+        self.conformers_only = bool(par.get('bimol') and conformers_only)
+        if self.conformers_only:
+            self.name = conformer_name(species, True)
 
         if not self.just_high:
             # status of the various parts
@@ -164,7 +190,19 @@ class Optimize:
             self.shigh = -999
             return 0
 
+    def _refinement_status(self, job):
+        status = self.qc.check_qc(job)
+        if status == 0 and self.qc.for_job(job).submitted_job_has_ended(job):
+            logger.warning('%s: the submitted optimization left the queue '
+                           'without a complete result.', job)
+            return 'error'
+        return status
+
     def _do_optimization(self):
+        # An atom has no vibrational mode and a diatomic has only its stretch.
+        # A rotor scan cannot remove either molecule's internal vibrations.
+        scan_rotors = (self.par['rotor_scan'] and not self.par['multi_conf_tst']
+                       and self.species.natom > 2 and not self.defer_hir)
         while 1:
             # do the conformational search
             if self.par['conformer_search'] == 1:
@@ -304,6 +342,9 @@ class Optimize:
             else:
                 # no conf search necessary, set status to finished
                 self.sconf = 1
+            # Reverse searches open the selected L1 product before L2 or rotor calculations.
+            if getattr(self, 'conformers_only', False):
+                return 0
             if self.sconf == 1:  # conf search is finished
                 # if the conformers were already done in a previous run
                 if (self.par['conformer_search'] == 1 and not self.just_high
@@ -316,6 +357,13 @@ class Optimize:
                         # replace the rotor-projected frequencies with raw ones.
                         load_calculation_record(self.species, self.qc,
                                                 selected_calculation_job(self))
+                        if self.par.get('bimol') and not self.par['high_level']:
+                            self.restart = self.species.confs.hir_restart_count
+                            if self.restart:
+                                # This L1 calculation already finished. Start
+                                # with its scans, not another optimization of
+                                # an older sample under a reused restart name.
+                                self.shigh = 1
 
                 while self.restart <= self.par['rotation_restart']:
                     # do the high level calculations
@@ -351,14 +399,22 @@ class Optimize:
                                     self.species.conformer_zeroenergy = [self.species.energy + self.qc.get_qc_zpe(f"{self.species.name}_high", wait=0)[1]]
                                 else:
                                     name = routing_name(self.species)
-                                    self.qc.qc_opt(self.species, self.species.geom, high_level=1)
+                                    if getattr(self.species, 'cycloadduct_minimum_job', None):
+                                        job = self._cycloadduct_l2_job(self.species.geom)
+                                        self._ring_l2_jobs = {-1: job}
+                                        self.qc.qc_opt(self.species, self.species.geom, high_level=1,
+                                                       ext=job[len(name):])
+                                    else:
+                                        self.qc.qc_opt(self.species, self.species.geom, high_level=1)
                                 if self.par['multi_conf_tst']:
                                     for ci, conindx in enumerate(self.species.conformer_index):
-                                        self.qc.qc_opt(self.species, 
-                                                       self.species.conformer_geom[ci], 
-                                                       high_level=1,
-                                                       ext=f'_{str(conindx).zfill(4)}_high',
-                                                       )
+                                        geom = self.species.conformer_geom[ci]
+                                        ext = f'_{str(conindx).zfill(4)}_high'
+                                        if hasattr(self, '_ring_l2_jobs'):
+                                            job = self._cycloadduct_l2_job(geom, conf=conindx)
+                                            self._ring_l2_jobs[conindx] = job
+                                            ext = job[len(name):]
+                                        self.qc.qc_opt(self.species, geom, high_level=1, ext=ext)
                                 if self.par['calc_aie']:
                                      for ci, conindx in enumerate(self.species.conformer_index):
                                         self.qc.qc_aie(self.species, 
@@ -371,8 +427,8 @@ class Optimize:
                         if self.shigh == 0:
                             # high level calculation is running
                             # check if finished
-                            job = getattr(self, '_hir_refinement_job', None) or self.log_name(1)
-                            status = self.qc.check_qc(job)
+                            job = getattr(self, '_hir_refinement_job', None) or self._l2_job()
+                            status = self._refinement_status(job)
                             if status == 'error':
                                 # found an error
                                 logger.warning('High level optimization failed for {}'.format(self.name))
@@ -387,11 +443,12 @@ class Optimize:
                                     # log_name would resolve it to the parent.
                                     stati[ci] = 1
                                     continue
-                                status = self.qc.check_qc(self.log_name(1, conf=conindx))
+                                job = self._l2_job(conindx)
+                                status = self._refinement_status(job)
                                 if status == 'error':
                                     stati[ci] = 1
                                     update_member(self.species, conindx, accepted=False,
-                                                  source_job=self.log_name(1, conf=conindx))
+                                                  source_job=job)
                                     self.species.conformer_index[ci] = -999
                                 elif status == 'normal':
                                     stati[ci] = 1
@@ -410,7 +467,7 @@ class Optimize:
                         self.shigh = 1
                     if self.shigh == 1:
                         # do the HIR calculation
-                        if self.par['rotor_scan'] == 1 and self.par['multi_conf_tst'] != 1:
+                        if scan_rotors:
                             if (not self.just_high
                                     and not self._ensure_selected_hessian()):
                                 break
@@ -495,9 +552,7 @@ class Optimize:
                 symmetry.calculate_symmetry(self.species)
 
                 # calculate the new frequencies with the internal rotations projected out
-                if (self.par['multi_conf_tst'] == 0
-                        and self.par['rotor_scan']
-                        and not self.just_high
+                if (scan_rotors and not self.just_high
                         and not getattr(self, '_projection_failure', None)):
                     recovered = recover_hir_model(self.species, self.qc, self.par,
                                                   allow_qc=True, wait=self.wait)
@@ -529,7 +584,9 @@ class Optimize:
 
                 # write the L3 input and read the L3 energy, if available
                 if self.par['L3_calc'] == 1:
-                    if self.par['single_point_qc'] == 'molpro':
+                    if is_proton(self.species.atom, self.species.charge, self.species.mult):
+                        self.species.l3energy = 0.
+                    elif self.par['single_point_qc'] == 'molpro':
                         molp = Molpro(self.species, self.par)
                         key = self.par['single_point_key']
                         molp.create_molpro_input(do_vdW=self.just_high)
@@ -543,7 +600,8 @@ class Optimize:
                         orca = Orca(self.species, self.par)
                         key = self.par['single_point_key']
                         orca.create_orca_input()
-                        orca.create_orca_submit()
+                        if self.par['queuing'] != 'local':
+                            orca.create_orca_submit()
                         status, orca_energy = orca.get_orca_energy(key)
                         if status:
                             self.species.l3energy = orca_energy
@@ -561,6 +619,11 @@ class Optimize:
     def delete_files(self):
         if self.par['delete_intermediate_files'] == 0:
             return 0
+        if (getattr(self, 'defer_hir', False)
+                or getattr(self, 'defer_cleanup', False)):
+            # Bimolecular callers need these files through final IRC/export,
+            # including after they resume the ordinary HIR refinement loop.
+            return 0
 
         extensions = ['chk', 'py', 'sbatch', 'ase', 'pbs', 'com']
 
@@ -575,7 +638,7 @@ class Optimize:
             names.append(self.name + '_IRC_F_prod')
             names.append(self.name + '_IRC_R_prod')
 
-            if self.par['high_level'] == 1:
+            if self.par['high_level'] == 1 and self.species.hir is not None:
                 for count in range(self.species.hir.nrotation):
                     for rot_num in range(self.par['nrotation']):
                         names.append('hir/' + self.name + '_hir_' + str(count) + '_' + str(rot_num).zfill(2))
@@ -588,8 +651,8 @@ class Optimize:
         else:
             names.append(self.name + '_well')
             names.append(self.name + '_well_high')
-            if self.par['high_level'] == 1 and \
-               'prod' not in self.species.name:
+            if (self.par['high_level'] == 1 and self.species.hir is not None
+                    and 'prod' not in self.species.name):
                 for count in range(self.species.hir.nrotation):
                     for rot_num in range(self.par['nrotation']):
                         names.append('hir/' + self.name + '_hir_' + str(count) + '_' + str(rot_num).zfill(2))
@@ -612,6 +675,33 @@ class Optimize:
                     pass
         return 0
 
+
+    def _l2_job(self, conf=-1):
+        return getattr(self, '_ring_l2_jobs', {}).get(conf, self.log_name(1, conf=conf))
+
+    def _cycloadduct_l2_job(self, geom, conf=-1):
+        """Reuse L2 only if it was started from the selected L1 ring."""
+        from kinbot.molecular_symmetry import proper_rmsd
+        from itertools import count
+        ordinary = self.log_name(1, conf=conf)
+        if self.restart:
+            return ordinary
+        db = self.qc.db
+        shift = geometry.perturb_geometry(np.zeros_like(geom))
+        for index in count():
+            job = ordinary if index == 0 else f'{ordinary[:-5]}_ring_{index}_high'
+            row = next(db.select(name=job, sort='-id', limit=1), None)
+            # A finished optimization can be copied onto the usual well name.
+            # Compare the input that produced its current energy and frequencies.
+            source = row.data.get('copied_from_job', job) if row is not None else job
+            reference = next(db.select(name='stereochemistry/' + source, sort='-id', limit=1), None)
+            if reference is None and row is None:
+                return job
+            if reference is not None and list(reference.symbols) == list(self.species.atom):
+                # qc_opt perturbs its starting geometry in the laboratory frame.
+                # Removing that shift lets proper rotations preserve a match.
+                if proper_rmsd(reference.positions - shift, geom) < 1.e-6:
+                    return job
 
     def log_name(self, high, conf=-1, hir=0, r=None, s=None):
         """
@@ -641,13 +731,16 @@ class Optimize:
         """
 
         # creating a species for the L2
-        job = self.log_name(1, conf=conf) if job is None else job
+        if job is None:
+            job = self._l2_job(conf)
         err, new_geom = self.qc.get_qc_geom(job, self.species.natom, wait=self.wait)
         dummy = StationaryPoint('dummy',
                                 self.species.charge,
                                 self.species.mult,
                                 atom=self.species.atom,
                                 geom=new_geom)
+        from kinbot.hydrogen_bridges import copy_ts_bridges
+        copy_ts_bridges(self.species, dummy)
         dummy.bond_mx()
         dummy.calc_chemid()
 
@@ -655,7 +748,7 @@ class Optimize:
         if self.species.wellorts and job == getattr(self, '_hir_refinement_job', None):
             # Same-level refinement of a constrained HIR point. Retain the
             # geometry/connectivity and frequency checks without another IRC.
-            same_geom = geometry.equal_geom(self.species, dummy, 0.2)
+            same_geom = same_ts_geometry(self.species, dummy)
         elif self.species.wellorts:  # for TS we need reasonable geometry agreement and normal mode correlation
             if conf < 0 and getattr(self, 'l1_reference_job', None):
                 l1_file = self.l1_reference_job
@@ -678,9 +771,7 @@ class Optimize:
             imagmode_high = self.qc.read_imag_mode(l2_file, self.species.natom)
             # either geom is roughly same with closely matching imaginary modes, or geometry is very close
             # maybe we need to do IRC at the high level as well...
-            same_geom = ((geometry.matrix_corr(imagmode, imagmode_high) > 0.9) and \
-                    (geometry.equal_geom(self.species, dummy, 0.3))) \
-                    or (geometry.equal_geom(self.species, dummy, 0.2))
+            same_geom = same_ts_geometry(self.species, dummy, imagmode, imagmode_high)
             if self.par['multi_conf_tst'] != 1:  # for now skipping this
                 p_coord = copy.deepcopy(self.species.geom)
                 q_coord = copy.deepcopy(dummy.geom)
@@ -724,10 +815,7 @@ class Optimize:
                 logger.warning(f'Negative frequency {freq[0]} cm-1 detected in '
                             f'{self.name}. Flipped to {-freq[0]}.')
                 freq[0] *= -1.
-        elif self.species.wellorts == 1 \
-                and not (np.count_nonzero(np.array(freq) < 0) >= 3  # Three or more imag frequencies
-                        or np.count_nonzero(np.array(freq) < -1 * self.par['imagfreq_threshold']) >= 2  # More than one imaginary frequency beyond the threshold
-                        or np.count_nonzero(np.array(freq) < 0) == 0):  # No imaginary frequencies:
+        elif self.species.wellorts == 1 and valid_ts_frequencies(freq, self.par['imagfreq_threshold']):
             freq_ok = 1
         else:
             freq_ok = 0

@@ -1,3 +1,5 @@
+from shutil import copyfile
+
 import numpy as np
 from ase import Atoms
 from ase.db import connect
@@ -30,7 +32,9 @@ except RuntimeError:
     for i in range(3):
         try:
             iowait(logfile, 'gauss')
-            mol.positions = reader_gauss.read_geom(logfile, mol)
+            if i == 0:
+                copyfile(logfile, label + '.opt_attempt1.log')
+            mol.positions = reader_gauss.read_geom(logfile, mol, keep_input=True)
             kwargs = reader_gauss.correct_kwargs(logfile, kwargs)
             mol.calc = Gaussian(**kwargs)
             e = mol.get_potential_energy()  # use the Gaussian optimizer

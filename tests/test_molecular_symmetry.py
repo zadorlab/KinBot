@@ -101,3 +101,28 @@ def methoxy():
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_h_exchange_symmetry_uses_both_final_irc_endpoints():
+    from kinbot.bimol_rate_models import atom_order
+    from kinbot.reaction_path import prepare_irc_saddle
+    from kinbot.molecular_symmetry import reaction_atom_labels
+
+    def hydrogen(xyz, ts=False, labelled=False):
+        point = StationaryPoint('H exchange', 0, 2, atom=['H'] * 3,
+            geom=np.array([[x, 0., 0.] for x in xyz]), wellorts=int(ts))
+        point.isotopes = [2 if labelled else 0, 0, 0]
+        point.characterize()
+        return point
+    points = []
+    for labelled in (False, True):
+        left = hydrogen([0., .74, 4.], labelled=labelled)
+        right = hydrogen([-4., 0., .74], labelled=labelled)
+        for endpoints in ((left, right), (right, left)):
+            ts = hydrogen([-.9, 0., .9], ts=True)
+            ts.rads = [endpoints[0].rads[0]]
+            prepare_irc_saddle(ts, *endpoints)
+            labels = reaction_atom_labels(ts)
+            assert (labels[0] == labels[2]) == (not labelled)
+            points.append(ts)
+    assert sorted(atom_order(points[0], points[1])) == [0, 1, 2]

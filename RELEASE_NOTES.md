@@ -181,6 +181,38 @@ precedence; a saddle rejected later by energy or product processing is not
 replaced by this assumption. `"scission"` and `"force"` retain their individual
 search behavior. No GSM package or GSM execution path is included.
 
+## PES searches after association
+
+`pes` accepts the two-fragment bimolecular input and preserves each fragment's
+charge and multiplicity, together with the total multiplicity, in its initial
+worker. Writing initial and kept inputs preserves collision-energy units.
+Accepted association products and stable products receiving the warned
+PST fallback now enter the existing PES job list, just like molecular products
+of calculated reactions. All distinct configured products are eligible; repeated
+discoveries of the same product start one search. A file lock on the existing
+job list prevents concurrent bimolecular and molecular workers from adding
+duplicates, including ordinary PES searches.
+
+Each molecular input keeps the assigned theory profiles, selected product
+geometry, charge, multiplicity and stereochemical reference. Its search limit
+is the preceding search's limit minus the product's energy plus ZPE relative
+to the preceding reactants; the initial bimolecular reference is the sum of
+the isolated reactant energies plus ZPE. Ordinary product dispatch retains its
+existing starting-geometry choice, energy calculation and I/O retry behavior.
+
+The initial bimolecular network and MESS calculation remain in the reactant-pair
+directory. Subsequent molecular reactions use ordinary PES processing, including
+its existing separation of disconnected MESS networks. Capture and subsequent
+molecular rates are separate calculations. Bimolecular PES workers use the same
+Python environment and KinBot source as their controller. `no-kinbot` reads
+prepared association children from the saved network, retaining the original
+stereochemical reference even when the selected geometry is its mirror; it
+warns about missing child inputs and does not start new KinBot searches.
+MESS execution follows the current `me` and `run_me` settings. Before
+writing the network, PES checks the reaction summary for each selected
+molecular search. If the adduct has a well energy but its search is
+unfinished, PES names the missing summary and preserves the pair calculation.
+
 ## Barrierless reactions from separated reactants
 
 New unforced approach optimizations use Sella in minimum mode, as do KinBot's

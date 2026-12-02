@@ -131,6 +131,9 @@ class ReactionGenerator:
             from kinbot.bimol import (update_bimol_status,
                                       update_ts_topology_from_irc)
             update_ts_topology_from_irc(reaction)
+            if (self.par['rotor_scan'] and not self.par['multi_conf_tst']
+                    and hasattr(reaction, 'prepare_hir_rotors')):
+                reaction.prepare_hir_rotors()
             from kinbot import symmetry
             from kinbot.stereochemistry import (assign_optical_metadata,
                                                  conformer_symmetry)
@@ -229,7 +232,7 @@ class ReactionGenerator:
                         or getattr(getattr(reaction.ts, 'hir', None),
                                    'projection_failure', None))
         self._record_bimol_status(
-            reaction,
+            reaction, final_hir_rotor=getattr(reaction, 'hir_rotor', None),
             selected_ts_job=reaction.ts_source_job,
             final_status=('final_hir_harmonic' if harmonic else 'final_hir_valid'))
         return True

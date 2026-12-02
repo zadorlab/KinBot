@@ -1,5 +1,34 @@
 # Unreleased
 
+Radical addition uses the ordinary `conformer_search` option for reverse
+beta scission. With it off, one structure per product configuration starts
+the search. With it on, the single L1 structure selected by KinBot for each
+product configuration starts its reverse search.
+The separate `bimol_adduct_conformers` setting has been removed.
+
+Before using an optimized addition product for reverse beta scission,
+KinBot checks its bonds, specified stereochemistry, and number of
+vibrational modes. It rejects a recorded optimization failure or an
+imaginary frequency whose magnitude exceeds `imagfreq_threshold` (cm⁻¹).
+
+FairChem now loads the L1 model once for the twelve constrained beta-scission
+steps of a reverse radical-addition search. KinBot applies the same constraints
+and still optimizes the final saddle and follows its IRC separately. If Sella raises an error during a constrained reverse search,
+the FairChem worker marks the step failed even if a trajectory frame
+was already saved.
+
+Bimolecular product preparation and unconstrained minimum optimizations use
+small, reproducible coordinate displacements before optimization to avoid
+remaining at unstable planar or linear structures. This includes the separate
+minimum optimization after an IRC; the IRC itself, frequency checks and
+ordinary unimolecular calculations are unchanged.
+
+Bimolecular reverse scans retain their assigned L1 method instead of the
+older unimolecular scan-method override. Bimolecular summaries and PES plots
+also use the reactant-pair reference rather than a unimolecular MP2 reference
+for these reaction names. Ordinary unimolecular scans and references are
+unchanged.
+
 Bimolecular MESS export rounds each bound-well energy to two decimals in
 kcal/mol before applying `correct_submerged`. Corrected transition states
 therefore cannot fall below their connected wells because of different
@@ -129,6 +158,17 @@ include the energy difference between the reacting molecule and that starting
 molecule. This affected reaction filtering and path selection; retained MESS
 PST energies were calculated separately. Summaries and PES also use the
 corresponding reactant and product energies when L3 results are available.
+## Find addition saddles by reverse beta scission
+
+Generate covalent addition products from the isolated reactant conformers
+and both attack faces. Bend newly formed linear vinyl-radical centres before
+L1 optimization. Once a minimum is established, reuse ordinary L1 beta-scission
+constraints, saddle refinement and final IRC checks. Keep distinct product
+configurations and bond-cutting instructions; merge equivalent optimized
+minima before repeating their scission. Product conformer and seed budgets
+are finite and reported. Set `bimol_addition_search: "scission"` for this
+procedure or `"force"` for the earlier forward procedure.
+
 ## Bimolecular radical addition
 
 Add radical addition to double/triple bonds, including heteroatom multiple

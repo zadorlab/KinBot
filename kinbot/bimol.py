@@ -232,9 +232,13 @@ def build_bimolecular_ts(reaction, qc):
     from kinbot.stereo_identity import canonical_identity
     ts.optical_reference = canonical_identity(species)
     load_calculation_record(ts, qc, reaction.instance_name)
-    endpoints = _l0_endpoint_species(reaction)
+    endpoints = getattr(reaction, 'product_search_endpoints', None)
+    if endpoints is None:
+        endpoints = _l0_endpoint_species(reaction)
+        if not endpoints:
+            raise ValueError(f'Missing configured L0 endpoints for {reaction.instance_name}.')
     if not endpoints:
-        raise ValueError(f'Missing configured L0 endpoints for {reaction.instance_name}.')
+        raise ValueError(f'Missing initial endpoint graphs for {reaction.instance_name}.')
     left, right = endpoints
     ts.optical_reference = canonical_identity(left)
     ts.bond = np.maximum(left.bond, right.bond)
@@ -1665,6 +1669,8 @@ def _initialize_pose_searches(species, par, qc=None):
     for index, reaction in enumerate(species.reac_obj):
         if not getattr(reaction, 'bimol_search', False):
             continue
+        if getattr(reaction, 'product_search_template', False):
+            continue
         _check_force_search_reactants(species, reaction.instance_name, qc)
         values = {field: getattr(species, field)[index] for field in _REACTION_FIELDS}
         species.bimol_pose_searches.append(dict(reaction=reaction, values=values,
@@ -1911,12 +1917,15 @@ def _check_force_search_reactants(species, reaction_name, qc):
 
 def prepare_bimolecular_reactions(species, par, qc):
     """Run generic L0 search, clustering, validation, and L1 promotion."""
+    from kinbot.bimol_scission import initialize_product_searches
+    initialize_product_searches(species, par, qc)
     if par.get('bimol_search_kwargs', {}).get('sequential', True):
         _initialize_pose_searches(species, par, qc)
         advance_pose_searches(species, par, qc)
         return
     indices = [index for index, reaction in enumerate(species.reac_obj)
-               if getattr(reaction, 'bimol_search', False)]
+               if getattr(reaction, 'bimol_search', False)
+               and not getattr(reaction, 'product_search_template', False)]
     if not indices:
         return
 

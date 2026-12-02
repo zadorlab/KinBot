@@ -49,7 +49,7 @@ db.write(mol, name=label, data=data)
 if success:
     with open(logfile, 'a') as f:
         f.write('done\n')
-    label = '{label}_prod'
+{endpoint_symmetry_breaking}    label = '{label}_prod'
     logfile = '{label}_prod.out'
     # start the product optimization
     prod_kwargs = {prod_kwargs}

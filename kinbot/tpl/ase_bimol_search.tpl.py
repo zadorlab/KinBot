@@ -20,12 +20,17 @@ frag_a = StationaryPoint('frag_a', {charge_a}, {mult_a}, atom={atom_a},
                          geom=conformers_a[0])
 frag_b = StationaryPoint('frag_b', {charge_b}, {mult_b}, atom={atom_b},
                          geom=conformers_b[0])
+isotopes_a, isotopes_b = {isotope_labels}
+if any(isotopes_a) or any(isotopes_b):
+    frag_a.isotopes, frag_b.isotopes = isotopes_a, isotopes_b
 frag_a.characterize()
 frag_b.characterize()
 species = StationaryPoint('bimolecular', {charge}, {mult}, atom={atom},
                           geom=np.array({reactant_geom}, dtype=float),
                           fragA=frag_a, fragB=frag_b)
 
+if any(isotopes_a) or any(isotopes_b):
+    species.isotopes = isotopes_a + isotopes_b
 try:
     # Use the controller's separated reactants for atom equivalence. Individual
     # fragment conformers can overlap when stacked without their placement.
@@ -39,7 +44,7 @@ try:
     status, geometries, metadata = find_ts_candidates(
         species, conformers_a, conformers_b, {instance}, {formed_bonds},
         {broken_bonds}, encounter_generator, calculator,
-        os.path.join('bimol', '{reaction_name}'), {search_kwargs},
+        '{pose_directory}', {search_kwargs},
         start_after={start_after},
         product_check=getattr(import_module('{family_module}'), 'product_matches', None))
 except Exception:

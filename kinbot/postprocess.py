@@ -124,6 +124,20 @@ def create_summary_file(species, qc, par):
     for index in range(len(species.reac_inst)):
         reaction = species.reac_obj[index]
         if par.get('bimol'):
+            if getattr(reaction, 'product_search_template', False):
+                from collections import Counter
+                import json
+                states = [state for state in getattr(species, 'bimol_product_searches', [])
+                          if state['reaction'] is reaction]
+                records = [json.loads(state['result_file'].read_text()) for state in states]
+                phases = Counter(record.get('final_status', 'l1_saddle_ready')
+                                 if record['phase'] == 'promoted' else record['phase']
+                                 for record in records)
+                counts = ', '.join(f'{phase}: {count}' for phase, count in sorted(phases.items()))
+                s.append(f'# PRODUCT SEARCH {reaction.instance_name}: {counts or "no usable product guesses"}.')
+                if not getattr(reaction, 'product_enumeration', {}).get('complete', True):
+                    s.append('# Product sampling reached its finite budget; exhaustive coverage is not established.')
+                continue
             # A search that supplied an L1 candidate is not a failed reaction.
             # Keep searches without any candidate visible as failures.
             if (getattr(reaction, 'pose_search_template', False)

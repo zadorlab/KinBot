@@ -1,12 +1,55 @@
 """Exercise queued worker paths and completed endpoint records without QC jobs."""
 
+import json
+import os
 from pathlib import Path
+import subprocess
+from unittest.mock import Mock
 import numpy as np
 import pytest
 from ase.calculators.calculator import Calculator, all_changes
 from ase.db import connect
 from kinbot import kb_path, reader_qchem, utils
 from kinbot.ase_modules.calculators import qchem
+from kinbot.parameters import Parameters
+from kinbot.qc import QuantumChemistry
+
+
+@pytest.mark.parametrize('queue', ['slurm', 'pbs'])
+@pytest.mark.parametrize('job', ['bimol/ch4_oh/search', 'product_spin/ch3_state'])
+def test_orca_nested_worker_starts_from_calculation_directory(
+        tmp_path, monkeypatch, queue, job):
+    root = tmp_path / 'calculation directory'
+    root.mkdir()
+    monkeypatch.chdir(root)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    Path('header').write_text(f'#!/bin/sh\ncd {scratch}\n')
+    Path('input.json').write_text(json.dumps(dict(barrier_threshold=50.,
+        qc='orca', qc_command='orca', queuing=queue, queue_template='header',
+        queue_job_limit=0)))
+    par = Parameters('input.json', show_warnings=False).par
+    par['bimol'] = 1
+    qc = QuantumChemistry(par).l1
+    monkeypatch.setattr(qc, 'check_qc', lambda name: 0)
+    Path(job).parent.mkdir(parents=True)
+    Path(job + '.py').write_text(
+        "from pathlib import Path\nPath('worker-cwd').write_text(str(Path.cwd()))\n")
+    # Only the scheduler submission is simulated. Execute the generated shell
+    # script with a harmless Python worker to check its actual path and cwd.
+    with pytest.MonkeyPatch.context() as patch:
+        process = Mock()
+        process.communicate.return_value = (
+            b'Submitted batch job 123\n' if queue == 'slurm' else b'123.server\n', b'')
+        patch.setattr('kinbot.qc.subprocess.Popen', Mock(return_value=process))
+        qc.submit_qc(job, 1)
+    script = Path(job + ('.sbatch' if queue == 'slurm' else '.pbs'))
+    source = script.read_text()
+    assert f'python {job}.py' in source
+    assert 'rm -rf' not in source
+    subprocess.run(['sh', str(script.resolve())], cwd=scratch,
+                   env=dict(os.environ, PBS_O_WORKDIR=str(root)), check=True)
+    assert Path('worker-cwd').read_text() == str(root)
 
 
 @pytest.mark.parametrize('bimol', [False, True])

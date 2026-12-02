@@ -1,6 +1,7 @@
 import numpy as np
 import os
 import logging
+from dataclasses import dataclass
 from shutil import copyfile
 
 from kinbot.utils import plain_symbols, plain_geometry
@@ -9,6 +10,18 @@ from kinbot.stationary_pt import StationaryPoint
 from kinbot.stereo_identity import require_supported_identity, identity_matches
 
 logger = logging.getLogger('KinBot')
+
+
+@dataclass
+class BimolecularIRCResult:
+    """Optimized endpoints connected by a bimolecular transition state."""
+
+    reactant: StationaryPoint
+    product: StationaryPoint
+    reactant_direction: str
+    product_direction: str
+    product_matches_expected: bool
+    initial_reactant_connected: bool = True
 
 
 class IRC:
@@ -23,7 +36,19 @@ class IRC:
 
     @property
     def qc(self):
+        # A final bimolecular IRC validates the selected TS on its own surface.
+        if self.par['bimol'] and getattr(self.rxn, 'final_irc_name', None):
+            source = getattr(getattr(self.rxn, 'ts', None), 'source_job', None)
+            if source:
+                return self.rxn.qc.for_job(source)
+            level = 'l2' if self.par['high_level'] else 'l1'
+            return self.rxn.qc.for_level(level)
         return self.rxn.qc.for_level('l1')
+
+    def _job_name(self):
+        if self.par['bimol']:
+            return getattr(self.rxn, 'final_irc_name', self.rxn.instance_name)
+        return self.rxn.instance_name
 
     def irc2stationary_pt(self):
         """
@@ -114,11 +139,6 @@ class IRC:
                     return 1
         return 0
 
-    def _job_name(self):
-        if self.par['bimol']:
-            return getattr(self.rxn, 'final_irc_name', self.rxn.instance_name)
-        return self.rxn.instance_name
-
     def check_irc(self):
         instance_name = self._job_name()
         directions = ['Forward', 'Reverse']
@@ -146,9 +166,12 @@ class IRC:
         """
         Carry out the IRC calculation.
         """
-        instance_name = self.rxn.instance_name
-        err, geom = self.qc.get_qc_geom(instance_name,
-                                            self.rxn.species.natom)
+        instance_name = self._job_name()
+        if self.par['bimol'] and getattr(self.rxn, 'ts', None) is not None:
+            geom = np.asarray(self.rxn.ts.geom)
+        else:
+            err, geom = self.qc.get_qc_geom(
+                self.rxn.instance_name, self.rxn.species.natom)
         directions = ['Forward', 'Reverse']
         for direction in directions:
             irc_name = '{}_IRC_{}'.format(instance_name, direction[0])
@@ -162,7 +185,9 @@ class IRC:
                 code = 'gaussian'  # Sella
                 Code = 'Gaussian'  # Sella
                 # copy the chk file
-                if os.path.exists(instance_name + '.chk'):
+                if self.par['bimol'] and getattr(self.rxn, 'final_irc_name', None):
+                    start_from_geometry = 1
+                elif os.path.exists(instance_name + '.chk'):
                     copyfile(instance_name + '.chk', irc_name + '.chk')
                 else:
                     start_from_geometry = 1
@@ -184,6 +209,11 @@ class IRC:
                                                   self.rxn.species.nel,
                                                   irc=direction.lower(),
                                                   start_from_geom=start_from_geometry)
+            if self.par['bimol'] and start_from_geometry and self.qc.qc == 'gauss':
+                # The final bimolecular IRC uses the selected TS coordinates,
+                # not the discovery checkpoint and its force constants.
+                kwargs['irc'] = ','.join(option for option in kwargs['irc'].split(',')
+                                         if option.upper() != 'RCFC')
             prod_kwargs = self.qc.get_qc_arguments(irc_name + '_prod', self.rxn.species.mult, self.rxn.species.charge, self.rxn.species.nel)
             if self.qc.qc == 'gauss':
                 #prod_kwargs['opt'] = 'CalcFC, Tight'
@@ -197,7 +227,11 @@ class IRC:
                 kwargs.pop('guess', None)
                 prod_kwargs.pop('opt', None)
                 prod_kwargs.pop('freq', None)
-                template_file = f'{kb_path}/tpl/ase_sella_irc.tpl.py'
+                if self.par['bimol']:
+                    template_file = (
+                        f'{kb_path}/tpl/ase_sella_bimol_irc.tpl.py')
+                else:
+                    template_file = f'{kb_path}/tpl/ase_sella_irc.tpl.py'
             else:
                 template_file = f'{kb_path}/tpl/ase_{self.qc.qc}_irc.tpl.py'
             template = open(template_file, 'r').read()
@@ -205,7 +239,6 @@ class IRC:
                                        frequency_mode=self.qc.frequency_mode,
                                        optimizer=self.qc.optimizer,
                                        profiled=self.qc.theory_level is not None,
-                                       bimol=bool(self.par['bimol']),
                                        kwargs=kwargs,
                                        prod_kwargs=prod_kwargs,
                                        atom=plain_symbols(self.rxn.species.atom),
@@ -218,10 +251,13 @@ class IRC:
                                        sella_kwargs=self.qc.par['sella_kwargs'],  # Sella
                                        fmax=self.qc.par['sella_fmax'],
                                        steps=self.qc.par['sella_steps'],
+                                       irc_maxpoints=(self.par['irc_maxpoints']
+                                                      if self.par['bimol'] else 100),
                                        fc_model_path=self.qc.par['fc_model_path'],
                                        fc_task_name=self.qc.par['fc_task_name'],
                                        fc_device=self.qc.par['fc_device'],
                                        fc_compile=self.qc.par.get('fc_compile', False),
+                                       bimol=bool(self.par['bimol']),
                                        )
 
             with open('{}.py'.format(irc_name), 'w') as f:

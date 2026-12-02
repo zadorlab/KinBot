@@ -3,6 +3,7 @@
 import copy
 import unittest
 import os
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,6 +14,8 @@ from ase.build import molecule
 from ase.calculators.calculator import Calculator, all_changes
 from kinbot import bimol
 from kinbot.bimol_network import symmetry_rmsd
+from kinbot.parameters import Parameters
+from kinbot.qc import QuantumChemistry
 from kinbot.reactions.reac_abstraction import _roles, generate_encounters
 from kinbot.stationary_pt import StationaryPoint
 
@@ -41,6 +44,13 @@ def combined(first, second, mult=2):
                               fragA=first, fragB=second)
     species.characterize()
     return species
+
+
+def default_parameters():
+    with TemporaryDirectory() as directory:
+        path = Path(directory, 'input.json')
+        path.write_text(json.dumps({'barrier_threshold': 50.}))
+        return Parameters(path).par
 
 
 class TestBimol(unittest.TestCase):
@@ -238,6 +248,70 @@ class TestBimol(unittest.TestCase):
         self.assertEqual(len(geometries), 1)
         self.assertEqual(metadata['attempts'][0]['status'], 'error')
         self.assertEqual(metadata['attempts'][1]['conformers'], [0, 0])
+
+    @patch('kinbot.qc.connect')
+    def test_l0_command_is_independent_from_l1(self, _):
+        parameters = default_parameters()
+        parameters.update({'bimol': 1, 'qc_command': '/opt/qchem',
+                           'l0_qc_command': '/opt/qchem-l0'})
+        qc = QuantumChemistry(parameters)
+        self.assertEqual(qc.qc_command, '/opt/qchem')
+        self.assertEqual(qc.for_level('l0').qc_command, '/opt/qchem-l0')
+
+        parameters['l0_qc_command'] = ''
+        Path('different_command').mkdir()
+        os.chdir('different_command')
+        qc = QuantumChemistry(parameters)
+        self.assertEqual(qc.for_level('l0').qc_command, 'g16')
+
+    @patch('kinbot.qc.connect')
+    def test_l0_sella_defaults_do_not_mutate_l1_settings(self, _):
+        parameters = default_parameters()
+        parameters.update({'qc': 'gauss', 'use_sella': 0,
+                           'l0_qc': 'orca', 'sella_kwargs': {}})
+        qc = QuantumChemistry(parameters)
+        level = qc.for_level('l0')
+        self.assertEqual(qc.par['sella_kwargs'], {})
+        self.assertTrue(level.par['sella_kwargs']['internal'])
+        self.assertFalse(qc.use_sella)
+        self.assertTrue(level.use_sella)
+
+    @patch('kinbot.qc.connect')
+    def test_queue_limit_one_allows_the_first_job(self, _):
+        parameters = default_parameters()
+        parameters.update({'queuing': 'slurm', 'queue_job_limit': 1,
+                           'username': 'guest'})
+        qc = QuantumChemistry(parameters)
+        with patch('kinbot.qc.subprocess.check_output', return_value=b''):
+            self.assertEqual(qc.limit_jobs(), 0)
+
+    def test_failed_l1_refinement_keeps_valid_l0_ts(self):
+        with TemporaryDirectory() as directory:
+            old = Path.cwd()
+            path = Path(directory, 'bimol/search/c0000_0001/p002/candidate_03')
+            try:
+                os.chdir(directory)
+                path.mkdir(parents=True)
+                Path(path, 'result.json').write_text(
+                    json.dumps({'saddle': True}))
+                reaction = SimpleNamespace(
+                    search_parent='search',
+                    search_candidate={'directory': str(path)})
+                bimol.update_bimol_status(reaction, l1_valid=False,
+                                          final_status='failed')
+            finally:
+                os.chdir(old)
+            result = json.loads(Path(path, 'result.json').read_text())
+            self.assertFalse(result['l1_valid'])
+            old = Path.cwd()
+            try:
+                os.chdir(directory)
+                bimol.update_bimol_status(reaction, l1_valid=True,
+                                          final_status='final_irc_valid')
+            finally:
+                os.chdir(old)
+            result = json.loads(Path(path, 'result.json').read_text())
+            self.assertTrue(result['l1_valid'])
 
     def test_symmetry_rmsd_handles_equivalent_atom_permutations(self):
         first = stationary(molecule('CH4'), 1)

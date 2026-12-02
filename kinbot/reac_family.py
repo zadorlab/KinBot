@@ -218,7 +218,7 @@ def carry_out_reaction(rxn, step, command, bimol=0):
             template_file = f'{kb_path}/tpl/ase_{qc.qc}_ts_end.tpl.py'
         template = open(template_file, 'r').read()
     
-        template = template.format(label=rxn.instance_name,
+        template = template.format(label=rxn.instance_name, bimol=bimol,
                                 frequency_mode=qc.frequency_mode, optimizer=qc.optimizer,
                                 profiled=qc.theory_level is not None,
                                    kwargs=kwargs,

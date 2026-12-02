@@ -24,7 +24,7 @@ class ProductSpinSelection:
     checks use the existing ASE database, theory routes, and product jobs.
     """
 
-    def __init__(self, endpoint):
+    def __init__(self, endpoint, preserve_labels=False):
         self.total = int(endpoint.mult)
         self.charge = int(endpoint.charge)
         fragments, maps = endpoint_snapshot(endpoint).start_multi_molecular(vary_charge=True)
@@ -35,7 +35,8 @@ class ProductSpinSelection:
         for fragment, atoms in zip(fragments, maps):
             slots.setdefault(tuple(map(int, atoms)), []).append(fragment)
         self.maps = list(slots)
-        self.states, self.maps, self.combinations, excite = fragment_state_combinations(endpoint)
+        self.states, self.maps, self.combinations, excite = fragment_state_combinations(
+            endpoint, preserve_labels=preserve_labels)
         chosen = self.combinations[0]
         # A single allowed charge placement still needs this selection: the
         # ordinary charge ranking also considers spin-incompatible placements.

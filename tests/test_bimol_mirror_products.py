@@ -134,3 +134,24 @@ def test_global_reflection_must_match_both_endpoint_configurations(reflect_entra
     assert len(network.transitions) == 2
     assert all(bool(transition['endpoint_conflicts']) != reflect_entrance
                for transition in network.transitions)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('invalid_lower', [False, True])
+def test_mirror_additions_use_lowest_valid_complete_saddle(tmp_path, reverse, invalid_lower):
+    saved = completed_network().as_dict()
+    paths = saved['rate_models']['pathways']
+    assert len(paths) == 2
+    lower, higher = [p['stationary_point'] for p in paths]
+    lower['zpe'] -= .002
+    if invalid_lower:
+        lower['thermochemistry']['thermochemical_frequencies_cm-1'] = []
+    if reverse:
+        paths.reverse()
+    writer = BimolecularMESS(parameters(tmp_path), saved)
+    selected = [p['stationary_point'] for p in writer.models['pathways']]
+    expected = higher if invalid_lower else lower
+    assert all(p['zpe'] == expected['zpe'] and p['thermochemistry'] == expected['thermochemistry']
+               for p in selected)
+    assert sum(bool(p.get('reflected_model')) for p in selected) == 1
+    assert lower['zpe'] != higher['zpe']

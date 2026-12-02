@@ -251,36 +251,10 @@ def _main():
 
     # BIMOLECULAR REACTANTS
     elif par['bimol'] == 1:
-        from kinbot.bimol import validate_search_kwargs
-        bimol_settings = validate_search_kwargs(par['bimol_search_kwargs'])
-        fragments = {'frag_a': None, 'frag_b': None} 
-        # initialize the reacting fragments
-        charge = 0
-        for ii, frag in enumerate(fragments):
-            fragments[frag] = StationaryPoint(frag,
-                                              par['charge'][ii],
-                                              par['mult'][ii],
-                                              structure=par['structure'][ii])
-            fragments[frag].characterize()
-            require_supported_identity(fragments[frag])
-            fragments[frag].name = routing_name(fragments[frag])
-            charge += par['charge'][ii]
-         
-        # this is just formally a well
-        well0 = StationaryPoint('bimolecular',
-                                par['charge'],
-                                par['mult'][2],
-                                smiles=par['smiles'],
-                                structure=par['structure'],
-                                fragA=fragments['frag_a'],
-                                fragB=fragments['frag_b'],
-                                bimol_extra_distance=bimol_settings['encounter_extra_distance'],
-                                )
-        well0.characterize()
-        well0.short_name = 'w1'
-        well0.chemid = '_'.join(sorted(str(frag.chemid) for frag in fragments.values()))
-        well0.name = routing_name(well0)
- 
+        from kinbot.bimol import prepare_reactants
+        well0 = prepare_reactants(par)
+        fragments = {'frag_a': well0.fragA, 'frag_b': well0.fragB}
+
         qc = QuantumChemistry(par)
 
         logger.info('\tStarting optimization of fragments...')
@@ -346,6 +320,8 @@ def _main():
             logger.info('\tStarting bimolecular reaction search...')
             rf = ReactionFinderBimol(well0, par, qc)
             rf.find_reactions()
+            from kinbot.bimol_association import prepare as prepare_association
+            prepare_association(well0, par, qc)
             rg = ReactionGenerator(well0, par, qc, input_file)
             rg.generate()
 

@@ -41,10 +41,15 @@ def initialize_product_searches(species, par, qc):
     species.bimol_product_searches = []
     if not par.get('bimol'):
         return
+    from kinbot.bimol_association import (covered_product_keys, product_key,
+                                          has_saved_search)
+    covered = covered_product_keys(species)
     additions = [(index, reaction) for index, reaction in enumerate(species.reac_obj)
                  if getattr(reaction, 'bimol_search', False)
                  and getattr(reaction, 'family_name', None) == 'R_Addition_MultipleBond'
-                 and par.get('bimol_addition_search', 'auto') in {'auto', 'scission'}]
+                 and par.get('bimol_addition_search', 'auto') in {'auto', 'scission'}
+                 and (not getattr(reaction, 'association_covered', None)
+                      or has_saved_search(reaction))]
     if not additions:
         return
     from kinbot.bimol_adducts import enumerate_adducts
@@ -79,6 +84,8 @@ def initialize_product_searches(species, par, qc):
                 atom=species.atom, geom=np.asarray(seed['geom']))
             _fragment_labels(species, point)
             point.characterize()
+            if not directory.exists() and product_key([point]) in covered:
+                continue
             directory.mkdir(parents=True, exist_ok=True)
             result_file = directory / 'result.json'
             if result_file.exists():
@@ -155,6 +162,7 @@ def _select_product_job(state, par, qc, states):
 
 def _minimum(state, species, qc, job=None, *, imagfreq_threshold=50.):
     """Check the optimized product before opening its mapped bonds."""
+    from kinbot.bimol_association import check_product_minimum
     job = job or state['job']
     rows = list(qc.db.select(name=job))
     if not rows:
@@ -259,6 +267,10 @@ def advance_product_searches(species, par, qc):
                     _record(state, phase='product_failed',
                             error='The sampled product conformer has no L1 result.')
                     continue
+                if getattr(state['reaction'], 'association_covered', None):
+                    state['done'] = True
+                    _record(state, phase='association_covered')
+                    continue
                 suffix = state['job'][len(routing_name(state['point'])):]
                 backend.qc_opt(state['point'], state['point'].geom, ext=suffix,
                                initial_product=True)
@@ -319,6 +331,12 @@ def advance_product_searches(species, par, qc):
             state['scission'] = RAdditionMultipleBond(point, qc, par,
                 state['seed']['instance'], reverse_name)
             state['scission'].search_from_product = True
+            from kinbot.bimol_association import covered_product_keys, product_key
+            if (product_key([point]) in covered_product_keys(species)
+                    and backend.check_qc(reverse_name) == 0):
+                state['done'] = True
+                _record(state, phase='association_covered')
+                continue
             _record(state, phase='scission', product_job=state['job'],
                 product_identity=canonical_identity(point), product_energy_hartree=point.energy,
                 product_zpe_hartree=point.zpe)
@@ -351,6 +369,7 @@ def advance_product_searches(species, par, qc):
 def intended_addition_products(species, reaction):
     """Keep stable generated products with their intended configuration."""
     from kinbot.stereo_identity import _strings
+    from kinbot.bimol_association import check_product
     products = {}
     for state in getattr(species, 'bimol_product_searches', []):
         point = state.get('minimum')
@@ -380,6 +399,7 @@ def recover_addition_minimum(species, reaction, requested, par, qc):
             or not getattr(reaction, 'initial_reactant_connected', False)
             or len(reaction.products) != 1):
         return None
+    from kinbot.bimol_association import check_product
     from kinbot.species_routing import register_optimized_product
     backend = qc.for_level('l1')
     identity = canonical_identity(requested)
@@ -412,36 +432,3 @@ def recover_addition_minimum(species, reaction, requested, par, qc):
             continue
         return product, state['job']
     return None
-
-
-def check_product_minimum(point, threshold):
-    """Check the energies and the full vibrational spectrum of a product."""
-    from kinbot.frequencies import LINEAR_ANGLE_TOLERANCE, max_bend_deviation
-    values = np.asarray(point.freq)
-    counts = {0} if point.natom == 1 else {1} if point.natom == 2 else {3 * point.natom - 6}
-    if point.natom > 2 and max_bend_deviation(point.geom, point.bond) <= LINEAR_ANGLE_TOLERANCE:
-        counts.add(3 * point.natom - 5)
-        # A slightly bent minimum can legitimately have 3N-6 modes. An
-        # exactly linear molecule has only two rotational degrees of freedom.
-        if np.linalg.matrix_rank(point.geom - point.geom[0]) == 1:
-            counts.discard(3 * point.natom - 6)
-    if values.ndim != 1 or values.size not in counts:
-        raise ValueError(f'The product has {values.size} frequencies for its minimum; expected '
-                         + ' or '.join(str(n) for n in sorted(counts)) + '.')
-    if (not np.isfinite(point.energy + point.zpe) or not np.isfinite(values).all()
-            or np.any(values == 0) or np.any(values < -threshold)):
-        raise ValueError('The product lacks finite minimum energies and frequencies.')
-
-
-def check_product(point, expected, threshold):
-    """Require a real minimum with the same configured covalent product."""
-    import networkx as nx
-    from kinbot.stereo_identity import canonical_identity
-    point.characterize()
-    check_product_minimum(point, threshold)
-    graph = nx.from_numpy_array(np.asarray(point.bond01))
-    if not nx.is_connected(graph):
-        raise ValueError('The association product dissociated during ordinary optimization.')
-    identity = canonical_identity(point)
-    if identity.get('status') != 'assigned' or identity.get('id') != expected:
-        raise ValueError('Ordinary optimization changed the configured association product.')

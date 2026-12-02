@@ -3,9 +3,10 @@ import json
 import pickle
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace as NS
+from types import MethodType, SimpleNamespace as NS
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from ase import Atoms
 from ase.db import connect
@@ -13,6 +14,7 @@ from ase.db import connect
 from kinbot import bimol
 from kinbot.parameters import Parameters
 from kinbot.qc import QuantumChemistry
+from tests.test_bimol_addition import enumerate_sites, pair
 
 
 SEARCH = bimol.search_job('ethyl_pair', sequential=True)
@@ -161,6 +163,51 @@ def test_restart_recognizes_the_interrupted_submission(tmp_path, monkeypatch, jo
     assert restarted.check_qc(job) == 'running'
     clock[0] = 61.
     assert restarted.check_qc(job) == 'error'
+
+
+def completed_search_writer(tmp_path, sequential=False):
+    species = pair('C=C', '[OH]')
+    finder = enumerate_sites(species)
+    par = dict(finder.par, bimol_addition_search='auto',
+               bimol_search_kwargs={'sequential': sequential})
+    database = connect(str(tmp_path / 'kinbot.db'))
+    submissions = []
+
+    def completed(job, template, values, submitted_species):
+        submissions.append((job, values))
+        database.write(Atoms(species.atom, positions=species.geom), name=job,
+            data=dict(status='normal', search=dict(candidates=[], exhausted=True)))
+        return job
+
+    def status(job):
+        rows = list(database.select(name=job))
+        return rows[-1].data['status'] if rows else 0
+
+    qc = NS(db=database, par=par, check_qc=status,
+        _bimol_template_values=lambda *args: {'search_kwargs': {'sequential': sequential}},
+        _write_bimol_job=completed)
+    qc.qc_bimol_search = MethodType(QuantumChemistry.qc_bimol_search, qc)
+    return species, par, qc, submissions
+
+
+def test_explicit_retry_policy_reaches_name_and_worker_without_changing_input(tmp_path):
+    species, par, qc, submissions = completed_search_writer(tmp_path, sequential=False)
+    reaction = species.reac_obj[0]
+    qc.qc_bimol_search(reaction, sequential=True)
+    job, values = submissions[0]
+    assert job == bimol.search_job(reaction.instance_name, sequential=True)
+    assert values['search_kwargs']['sequential'] is True
+    assert par['bimol_search_kwargs']['sequential'] is False
+
+
+def test_default_writer_keeps_explicit_exhaustive_input_policy(tmp_path):
+    species, par, qc, submissions = completed_search_writer(tmp_path, sequential=False)
+    reaction = species.reac_obj[0]
+    qc.qc_bimol_search(reaction)
+    job, values = submissions[0]
+    assert job == bimol.search_job(reaction.instance_name, sequential=False)
+    assert values['search_kwargs']['sequential'] is False
+    assert par['bimol_search_kwargs']['sequential'] is False
 
 
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])

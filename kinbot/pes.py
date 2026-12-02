@@ -1916,6 +1916,17 @@ def write_input(input_file, species, threshold, threshold_L2, root, me):
     # make a new parameters instance and overwrite some keys
     input_file = '{}'.format(input_file)
     par2 = Parameters(input_file).par
+    if par2.get('bimol'):
+        # An addition product is one molecule; its continuation uses ordinary
+        # unimolecular families. Freeze the parent's assigned theories before
+        # clearing bimol, which otherwise changes the default L0 calculator.
+        from dataclasses import asdict
+        from kinbot.theory import resolve_profiles
+        for level, profile in resolve_profiles(par2).items():
+            values = asdict(profile)
+            values.pop('name')
+            par2[f'{level}_profile'] = values
+        par2['bimol'] = 0
     validate_theory_restart(par2, directory)
     # overwrite the title
     par2['title'] = routing_name(species)

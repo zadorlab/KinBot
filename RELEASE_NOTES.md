@@ -129,6 +129,16 @@ include the energy difference between the reacting molecule and that starting
 molecule. This affected reaction filtering and path selection; retained MESS
 PST energies were calculated separately. Summaries and PES also use the
 corresponding reactant and product energies when L3 results are available.
+## Bimolecular radical addition
+
+Add radical addition to double/triple bonds, including heteroatom multiple
+bonds, cumulenes and rings. Enumerate distinct attachments and both faces,
+retain specified reactant stereochemistry, and identify the actual products
+from IRC endpoints. Migrations and other unexpected connections remain in
+the network. Encounter positions and incoming-radical rotations are varied
+independently within a fixed pose budget; clashes and equivalent poses are
+removed before quantum-chemistry calculations. Ordinary unimolecular
+addition retains its existing treatment.
 
 ## H-abstraction encounter and product handling
 

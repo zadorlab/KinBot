@@ -3,9 +3,11 @@ import sys
 import logging
 
 from kinbot.reactions.reac_abstraction import Abstraction
+from kinbot.reactions.reac_bimol_addition import BimolecularAddition
 from kinbot.species_routing import routing_name
-from kinbot.stereochemistry import (refine_equivalence_group, stereotopic_classes,
+from kinbot.stereochemistry import (motif_identity, refine_equivalence_group, stereotopic_classes,
                                      stereotopic_site_signature)
+from kinbot.stereo_identity import require_supported_identity
 
 logger = logging.getLogger('KinBot')
 
@@ -42,6 +44,7 @@ class ReactionFinderBimol:
         self.site_metadata = {}
         self._stereotopic_cache = {}
         self._site_signature_cache = {}
+        self._addition_sites = {}
 
     def _site_classes(self, species, atoms):
         key = (id(species), tuple(sorted(int(atom) for atom in atoms)))
@@ -62,6 +65,7 @@ class ReactionFinderBimol:
         """
 
         reaction_names = {'abstraction': self.search_abstraction,
+                          'R_Addition_MultipleBond': self.search_addition,
                           }
 
         if 'combinatorial' in self.families:
@@ -196,6 +200,45 @@ class ReactionFinderBimol:
         
         return 0
 
+    def search_addition(self, natomA, atomA, bondA, radA, uniqA,
+                        natomB, atomB, bondB, radB, uniqB, shiftA, shiftB):
+        """Enumerate attachments, merging equivalent sites and resonance drawings."""
+        name = 'R_Addition_MultipleBond'
+        reactions = self.reactions.setdefault(name, [])
+        identity = require_supported_identity(self.species)
+        for radical in np.flatnonzero(np.asarray(radA) == 1):
+            for attacked in range(natomB):
+                partners = np.flatnonzero(np.asarray(bondB)[attacked] > 1)
+                if not len(partners):
+                    continue
+                r, a = int(radical + shiftA), int(attacked + shiftB)
+                # The pi partner can change between resonance drawings (for
+                # example central allene attack); the new R-A bond cannot.
+                site = motif_identity(self.species, [r, a])
+                key = site['mirror_family_id']
+                if key not in self._addition_sites:
+                    instance = [r, a]
+                    self._addition_sites[key] = instance
+                    reactions.append(instance)
+                    self.site_metadata[tuple(instance)] = {
+                        'stereopath_id': f'{name}:{key}',
+                        'site_degeneracy': 0, 'site_members': {},
+                        'site_relations': {}, 'site_tuples': [],
+                        'allow_reflection': not identity['is_chiral_configuration'],
+                    }
+                metadata = self.site_metadata[tuple(self._addition_sites[key])]
+                pair = {'radical': r, 'attacked_atom': a}
+                if pair not in metadata['site_tuples']:
+                    metadata['site_tuples'].append(pair)
+                metadata['site_degeneracy'] = len(metadata['site_tuples'])
+                for role in pair:
+                    members = sorted({item[role] for item in metadata['site_tuples']})
+                    metadata['site_members'][role] = members
+                    classes = refine_equivalence_group(self.species, members)
+                    metadata['site_relations'][role] = (
+                        classes[0]['relation'] if len(classes) == 1 else 'diastereotopic')
+        return 0
+
     def reaction_matrix(self, reac_list, reac_id):
         """ 
         Create arrays to store all reactions for species.
@@ -215,26 +258,32 @@ class ReactionFinderBimol:
         reac_name: the base name of the file to run - created for each reaction later
         """
         
-        self.species.reac_type += [reac_id for i in range(len(reac_list))]
-        self.species.reac_inst += reac_list
-        self.species.reac_step += [0 for i in range(len(reac_list))]
-        self.species.reac_scan_energy += [[] for i in range(len(reac_list))]
-        self.species.reac_ts_done += [0 for i in range(len(reac_list))] 
-        self.species.reac_ts_geom += [0 for i in range(len(reac_list))]
-        self.species.reac_ts_freq += [0 for i in range(len(reac_list))]
-        
-        for i in range(len(reac_list)):
-            if reac_id == 'abstraction':
-                name = routing_name(self.species) + '_' + reac_id + '_' + str(reac_list[i][0] + 1) + '_' + str(reac_list[i][1] + 1) + '_' + str(reac_list[i][2] + 1)
-                self.species.reac_name.append(name)
-                reaction = Abstraction(
-                    self.species, self.qc, self.par, reac_list[i], name)
+        classes = {'abstraction': Abstraction,
+                   'R_Addition_MultipleBond': BimolecularAddition}
+        for instance in reac_list:
+            # Each face needs its own sequential search: finding a saddle on
+            # the first face must not stop the search on the opposite face.
+            faces = (0, 1) if reac_id == 'R_Addition_MultipleBond' else (None,)
+            for face in faces:
+                name = (routing_name(self.species) + '_' + reac_id + '_'
+                        + '_'.join(str(atom + 1) for atom in instance))
+                if face is not None:
+                    name += f'_face{face}'
+                reaction = classes[reac_id](self.species, self.qc, self.par, instance, name)
+                if face is not None:
+                    reaction.addition_face = face
                 for key, value in self.site_metadata.get(
-                        tuple(reac_list[i]), {}).items():
+                        tuple(instance), {}).items():
                     setattr(reaction, key, value)
+                self.species.reac_type.append(reac_id)
+                self.species.reac_inst.append(instance)
+                self.species.reac_step.append(0)
+                self.species.reac_scan_energy.append([])
+                self.species.reac_ts_done.append(0)
+                self.species.reac_ts_geom.append(0)
+                self.species.reac_ts_freq.append(0)
+                self.species.reac_name.append(name)
                 self.species.reac_obj.append(reaction)
-            else:
-                self.species.reac_name.append(0)
         return 0
 
     def new_reaction(self, rxns, name, a=None, b=None, c=None, d=None, e=None, length=None, full=False, cross=False):

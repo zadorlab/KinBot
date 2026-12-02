@@ -1,0 +1,209 @@
+"""PES single-point corrections use the selected well and saddle vibrations."""
+import json
+import logging
+from pathlib import Path
+
+import pytest
+from ase import Atoms
+from ase.db import connect
+
+from kinbot import constants, pes
+from kinbot.parameters import Parameters
+from kinbot.run_format import ensure_current_run
+from kinbot.stationary_pt import StationaryPoint
+
+
+@pytest.mark.parametrize('saddle_complete', [True, False])
+def test_pes_first_and_second_pass_use_same_selected_zpe(tmp_path, monkeypatch, saddle_complete):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    Path('input.json').write_text(json.dumps(dict(
+        barrier_threshold=100., conformer_search=1, high_level=0, rotor_scan=0,
+        me=0, L3_calc=1, single_point_qc='orca', single_point_key='SCF Energy',
+        queuing='local')))
+    par = Parameters('input.json').par
+
+    hcn = Atoms('HCN', positions=[[-1.06, 0, 0], [0, 0, 0], [1.16, 0, 0]])
+    hnc = hcn.copy()
+    hnc.positions[0, 0] = 2.16
+    wells = []
+    for atoms in (hcn, hnc):
+        well = StationaryPoint.from_ase_atoms(atoms, charge=0, mult=1)
+        well.characterize()
+        wells.append(str(well.chemid))
+    base, product = wells
+    ensure_current_run(base, create=True)
+    Path(base, 'xyz').mkdir()
+    worker = Path(base, 'orca')
+    worker.mkdir()
+    saddle = base + '_intra_H_migration_1_2_3'
+    record = dict(schema='kinbot.stereopath.v1', id='ordinary', reaction=saddle)
+    Path(base, f'summary_{base}.out').write_text(
+        '\n' * 5 + '# kinbot_stereopath ' + json.dumps(record)
+        + f'\nSUCCESS 1.0 {saddle} {product}\n')
+    database = connect(f'{base}/kinbot.db')
+    for name, atoms, energy, zpe in [
+            (f'conf/{base}_low', hcn, -93., .015),
+            (f'conf/{product}_low', hnc, -92.99, .014),
+            (saddle, hcn, -92.92, .018),
+            (f'conf/{saddle}_low', hcn, -92.93, .012)]:
+        database.write(atoms, name=name, data=dict(status='normal',
+                       energy=energy / constants.EVtoHARTREE, zpe=zpe))
+    for name, energy in ((base, -94.), (product, -93.99), (saddle, -93.96)):
+        if name != saddle or saddle_complete:
+            (worker / f'{name}_property.txt').write_text(f'SCF Energy {energy}\n')
+
+    expected = ((.04 if saddle_complete else .07) + .012 - .015) * constants.AUtoKCAL
+    for _ in range(2):
+        pes.postprocess(par, [base], 'all', [], 27.)
+        line = next(row for row in Path('pesviewer.inp').read_text().splitlines()
+                    if row.startswith(saddle + ' '))
+        assert float(line.split()[1]) == pytest.approx(expected, abs=.005)
+
+
+@pytest.mark.parametrize('code,filename,line', [
+    ('molpro', 'saddle.out', ' SETTING ENERGY = -93.96'),
+    ('gauss', 'saddle_high.log', ' ENERGY = -9.396D+01'),
+    ('orca', 'saddle_property.txt', ' ENERGY -93.96'),
+])
+def test_partial_root_l3_output_does_not_hide_finished_worker(tmp_path, monkeypatch,
+                                                                code, filename, line):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    directory = Path('well') / code
+    directory.mkdir(parents=True)
+    root = Path(code) / filename
+    worker = directory / filename
+    par = dict(single_point_qc=code, single_point_key='ENERGY')
+    worker.write_text('starting calculation\n')
+    pes.copy_from_kinbot('well', code)
+    assert pes.get_l3energy('saddle', par, 'well')[0] == 0
+
+    worker.write_text(line + '\n')
+    pes.copy_from_kinbot('well', code)
+    assert pes.get_l3energy('saddle', par, 'well') == (1, -93.96)
+    # A stale copy in the PES directory must not mask a recalculated worker.
+    root.write_text(line.replace('93.96', '97.96').replace('9.396', '9.796') + '\n')
+    pes.copy_from_kinbot('well', code)
+    assert pes.get_l3energy('saddle', par, 'well') == (1, -93.96)
+    worker.unlink()
+    assert pes.get_l3energy('saddle', par, 'well') == (1, -97.96)
+
+
+def test_l3_uses_the_worker_selected_for_the_well_zpe(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    par = dict(single_point_qc='molpro', single_point_key='ENERGY')
+    atoms = Atoms('HCN', positions=[[-1.06, 0., 0.], [0., 0., 0.], [1.16, 0., 0.]])
+    well = StationaryPoint.from_ase_atoms(atoms, charge=0, mult=1)
+    well.characterize()
+    name = str(well.chemid)
+    for worker, e, zpe in [('first', -93., .015), ('second', -93.004, .012)]:
+        ensure_current_run(worker, create=True)
+        directory = Path(worker, 'molpro')
+        directory.mkdir()
+        database = connect(f'{worker}/kinbot.db')
+        database.write(atoms, name=name + '_well', data=dict(status='normal',
+                       energy=e / constants.EVtoHARTREE, zpe=zpe))
+        atoms.positions[0, 0] += .03
+    first = Path('first/molpro', name + '.out')
+    first.write_text(' SETTING ENERGY = -94.000\n')
+    pes.copy_from_kinbot('first', 'molpro')
+    def selected_energy():
+        return pes.get_energy(['first', 'second'], name, 0, 0, par=par, with_l3=True)
+    assert selected_energy()[2][0] == 0
+    root = Path('molpro', name + '.out')
+    root.write_text(first.read_text() + ' Molpro calculation terminated\n')
+    assert selected_energy()[2][0] == 0
+    Path('second/molpro', name + '.out').write_text(' SETTING ENERGY = -94.008\n')
+    _, zpe, l3 = selected_energy()
+    assert zpe == .012 and l3 == (1, -94.008)
+
+
+@pytest.mark.parametrize('code,name,energy', [
+    ('gauss', 'hcn.log', ' ENERGY = -94.0'),
+    ('molpro', 'hcn.out', ' SETTING ENERGY = -94.0'),
+    ('orca', 'hcn_property.txt', ' ENERGY -94.0'),
+])
+def test_central_single_point_must_match_selected_worker(tmp_path, monkeypatch, code, name, energy):
+    from ase.units import Bohr
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    root = Path(code)
+    worker = Path('selected', code)
+    root.mkdir()
+    worker.mkdir(parents=True)
+    atoms = Atoms('HCN', positions=[[-1.06, 0, 0], [0, 0, 0], [1.16, 0, 0]])
+    par = dict(single_point_qc=code, single_point_key='ENERGY', queuing='slurm')
+    batch = set()
+    suffix = '.com' if code == 'gauss' else '.inp'
+    (worker / ('hcn' + suffix)).write_text('H -1.06 0 0\nC 0 0 0\nN 1.16 0 0\n')
+    (worker / 'hcn.slurm').write_text('# selected job\n')
+    (root / ('hcn' + suffix)).write_text('H -1.09 0 0\nC 0 0 0\nN 1.16 0 0\n')
+    for ch, matches in [(-1.09, False), (-1.06, True)]:
+        if code == 'gauss':
+            geom = (' Standard orientation:\n -----\n Center Atomic Atomic Coordinates\n'
+                    ' Number Number Type X Y Z\n -----\n'
+                    f' 1 1 0 {ch} 0 0\n 2 6 0 0 0 0\n 3 7 0 1.16 0 0\n')
+        elif code == 'orca':
+            geom = f'!GEOMETRY!\n Coordinates:\n 0 H {ch} 0 0\n 1 C 0 0 0\n 2 N 1.16 0 0\n'
+        else:
+            geom = (' ATOMIC COORDINATES\n NR ATOM CHARGE X Y Z\n\n'
+                    f' 1 H 1.00 {ch / Bohr} 0 0\n 2 C 6.00 0 0 0\n 3 N 7.00 {1.16 / Bohr} 0 0\n')
+        (root / name).write_text(geom + energy + '\n')
+        result = pes.get_l3energy('hcn', par, 'selected', atoms, True, batch)
+        assert result == ((1, -94.) if matches else (0, -1))
+    assert batch == {'hcn'}
+    assert (root / ('hcn' + suffix)).read_bytes() == (worker / ('hcn' + suffix)).read_bytes()
+
+
+@pytest.mark.parametrize('code', ['molpro', 'orca'])
+@pytest.mark.parametrize('queue', ['pbs', 'slurm', 'local'])
+def test_batch_reads_selected_input_from_another_directory(tmp_path, monkeypatch, code, queue):
+    import os
+    import subprocess
+    from types import SimpleNamespace
+    from kinbot.molpro import Molpro
+    from kinbot.orca import Orca
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    worker = Path('selected')
+    directory = Path(code)
+    (worker / directory).mkdir(parents=True)
+    atoms = Atoms('HCN', positions=[[-1.06, 0, 0], [0, 0, 0], [1.16, 0, 0]])
+    coords = 'H -1.06 0 0\nC 0 0 0\nN 1.16 0 0\n'
+    (worker / directory / 'hcn.inp').write_text(coords)
+    par = dict(single_point_qc=code, single_point_key='ENERGY', queuing=queue,
+               single_point_command='read-input', queue_template='', q_temp_l3='',
+               single_point_ppn=1, queue_name='local', slurm_feature='')
+    binaries = tmp_path / 'bin'
+    binaries.mkdir()
+    if queue != 'local':
+        with monkeypatch.context() as context:
+            context.chdir(worker)
+            species = SimpleNamespace(name='hcn', wellorts=True)
+            if code == 'molpro':
+                Molpro(species, par).create_molpro_submit()
+            else:
+                Orca(species, par).create_orca_submit()
+        commands = {'read-input': 'cp "$1" "$CAPTURE"', 'module': 'exit 0',
+                    'sbatch': 'exec sh "$1"',
+                    'qsub': 'p="$PWD/$1"; export PBS_O_WORKDIR="$PWD"; cd "$HOME"; exec sh "$p"'}
+        for name, command in commands.items():
+            path = binaries / name
+            path.write_text('#!/bin/sh\n' + command + '\n')
+            path.chmod(0o755)
+    pending = set()
+    assert pes.get_l3energy('hcn', par, 'selected', atoms, True, pending) == (0, -1)
+    assert (directory / 'hcn.inp').read_text() == coords
+    if queue == 'local':
+        assert not pending
+    else:
+        pes._write_l3_batch(directory, queue, pending)
+        batch = (directory / f'batch_L3_{queue}.sub').resolve()
+        capture = tmp_path / 'submitted_input'
+        subprocess.run([str(batch)], cwd=binaries, check=True,
+                       env=dict(os.environ, PATH=f'{binaries}:{os.environ["PATH"]}',
+                                HOME=str(binaries), CAPTURE=str(capture)))
+        assert capture.read_text() == coords

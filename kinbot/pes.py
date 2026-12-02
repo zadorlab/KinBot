@@ -17,6 +17,7 @@ import time
 import subprocess
 import json
 import itertools
+from pathlib import Path
 from typing import Any
 import networkx as nx
 import numpy as np
@@ -27,10 +28,12 @@ from ase.db import connect
 from kinbot.run_format import ensure_current_run
 from kinbot.profiled_qc import validate_theory_restart
 from kinbot.stereo_identity import log_input_stereochemistry, UnsupportedStereochemistry
+from kinbot.fairchem_utils import SavedHydrogenError
 from kinbot.stereo_routing import StereoRoutingError
 from ase.atoms import Atoms
 
 from kinbot import kb_path
+from kinbot.exceptions import is_proton
 from kinbot import constants
 from kinbot import license_message
 from kinbot import pp_settings
@@ -38,11 +41,16 @@ from kinbot.parameters import Parameters
 from kinbot.stationary_pt import StationaryPoint
 from kinbot.fragments import Fragment
 from kinbot.mess import MESS, finalize_mc_mess
-from kinbot.reaction_path import read_summary_paths, compare_pathways
+from kinbot.reaction_path import read_summary_paths, compare_pathways, is_barrierless
 from kinbot.uncertaintyAnalysis import UQ
 from kinbot.config_log import config_log
+from kinbot.molecular_symmetry import proper_rmsd
 from kinbot.utils import queue_command
 from kinbot.vrc_tst_surfaces import VRC_TST_Surface 
+
+
+class PESInputError(ValueError):
+    """A required well calculation or MESS input is incomplete or incompatible."""
 
 
 def select_summary_reaction(reactions, candidate, stereopaths):
@@ -50,7 +58,7 @@ def select_summary_reaction(reactions, candidate, stereopaths):
     replace = []
     keep_candidate = True
     reactant, name, products, energy = candidate[:4]
-    if 'hom_sci' not in name and not stereopaths.get(name):
+    if not is_barrierless(name) and not stereopaths.get(name):
         raise ValueError(f'Missing reaction-path metadata for calculated saddle {name}.')
     for index, previous in enumerate(reactions):
         same_endpoints = ((reactant == previous[0] and sorted(products) == sorted(previous[2]))
@@ -102,7 +110,7 @@ def remove_unused_complexes(discarded, reactions, wells, do_vdW, parent):
 def main():
     try:
         return _main()
-    except (StereoRoutingError, UnsupportedStereochemistry) as error:
+    except (StereoRoutingError, UnsupportedStereochemistry, SavedHydrogenError, PESInputError) as error:
         logging.getLogger('KinBot').error('KinBot stopped: %s', error)
         raise SystemExit(1) from None
 
@@ -165,17 +173,24 @@ def _main():
     msg = 'Starting the PES search at {}'.format(datetime.datetime.now())
     logger.info(msg)
 
-    well0 = StationaryPoint('well0',
-                            par['charge'],
-                            par['mult'],
-                            smiles=par['smiles'],
-                            structure=par['structure'])
-    well0.characterize()
-    apply_input_reference(well0, par)
-    log_input_stereochemistry(well0, par, logger)
-    if no_kinbot:
-        ensure_current_run(routing_name(well0))
-    write_input(input_file, well0, par['barrier_threshold'], par['barrier_threshold_L2'], os.getcwd(), par['me'])
+    if par['bimol']:
+        from kinbot.bimol import prepare_reactants
+        well0 = prepare_reactants(par)
+        if no_kinbot:
+            ensure_current_run(routing_name(well0))
+        write_bimolecular_input(input_file, well0, par)
+    else:
+        well0 = StationaryPoint('well0',
+                                par['charge'],
+                                par['mult'],
+                                smiles=par['smiles'],
+                                structure=par['structure'])
+        well0.characterize()
+        apply_input_reference(well0, par)
+        log_input_stereochemistry(well0, par, logger)
+        if no_kinbot:
+            ensure_current_run(routing_name(well0))
+        write_input(input_file, well0, par['barrier_threshold'], par['barrier_threshold_L2'], os.getcwd(), par['me'])
 
     # add the initial well to the chemids
     with open('chemids', 'w') as f:
@@ -311,15 +326,37 @@ def _main():
                 f.write('\n'.join(summary_lines) + '\n')
             time.sleep(1)
 
-    # delete skipped jobs from the jobs before sending to postprocess
-    jobs = [job for job in jobs if not matches_name(job, par['skip_chemids'])]
-
-    # only keep the jobs we wanted
-    # this was commented - we want to also see the outgoing wells
     if 'none' not in par['keep_chemids']:
         jobs = par['keep_chemids']
+    # A skipped adduct was never searched, even if it also appears in the keep list.
+    if par['bimol'] or 'none' in par['keep_chemids']:
+        jobs = [job for job in jobs if not matches_name(job, par['skip_chemids'])]
 
-    postprocess(par, jobs, task, names, well0.mass)
+    if not jobs:
+        raise PESInputError('No wells remain after applying the requested species selection.')
+    # A converged adduct can have a well energy before its reaction search finishes.
+    required_summaries = jobs if par['bimol'] else jobs[:1]
+    for job in required_summaries:
+        if not os.path.isfile(f'{job}/summary_{job}.out'):
+            raise PESInputError(f'Missing reaction summary for {job}. '
+                                f'Inspect {job}/kinbot.log before rerunning PES.')
+    if par['bimol']:
+        # The initial pair has its own capture model. Ordinary PES reads wells
+        # with scalar charge/spin and must not read that pair as one molecule.
+        jobs = [job for job in jobs if job != routing_name(well0)]
+        logger.info('Initial bimolecular network and rates remain in %s; '
+                    'subsequent molecular reactions are processed separately.',
+                    routing_name(well0))
+        if jobs:
+            saved = Parameters(os.path.join(jobs[0], jobs[0] + '.json')).par
+            child_par = deepcopy(par)
+            _molecular_profiles(child_par)
+            for key in ('structure', 'smiles', 'charge', 'mult', 'stereo_reference',
+                        'optical_population', 'barrier_threshold', 'barrier_threshold_L2'):
+                child_par[key] = saved[key]
+            postprocess(child_par, jobs, task, names, well0.mass, bimol_continuation=True)
+    else:
+        postprocess(par, jobs, task, names, well0.mass)
     # make molpro inputs for all keys above
     # place submission script in the directory for offline submission
     # read in the molpro energies for the keys in the above three dicts
@@ -337,15 +374,86 @@ def _main():
         pass
 
 
+def write_bimolecular_input(input_file, species, par):
+    """Preserve two fragments for the first PES worker, unlike molecular children."""
+    from kinbot.species_routing import same_species
+    from kinbot.bimol import prepare_reactants
+    from kinbot.stereo_routing import StereoRoutingError
+
+    directory = prepare_pes_directory(os.getcwd(), species)
+    filename = directory / (routing_name(species) + '.json')
+    validate_theory_restart(par, directory)
+    if filename.exists():
+        previous = prepare_reactants(Parameters(filename).par)
+        if (previous.mult != species.mult or any(
+                old.charge != new.charge or old.mult != new.mult
+                or not same_species(old, new)
+                for old, new in zip((previous.fragA, previous.fragB),
+                                    (species.fragA, species.fragB)))):
+            raise StereoRoutingError(f'{filename}: the initial reactant pair changed.')
+    parameters = deepcopy(par)
+    parameters.update(title=routing_name(species), pes=1, input_file=str(input_file))
+    if par['me'] in (1, 2):
+        # Parameters has converted epsilon to inverse centimetres. Record
+        # that unit so workers do not convert the collision energy again.
+        parameters['epsilon_unit'] = 'cm-1'
+    # This initial worker owns the bimolecular rate calculation. Descendant
+    # wells retain ordinary PES's me=2 files for later network assembly.
+    with open(filename, 'w') as handle:
+        json.dump(parameters, handle, indent=4, sort_keys=True)
+
+
+def add_well(input_file, parent, product, par, input_product=None):
+    """Queue an optimized molecule using its energy to set the search limit.
+
+    Existing reactions can retain their original starting geometry through
+    input_product; associations use the final optimized geometry directly.
+    """
+    if not par.get('pes'):
+        return False
+    import fcntl
+
+    name = routing_name(product)
+    relative_energy = (product.energy + product.zpe - parent.energy
+                       - parent.zpe) * constants.AUtoKCAL
+    if par['barrier_threshold_L2'] and par['high_level']:
+        threshold, threshold_l2 = None, par['barrier_threshold_L2'] - relative_energy
+    else:
+        threshold, threshold_l2 = par['barrier_threshold'] - relative_energy, None
+    root = os.path.dirname(os.getcwd())
+    # A bimolecular search and a molecular descendant can discover the same
+    # molecule concurrently. Both must hold the existing list's lock until
+    # its input has been prepared and its name appended.
+    with open(os.path.join(root, 'chemids'), 'r+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        jobs = handle.read().splitlines()
+        if name in jobs:
+            return False
+        while True:
+            try:
+                write_input(input_file, input_product if input_product is not None else product,
+                            threshold, threshold_l2, root, par['me'])
+                handle.seek(0, os.SEEK_END)
+                handle.write(name + '\n')
+                handle.flush()
+                break
+            except IOError:
+                time.sleep(1)
+    logging.getLogger('KinBot').info(
+        'Added molecule %s to the PES search (relative E + ZPE %.2f kcal/mol).',
+        name, relative_energy)
+    return True
+
+
 def get_wells(job):
     """
-    Read the summary file and add the wells to the chemid list
+    Add discovered molecules from reaction summaries and association records
     """
     ensure_current_run(job)
     try:
         summary = open(job + '/summary_' + job + '.out', 'r').readlines()
-    except:
-        return 0
+    except OSError:
+        summary = []
     with open('chemids', 'r') as f:
         jobs = f.read().split('\n')
     jobs = [ji for ji in jobs if ji != '']
@@ -363,12 +471,46 @@ def get_wells(job):
                     prod[0] not in jobs and
                     prod[0] not in new_wells):
                 new_wells.append(prod[0])
+    # Association summaries have no saddle column. Read their actual product
+    # states from the existing network instead of pretending they are TS rows.
+    network_file = os.path.join(job, 'bimol_network.json')
+    if os.path.isfile(network_file):
+        from kinbot.stereo_routing import guard_pes_input
+        with open(network_file) as handle:
+            network = json.load(handle)
+        nodes = {node['id']: node for node in network['nodes']}
+        for association in network.get('associations', []):
+            product = nodes[association['product']]
+            if product['kind'] != 'well':
+                # As for ordinary separated products, retain the complete
+                # channel without launching a fragment-only PES search.
+                continue
+            data = product['stationary_point']
+            point = StationaryPoint('association product', data['charge'], data['mult'],
+                atom=data['atom'], geom=np.asarray(data['geometry']))
+            point.characterize()
+            scope = data['thermochemistry'].get('optical_population_scope') or {}
+            apply_input_reference(point, dict(stereo_reference=scope.get('identity'),
+                                             optical_population=scope.get('population', 'specified')))
+            name = routing_name(point)
+            filename = os.path.join(name, name + '.json')
+            if not os.path.isfile(filename):
+                logging.getLogger('KinBot').warning(
+                    'Association product %s has no prepared PES input; rerun PES '
+                    'without no-kinbot to prepare its reaction search.', name)
+                continue
+            ensure_current_run(name)
+            parameters = Parameters(filename).par
+            validate_theory_restart(parameters, name)
+            guard_pes_input(point, filename)
+            if name not in jobs and name not in new_wells:
+                new_wells.append(name)
     if len(new_wells) > 0:
         with open('chemids', 'a') as f:
             f.write('\n'.join(new_wells) + '\n')
     
 
-def postprocess(par, jobs, task, names, mass):
+def postprocess(par, jobs, task, names, mass, *, bimol_continuation=False):
     """
     postprocess a pes search
     par: parameters of the search
@@ -378,15 +520,13 @@ def postprocess(par, jobs, task, names, mass):
     for job in jobs:
         ensure_current_run(job)
         validate_theory_restart(par, job)
-    l3done = 1  # flag for L3 calculations to be complete
+    batch_jobs = set()
 
     # base of the energy is the first well, these are L2 energies
-    base_energy, base_zpe = get_energy(jobs, jobs[0], 0, par['high_level'],
-                                       conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))
-    # L3 energies
-    status, base_l3energy = get_l3energy(jobs[0], par)
-    if not status:
-        l3done = 0
+    base_energy, base_zpe, (l3done, base_l3energy) = get_energy(
+        jobs, jobs[0], 0, par['high_level'], conf=par['conformer_search'],
+        rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'),
+        par=par, with_l3=True, batch_jobs=batch_jobs)
     # list of lists with four elements
     # 0. reactant chemid
     # 1. reaction name
@@ -414,8 +554,11 @@ def postprocess(par, jobs, task, names, mass):
     # read all the jobs
     for ji in jobs:
         try:
-            summary = open(f"{ji}/summary_{ji}.out", "r", newline='\n').readlines()
-        except:
+            with open(f"{ji}/summary_{ji}.out", newline='\n') as source:
+                summary = source.readlines()
+        except (OSError, UnicodeError) as error:
+            if bimol_continuation:
+                raise PESInputError(f'Could not read the reaction summary for {ji}: {error}') from error
             failedwells.append(ji)
             continue
         stereopaths.update(read_summary_paths(summary))
@@ -446,17 +589,23 @@ def postprocess(par, jobs, task, names, mass):
                        and not par['high_level'] \
                        and par['qc'] != 'fc':
                     mp2_energies = get_energy(jobs, jobs[0], 0, par['high_level'], 
-                                              mp2=1, conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))
+                                              mp2=1, conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par)
                     base_energy_mp2, base_zpe_mp2 = mp2_energies
                     barrier = 0. - base_energy_mp2 - base_zpe_mp2
 
-                #Different treatment between homolytic scission and normal reaction
-                if "hom_sci" in line:
-                    barrier = float(ts_energy)
+                if is_barrierless(reaction_name):
+                    # Summary thresholds are already in kcal/mol and relative
+                    # to their own parent. Rebuild the global PES threshold.
+                    barrier = -(base_energy + base_zpe)
+                    for product in products:
+                        energy, zpe = get_energy(jobs, product, 0, par['high_level'],
+                            conf=par['conformer_search'], rotor_scan=par['rotor_scan'],
+                            optical_population=par.get('optical_population', 'specified'), par=par)
+                        barrier += energy + zpe
                 else:
                     #Save ts energy if there is a ts (eg. not barrierless reaction)
-                    ts_energy, ts_zpe = get_energy(jobs, reaction_name, 1, par['high_level'], 
-                                               conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))
+                    ts_energy, ts_zpe = get_energy(
+                        jobs, reaction_name, 1, par['high_level'], conf=par['conformer_search'], par=par)
                     barrier += ts_energy + ts_zpe
                 barrier *= constants.AUtoKCAL
                 if reactant not in wells:
@@ -495,86 +644,74 @@ def postprocess(par, jobs, task, names, mass):
 
         # copy the xyz files
         copy_from_kinbot(ji, 'xyz')
-        # copy the L3 calculations here, whatever was in those directories, inp, out, pbs, etc.
-        try:
-            copy_from_kinbot(ji, par['single_point_qc'])
-        except:
-            logger.warning(f'L3 calculations were not copied from {ji}')
     # create a connectivity matrix for all wells and products
     conn, bars = get_connectivity(wells, bimol_products, reactions)
     # create a batch submission for all L3 jobs
-    cmd, ext = queue_command(par['queuing'])
-
-    batch_submit = ''
+    l3_differences = {}
 
     well_energies = {}
     well_l3energies = {}
+    rotor_references = {}
     for index, well in enumerate(wells):
-        energy, zpe = get_energy(wells, well, do_vdW[index], par['high_level'], 
-                            conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))  # from the db
+        energy, zpe, (status, l3energy) = get_energy(jobs, well, do_vdW[index], par['high_level'],
+                            conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par, with_l3=True, rotor_references=rotor_references, batch_jobs=batch_jobs)
         well_energies[well] = ((energy + zpe) - (base_energy + base_zpe)) * constants.AUtoKCAL
-        status, l3energy = get_l3energy(well, par)
         if not status:
             l3done = 0  # not all L3 calculations are done
-            batch_submit += f'{cmd} {well}.{ext}\n'
-        elif not par['L3_calc']:
-            pass
         else:
+            l3_differences[well] = (l3energy - energy) * constants.AUtoKCAL
             well_l3energies[well] = ((l3energy + zpe) - (base_l3energy + base_zpe)) * constants.AUtoKCAL
     prod_energies = {}
     prod_l3energies = {}
     for prods in bimol_products:
         energy = 0. - (base_energy + base_zpe)
         l3energy = 0. - (base_l3energy + base_zpe)
+        difference = 0.
         for pr in prods.split('_'):
-            pr_energy, pr_zpe = get_energy(jobs, pr, 0, par['high_level'], 
-                                           conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))
+            pr_energy, pr_zpe, (status, l3e) = get_energy(jobs, pr, 0, par['high_level'],
+                                           conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par, with_l3=True, batch_jobs=batch_jobs)
             energy += pr_energy + pr_zpe
-            status, l3e = get_l3energy(pr, par)
             if not status:
                 l3done = 0  # not all L3 calculations are done
-                batch_submit += f'{cmd} {pr}.{ext}\n'
-            elif not par['L3_calc']:
-                pass
             else:
+                difference += l3e - pr_energy
                 l3energy += l3e + pr_zpe
+        l3_differences[prods] = difference * constants.AUtoKCAL
         prod_energies[prods] = energy * constants.AUtoKCAL
         prod_l3energies[prods] = l3energy * constants.AUtoKCAL
 
     ts_l3energies = {}
     for reac in reactions:
-        if "hom_sci" not in reac[1]:  # meaning homolytic scission
+        if not is_barrierless(reac[1]):
             if len(reac) > 4:#vdW 
                 vdW_well = f"{reac[1]}{reac[5].split('vdW')[1]}"
                 reac[4] = well_energies[vdW_well]
-            zpe = get_zpe(reac[0], reac[1], 1, par['high_level'])
-            status, l3energy = get_l3energy(reac[1], par)
+            if not par['L3_calc']:
+                continue
+            energy, zpe, (status, l3energy) = get_energy(
+                jobs, reac[1], 1, par['high_level'], conf=par['conformer_search'],
+                par=par, with_l3=True, batch_jobs=batch_jobs)
             if not status:
                 l3done = 0
-                batch_submit += f'{cmd} {reac[1]}.{ext}\n'
-            elif not par['L3_calc']:
-                pass
             else:
+                l3_differences[reac[1]] = (l3energy - energy) * constants.AUtoKCAL
                 ts_l3energies[reac[1]] = ((l3energy + zpe) - (base_l3energy + base_zpe)) * constants.AUtoKCAL
 
     logger.info('l3done status {}'.format(l3done))
-    # clean duplicates
-    batch_submit = list(set(batch_submit.split('\n')))
-    batch_submit.reverse()
-    batch_submit = '\n'.join(batch_submit)
-    batch = f'{par["single_point_qc"]}/batch_L3_{par["queuing"]}.sub'
-    if par['queuing'] != 'local':
-        with open(batch, 'w') as f:
-            f.write(batch_submit)
-        os.chmod(batch, stat.S_IRWXU)  # read, write, execute by owner
+    if par['L3_calc'] and par['queuing'] != 'local':
+        directory = Path(par['single_point_qc'])
+        directory.mkdir(exist_ok=True)
+        _write_l3_batch(directory, par['queuing'], batch_jobs)
 
     if l3done == 1 and par['L3_calc']:
         logger.info('Energies are updated to L3 in ME and PESViewer.')
         well_energies = well_l3energies
         prod_energies = prod_l3energies
         for reac in reactions:  # swap out the barrier
-            if 'hom_sci' not in reac[1]:
+            if not is_barrierless(reac[1]):
                 reac[3] = ts_l3energies[reac[1]]
+            else:
+                reac[3] = prod_l3energies['_'.join(sorted(reac[2]))]
             if len(reac) > 4: #vdW 
                 vdW_well = f"{reac[1]}{reac[5].split('vdW')[1]}"
                 reac[4] = well_l3energies[vdW_well]
@@ -585,7 +722,7 @@ def postprocess(par, jobs, task, names, mass):
         for prod in bimol_products:
             logger.info('{}   {:.2f}'.format(prod, prod_l3energies[prod]))
         for ts in ts_l3energies:
-            logger.info('{}   {:.2f}'.format(reaction_name, ts_l3energies[ts]))
+            logger.info('{}   {:.2f}'.format(ts, ts_l3energies[ts]))
     else:
         from kinbot.theory import calculation_label
         level = 'L2' if par['high_level'] else 'L1'
@@ -602,7 +739,7 @@ def postprocess(par, jobs, task, names, mass):
     vdW = []
     rxns = []
     for rxn in reactions:
-        if 'hom_sci' in rxn[1]:
+        if is_barrierless(rxn[1]):
             # in rxn: [reactant, reaction_name, products, barrier]
             barrierless.append([rxn[0], rxn[1], rxn[2], rxn[3]])
         elif len(rxn) > 4:  # vdW for now, find better condition latter?
@@ -630,7 +767,14 @@ def postprocess(par, jobs, task, names, mass):
                          barrierless,
                          vdW)
 
-    if par['me']:
+    if par['me'] and bimol_continuation and not wells:
+        logger.info('No molecular reactions remain below the PES limits; no descendant '
+                    'MESS calculation is needed. Initial bimolecular rates remain in '
+                    'the reactant-pair directory.')
+        os.makedirs('me', exist_ok=True)
+        with open('me/mess_networks.json', 'w') as handle:
+            json.dump([], handle)
+    elif par['me']:
         logger.info('Writing the MESS input.')
         create_mess_input(par,
                           deepcopy(wells),
@@ -642,12 +786,14 @@ def postprocess(par, jobs, task, names, mass):
                           prod_energies,
                           parent,
                           mass,
-                          l3done, warnings=network_warnings)
+                          l3done, warnings=network_warnings, rotor_references=rotor_references,
+                          well_directories=jobs)
 
-    if par['single_point_qc'].lower() == 'molpro':
-        if l3done:
-            check_l3_l2(par['single_point_key'], parent, reactions)
-        t1_analysis(par['single_point_key'])
+    if par['L3_calc'] and par['single_point_qc'].lower() == 'molpro':
+        if l3done and par['high_level']:
+            check_l3_l2(l3_differences)
+        if Path('molpro').is_dir():
+            t1_analysis(par['single_point_key'])
 
 
 def filter_stat_points(par, wells, products, reactions, conn, bars, well_energies, task,
@@ -974,18 +1120,16 @@ def copy_from_kinbot(well, dirname):
     if not os.path.exists(dirname):
         os.mkdir(dirname)
     for f in files:
-        if f.endswith('.out'):
-            if not os.path.exists(f'{dirname}/{f}'):
-                try:
-                    shutil.copy(f'{well}/{dirname}/{f}', f'{dirname}/{f}')
-                except:
-                    continue
-        else:
-            try:
-                shutil.copy(f'{well}/{dirname}/{f}', f'{dirname}/{f}')
-            except:
-                continue
-    return
+        target = os.path.join(dirname, f)
+        # L3 jobs can also be running in the main PES directory.
+        if os.path.exists(target) and (f.endswith('.out') or (
+                dirname == 'gauss' and f.endswith('.log')) or (
+                dirname == 'orca' and f.endswith('_property.txt'))):
+            continue
+        try:
+            shutil.copy(os.path.join(well, dirname, f), target)
+        except OSError:
+            continue
 
 
 def get_rxn(prods, rxns):
@@ -1058,8 +1202,24 @@ def create_short_names(wells, products, reactions, barrierless, vdW):
     return well_short, pr_short, fr_short, ts_short, nobar_short
 
 
+def read_phase_space_block(file, well):
+    """Check each saved capture term before PES uses its symmetry number."""
+    block = file.read()
+    for core in block.split('Core PhaseSpaceTheory')[1:]:
+        # Older KinBot blocks omitted EJ and used a different symmetry number.
+        # A saved Union may also omit the selected fragment's optical weight.
+        if not any(line.split('!', 1)[0].split() == ['TSTLevel', 'EJ']
+                   for line in core.partition('End ! Core')[0].splitlines()):
+            raise PESInputError(
+                f'{file.name} contains a phase-space barrier from an older KinBot run. '
+                f'In {well}, run kinbot {well}.json to rewrite the .mess files from '
+                'the saved calculations. Then rerun PES.')
+    return block
+
+
 def create_mess_input(par, wells, products, reactions, barrierless, vdW,
-                      well_energies, prod_energies, parent, mass, l3done, warnings=()):
+                      well_energies, prod_energies, parent, mass, l3done, warnings=(), *,
+                      rotor_references=None, well_directories=()):
     """When calculating a full pes, the files from the separate wells
     are read and concatenated into one file
     Two things per file need to be updated
@@ -1159,8 +1319,16 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                 continue
             name = well_short[well] + ' ! ' + well
             # if 'IRC' not in well:
-            with open(parent[well] + '/' + well + '_' + mess_iter + '.mess', 'r') as f:
-                s.append(f.read().format(name=name, zeroenergy=round(energy, 2)))
+            filename = well + '_' + mess_iter + '.mess'
+            with open(os.path.join(parent[well], filename)) as f:
+                block = f.read()
+            if rotor_references and well in rotor_references:
+                from kinbot.well_rotors import select_pes_rotor
+                block, correction = select_pes_rotor(block, filename, well_directories,
+                    rotor_references[well], use_l3=l3done and par['L3_calc'])
+                energy += correction * constants.AUtoKCAL
+                well_energies_current[well] = energy
+            s.append(block.format(name=name, zeroenergy=round(energy, 2)))
             s.append(divider)
             # else:
                 # with open(parent[well] + '/' + parent[well] + '_' + mess_iter + '.mess', 'r') as f:
@@ -1188,8 +1356,9 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                         continue
                     linked_bless_wells.append(bl[0])
                     with open(bl[0] + '/' + mess_filename(prod, uq_iter)) as f:
+                        block = read_phase_space_block(f, bl[0])
                         if bless == 0:
-                            s.append(f.read().format(name=name,
+                            s.append(block.format(name=name,
                                                      blessname=nobar_short[f'{bl[0]}_{bl_prod}'],
                                                      wellname=well_short[bl[0]],
                                                      prodname=pr_short[prod],
@@ -1197,7 +1366,7 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                                                      **fr_names))
                             bless = 1
                         else:
-                            stemp = (f.read().format(name=name,
+                            stemp = (block.format(name=name,
                                                      blessname=nobar_short[f'{bl[0]}_{bl_prod}'],
                                                      wellname=well_short[bl[0]],
                                                      prodname=pr_short[prod],
@@ -1213,8 +1382,9 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                         continue
                     linked_bless_wells.append(min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"])
                     with open(vdw[0] + '/' + mess_filename(prod, uq_iter)) as f:
+                        block = read_phase_space_block(f, vdw[0])
                         if bless == 0:
-                            s.append(f.read().format(name=name,
+                            s.append(block.format(name=name,
                                                      blessname=nobar_short[f"{vdw[1]}{vdw[5].split('vdW')[1]}_{bl_prod}"],
                                                      wellname=well_short[min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"]],
                                                      prodname=pr_short[prod],
@@ -1222,7 +1392,7 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                                                      **fr_names))
                             bless = 1
                         else:
-                            stemp = (f.read().format(name=name,
+                            stemp = (block.format(name=name,
                                                      blessname=nobar_short[f"{vdw[1]}{vdw[5].split('vdW')[1]}_{bl_prod}"],
                                                      wellname=well_short[min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"]],
                                                      prodname=pr_short[prod],
@@ -1630,8 +1800,8 @@ def create_pesviewer_input(par, wells, products, reactions, barrierless, vdW,
 
 
 def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
-               rotor_scan=None, optical_population=None):
-    
+               rotor_scan=None, optical_population=None, par=None, with_l3=False, rotor_references=None, batch_jobs=None):
+    """Read the selected energy and ZPE, optionally with its L3 electronic energy."""
     if ts:
         j = job
         wells = [job.split('_')[0]]
@@ -1646,6 +1816,10 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
     energy = np.inf
     zpe = np.inf
     reference_identity = None
+    read_l3 = with_l3 and par.get('L3_calc', True)
+    l3_candidates = {}
+    hydrogen_charge = None
+    proton = False
     for well in wells:
         if "IRC" in well:
             well = well.split("_")[0]
@@ -1664,107 +1838,244 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
                 break
             if new_zpe is None:
                 break
+            row_proton = False
             if not ts:
                 # Check every candidate before comparing energies. Separate
                 # workers cannot reuse one shortened name for different IDs.
                 atoms = row.toatoms()
-                st_pt = StationaryPoint.from_ase_atoms(atoms)
+                symbols = list(row.symbols)
+                reference = next(db.select(name='stereochemistry/'+j,
+                                           sort='-id', limit=1), None)
+                if reference is None:
+                    reference = next(db.select(name='stereochemistry/'+job+'_well',
+                                               sort='-id', limit=1), None)
+                if symbols in (['H'], ['H', 'H']):
+                    from kinbot.fairchem_utils import saved_hydrogen_state, check_h2_cation_cache
+                    charge, mult = saved_hydrogen_state(db, row, j, well)
+                    if symbols == ['H'] and mult == 1 and charge is None:
+                        raise PESInputError(f'{well}/{j}: singlet hydrogen has no saved charge '
+                                            'to distinguish H+ from H-. Use a fresh directory.')
+                    st_pt = StationaryPoint.from_ase_atoms(atoms, charge=charge, mult=mult)
+                    row_proton = is_proton(symbols, charge, mult)
+                    gas_phase = True
+                    if par is not None:
+                        from types import SimpleNamespace
+                        from kinbot.theory import resolve_profiles
+                        from kinbot.profiled_qc import _backend_parameters
+                        profiles = resolve_profiles(par)
+                        settings = (_backend_parameters(par, profiles['l2' if high_level else 'l1'])
+                                    if profiles else par)
+                        if settings['qc'].lower() == 'fc':
+                            gas_phase = settings.get('fc_task_name') == 'omol'
+                            check_h2_cation_cache(SimpleNamespace(par=settings, db=db), j, well,
+                                                 row=row, state=(charge, mult))
+                    if row_proton and gas_phase:
+                        new_energy = new_zpe = 0.
+                else:
+                    st_pt = StationaryPoint.from_ase_atoms(atoms)
+                    charge = (reference.data.get('input_charge', 0) if reference is not None
+                              else row.data.get('charge', getattr(row, 'calculator_parameters', {}).get('charge', 0)))
+                if symbols in (['H'], ['H', 'H']) or charge > 0:
+                    # Restore fixed atom labels and the input state for bond assignment.
+                    from kinbot.stereo_routing import _row_species
+                    st_pt = _row_species(st_pt, row, j, reference)
                 st_pt.characterize()
                 chemid_wo_mult = str(st_pt.chemid)[:-1]  # For charged species
                 identity = configured_result_identity(db, job, row, optical_population)
                 if chemid_wo_mult != connectivity_name(job)[:-1] or identity is None:
                     break
+                if list(row.symbols) == ['H'] and st_pt.mult == 1:
+                    # Singlet H+ and H- have the same KinBot species number.
+                    if hydrogen_charge is not None and st_pt.charge != hydrogen_charge:
+                        raise PESInputError(f'{job}: the same singlet hydrogen name has charges '
+                                            f'{hydrogen_charge:+d} and {st_pt.charge:+d} '
+                                            'in different PES workers.')
+                    hydrogen_charge = st_pt.charge
                 if reference_identity is not None and identity != reference_identity:
                     raise ValueError(f'{job}: different complete stereoisomer identities '
                                      'share one calculation name across PES workers.')
                 reference_identity = identity
+            if read_l3:
+                l3_candidates[well] = row
             if hasattr(row, 'data') and new_energy + new_zpe < energy + zpe:
                 energy = new_energy
                 zpe = new_zpe
+                selected_well = well
+                proton = row_proton
+                if rotor_references is not None and rotor_scan and not ts and not par['multi_conf_tst']:
+                    from kinbot.calculation import calculation_details
+                    from kinbot.theory import resolve_profiles
+                    from kinbot.profiled_qc import _profile_payload
+                    from kinbot.well_rotors import theory_key
+                    details = calculation_details(row)
+                    level = 'l2' if high_level else 'l1'
+                    profile = resolve_profiles(par).get(level)
+                    if profile:
+                        details.update(level=level, theory_profile=_profile_payload(profile, par))
+                    masses = getattr(st_pt, 'isotopes', [0] * len(row.symbols))
+                    rotor_references[job] = (list(zip(row.symbols, map(str, masses))), row.positions,
+                                             energy, zpe, theory_key(details))
             break
     if np.isinf(energy) or np.isinf(zpe):
-        raise ValueError(f'Unable to find an energy for {j}.')
+        raise PESInputError(f'Unable to find an energy for {j}.')
 
+    if with_l3:
+        if not read_l3:
+            return energy, zpe, (0, -1)
+        if proton:
+            return energy, zpe, (1, 0.)
+        selected = l3_candidates[selected_well]
+        ambiguous = any(list(row.symbols) != list(selected.symbols) or
+                        proper_rmsd(row.positions, selected.positions) > 1.e-5
+                        for well, row in l3_candidates.items() if well != selected_well)
+        result = get_l3energy(job, par, selected_well, selected.toatoms(), ambiguous, batch_jobs)
+        return energy, zpe, result
     return energy, zpe
 
 
-def get_l3energy(job, par):
-    """
-    Get the L3, single-point energies.
-    This is not object oriented.
-    """
+def _l3_geometry_matches(lines, code, atoms, *, input_file=False):
+    """Compare the printed coordinates with the selected structure, allowing rigid rotation."""
+    from ase.data import atomic_numbers
+    from ase.units import Bohr
 
-    key = par['single_point_key']
-
-    if job == '10000000000000000001':  # proton
-        return 1, 0.0
-    if par['single_point_qc'] == 'molpro':
-        if os.path.exists(f'molpro/{job}.out'):
-            with open(f'molpro/{job}.out', 'r') as f:
-                lines = f.readlines()
-            for line in reversed(lines):
-            #for line in lines:
-                if ('SETTING ' + key) in line:
-                    e = float(line.split()[3])
-                    logger.info('L3 electronic energy for {} is {} Hartree.'.format(job, e))
-                    return 1, e  # energy was found
-    elif par['single_point_qc'] == 'orca':
-        if os.path.exists(f'orca/{job}_property.txt'):
-            with open(f'orca/{job}_property.txt', 'r') as f:
-                lines = f.readlines()
-                for line in reversed(lines):
-                    if (key) in line:
-                        e = float(line.split()[-1])
-                        logger.info('L3 electronic energy for {} is {} Hartree.'.format(job, e))
-                        return 1, e  # energy was found
-    elif par['single_point_qc'] == 'gauss':
-        if os.path.exists('gauss/' + job + '.log'):
-            gaussname = 'gauss/' + job + '.log'
-        elif os.path.exists('gauss/' + job + '_high.log'):
-            gaussname = 'gauss/' + job + '_high.log'
-        elif os.path.exists('gauss/' + job + '_well_high.log'):
-            gaussname = 'gauss/' + job + '_well_high.log'
-        else:
-            logger.info('L3 for {} is missing.'.format(job))
-            return 0, -1  # job not yet started to run
-
-        with open(gaussname) as f:
-            lines = f.readlines()
-            for line in reversed(lines):
-                if (key) in line:
-                    words = line.split()
-                    wi = words.index(key) + 2
-                    e = float(words[wi].replace('D', 'E'))
-                    logger.info('L3 electronic energy for {} is {} Hartree.'.format(job, e))
-                    return 1, e  # energy was found
- 
-    # if no file or no energy found
-    logger.info('L3 for {} is missing.'.format(job))
-    return 0, -1  # job not yet started to run or not finished
-
-
-def get_zpe(jobdir, job, ts, high_level, mp2=0):
-    if "IRC" in job:
-        jobdir = job.split("_")[0]
-    ensure_current_run(jobdir)
-    db = connect(jobdir + '/kinbot.db')
-    if ts:
-        j = job
+    if input_file:
+        # KinBot writes Cartesian single-point inputs with one element and three coordinates.
+        starts = (i for i, line in enumerate(lines) if line.split()[:1] == [atoms[0].symbol])
     else:
-        j = job + '_well'
-    if mp2:
-        j += '_mp2'
-    if high_level:
-        j += '_high'
-    rows = db.select(name=j)
-    zpe = None 
-    for row in rows:
-        if hasattr(row, 'data'):
-            zpe = row.data.get('zpe')
-    if zpe is None: 
-        logger.warning('Could not find zpe for {} in directory {}'.format(job, jobdir))
-        zpe = 1.  # a large value
-    return zpe
+        headers = {'gauss': ('input orientation:', 'standard orientation:'),
+                   'orca': ('coordinates:',), 'molpro': ('atomic coordinates',)}
+        starts = (i for i, line in enumerate(lines)
+                  if line.strip().lower() in headers[code])
+    matched = None
+    for i in starts:
+        if not input_file:
+            if code == 'gauss':
+                i += 5
+            elif code == 'orca':
+                i += 1
+            else:
+                i += 1
+                while i < len(lines) and (not lines[i].split() or
+                                          not lines[i].split()[0].isdigit()):
+                    i += 1
+        try:
+            numbers, positions = [], []
+            for line in lines[i:i + len(atoms)]:
+                fields = line.split()
+                if input_file:
+                    number = atomic_numbers[fields[0]]
+                elif code == 'gauss':
+                    number = int(fields[1])
+                elif code == 'orca':
+                    number = atomic_numbers[fields[1].capitalize()]
+                else:
+                    number = int(float(fields[2]))
+                numbers.append(number)
+                positions.append([float(v) for v in fields[-3:]])
+        except (KeyError, IndexError, ValueError):
+            if not input_file:
+                return False
+            continue
+        if numbers != atoms.numbers.tolist() or not np.isfinite(positions).all():
+            if not input_file:
+                return False
+            continue
+        if code == 'molpro' and not input_file:
+            positions = np.asarray(positions) * Bohr
+        # L3 is a single point. Several geometries in its output must agree.
+        if proper_rmsd(positions, atoms.positions) > 1.e-5:
+            return False
+        matched = True
+        if input_file:
+            return True
+    return matched
+
+
+def get_l3energy(job, par, well=None, atoms=None, ambiguous=False, batch_jobs=None):
+    """Read a single point for the geometry selected by electronic energy plus ZPE."""
+    key = par['single_point_key']
+    code = par['single_point_qc']
+    root = Path(code)
+    names = {'molpro': [f'{job}.out'], 'orca': [f'{job}_property.txt'],
+             'gauss': [f'{job}{suffix}.log' for suffix in ('', '_high', '_well_high')]}
+    directories = [Path(well) / code, root] if well is not None else [root]
+    for directory in directories:
+        for name in names.get(code, []):
+            path = directory / name
+            if not path.is_file():
+                continue
+            lines = path.read_text().splitlines()
+            if atoms is not None:
+                matches = _l3_geometry_matches(lines, code, atoms)
+                if matches is False or (directory == root and ambiguous and matches is None):
+                    logger.warning('Skipping %s: cannot match its coordinates to %s/%s.',
+                                   path, well, job)
+                    continue
+            for line in reversed(lines):
+                if (('SETTING ' + key) if code == 'molpro' else key) not in line:
+                    continue
+                fields = line.split()
+                try:
+                    if code == 'molpro':
+                        value = fields[3]
+                    elif code == 'orca':
+                        value = fields[-1]
+                    else:
+                        value = fields[fields.index(key) + 2]
+                    energy = float(value.replace('D', 'E'))
+                except (ValueError, IndexError):
+                    # A running worker can have printed only part of the line.
+                    break
+                if np.isfinite(energy):
+                    if directory != root and not (root / name).exists():
+                        root.mkdir(exist_ok=True)
+                        shutil.copyfile(path, root / name)
+                    logger.info('L3 electronic energy from %s is %s Hartree.', path, energy)
+                    return 1, energy
+                break
+    if batch_jobs is not None:
+        # Manual runs also need the selected input. Queued runs additionally
+        # need its script; fetch both from the worker that supplied this geometry.
+        _, ext = queue_command(par['queuing'])
+        for directory in directories:
+            suffixes = ('.com', '.gjf') if code == 'gauss' else ('.inp',)
+            for suffix in suffixes:
+                deck = directory / (job + suffix)
+                if not deck.is_file():
+                    continue
+                if not _l3_geometry_matches(deck.read_text().splitlines(), code, atoms, input_file=True):
+                    continue
+                root.mkdir(exist_ok=True)
+                if directory != root:
+                    shutil.copyfile(deck, root / deck.name)
+                if not ext:
+                    return 0, -1
+                script = directory / f'{job}.{ext}'
+                if script.is_file():
+                    if directory != root:
+                        shutil.copyfile(script, root / script.name)
+                    batch_jobs.add(job)
+                else:
+                    logger.warning('Missing L3 submission script %s.', script)
+                return 0, -1
+        logger.warning('No L3 input matching the selected geometry of %s.', job)
+    logger.info('L3 for %s is missing.', job)
+    return 0, -1
+
+
+def _write_l3_batch(directory, queue, jobs):
+    cmd, ext = queue_command(queue)
+    batch = directory / f'batch_L3_{queue}.sub'
+    # The ORCA and PBS Molpro scripts open inputs relative to the PES directory.
+    # Slurm Molpro and Gaussian scripts run alongside their inputs.
+    prefix = ''
+    lines = ['#!/bin/sh', 'cd "$(dirname "$0")" || exit 1']
+    if directory.name == 'orca' or (directory.name == 'molpro' and queue == 'pbs'):
+        lines.append('cd .. || exit 1')
+        prefix = directory.name + '/'
+    lines.extend(f'{cmd} {prefix}{job}.{ext}' for job in sorted(jobs))
+    batch.write_text('\n'.join(lines) + '\n')
+    batch.chmod(stat.S_IRWXU)
 
 
 def check_status(job, pid):
@@ -1790,6 +2101,15 @@ def submit_job(chemid, par):
     """
     ensure_current_run(chemid)
     command = ["kinbot", chemid + ".json", "&"]
+    worker_options = {}
+    if par.get('bimol'):
+        # The pair and its molecular children must use the KinBot checkout
+        # running this controller, even after changing their working directory.
+        command = [sys.executable, '-m', 'kinbot.kb', chemid + '.json']
+        environment = os.environ.copy()
+        environment['PYTHONPATH'] = os.pathsep.join(filter(None, (
+            os.path.dirname(kb_path), environment.get('PYTHONPATH'))))
+        worker_options['env'] = environment
     # purge previous summary and monitor files, so that pes doesn't think
     # everything is done
     # relevant if jobs are killed
@@ -1819,10 +2139,21 @@ def submit_job(chemid, par):
                                cwd=chemid,
                                stdout=outfile,
                                stdin=subprocess.PIPE,
-                               stderr=errfile)
+                               stderr=errfile, **worker_options)
     time.sleep(1)
     pid = process.pid
     return pid
+
+
+def _molecular_profiles(parameters):
+    """Keep the assigned theories when a two-fragment input becomes one molecule."""
+    from dataclasses import asdict
+    from kinbot.theory import resolve_profiles
+    for level, profile in resolve_profiles(parameters).items():
+        values = asdict(profile)
+        values.pop('name')
+        parameters[f'{level}_profile'] = values
+    parameters['bimol'] = 0
 
 
 def write_input(input_file, species, threshold, threshold_L2, root, me):
@@ -1834,6 +2165,8 @@ def write_input(input_file, species, threshold, threshold_L2, root, me):
     # make a new parameters instance and overwrite some keys
     input_file = '{}'.format(input_file)
     par2 = Parameters(input_file).par
+    if par2.get('bimol'):
+        _molecular_profiles(par2)
     validate_theory_restart(par2, directory)
     # overwrite the title
     par2['title'] = routing_name(species)
@@ -1878,6 +2211,13 @@ def write_input_keep(input_file, keepchemid, root):
     # make a new parameters instance and overwrite some keys
     input_file = '{}'.format(input_file)
     par_new = Parameters(input_file).par
+    if par_new.get('bimol'):
+        if par_keep['bimol']:
+            from kinbot.bimol import prepare_reactants
+            return write_bimolecular_input(input_file, prepare_reactants(par_new), par_new)
+        _molecular_profiles(par_new)
+        if par_new['me'] in (1, 2):
+            par_new['epsilon_unit'] = 'cm-1'
     validate_theory_restart(par_new, directory)
     # overwrite the title
     par_new['title'] = str(keepchemid)
@@ -1894,95 +2234,12 @@ def write_input_keep(input_file, keepchemid, root):
     return
 
 
-def check_l3_l2(l3_key: str, parent_specs: dict, reactions: list) -> None:
-    """Perform a check on the difference between L3 and L2 energy differences.
-
-    @param l3_key: Pattern to search for in L3 calculations.
-    @param parent_specs: Dictionary of species' chemids with its parent species.
-    @param reactions: List of all reaction names in the PES.
-    """
-    # Get L3 energies
-    l3_energies = {}
-    logger.info(f'L3-L2 Energy difference Analysis. Energy units: kcal/mol.')
-    if not os.path.isdir('molpro'):
-        logger.warning("Unable to perform L3-L2 check. The molpro directory "
-                        "is missing.")
+def check_l3_l2(e_diffs):
+    """Report electronic energy differences for the structures used in this PES."""
+    logger.info('L3-L2 energy differences in kcal/mol.')
+    if not e_diffs:
+        logger.info('No complete L2 and L3 energy pairs to compare.')
         return
-    if len([f for f in os.listdir('molpro/') if f.endswith('.out')]) == 0:
-        logger.warning("Unable to perform L3-L2 check. The molpro directory "
-                        "is empty.")
-        return
-
-    # Get L3 energies
-    for st_pt in list(parent_specs.keys()) + [r[1] for r in reactions]:
-        if "_" in st_pt and all([is_species_name(frag) for frag in st_pt.split('_')]):
-            # Bimolecular species
-            l3_energies[st_pt] = 0
-            for frag in st_pt.split('_'):
-                if not os.path.isfile(f'molpro/{frag}.out'):
-                    if st_pt in l3_energies:
-                        del l3_energies[st_pt]
-                    break
-                with open(f'molpro/{frag}.out') as out_fh:
-                    for line in out_fh:
-                        if l3_key not in line:
-                            continue
-                        l3_energies[st_pt] += float(line.split()[3])
-                        break
-        elif os.path.isfile(f'molpro/{st_pt}.out'):
-            # Wells and TSs
-            with open(f'molpro/{st_pt}.out') as out_fh:
-                for line in out_fh:
-                    if l3_key not in line:
-                        continue
-                    l3_energies[st_pt] = float(line.split()[3])
-                    break
-
-    # Get L2 Energies and its difference to L3.
-    e_diffs = {}
-    for st_pt in l3_energies:
-        if not all(is_species_name(part) for part in st_pt.split('_')):  # TSs
-            db_path = f'{st_pt.split("_")[0]}/kinbot.db'
-        else:  # Wells and Bimolecular products
-            db_path = f'{parent_specs[st_pt]}/kinbot.db'
-        if not os.path.isfile(db_path):
-            logger.warning(f"Unable to find L2 energy for {st_pt}.")
-            continue
-        ensure_current_run(os.path.dirname(db_path))
-        db = connect(db_path)
-        if is_species_name(st_pt):
-            # Wells
-            rows = db.select(name=f'{st_pt}_well_high')
-        elif all([is_species_name(fr) for fr in st_pt.split('_')]):
-            # Bimolecular species.
-            l2_energy = 0
-            for frag in st_pt.split('_'):
-                rows = db.select(name=f'{frag}_well_high')
-                try:
-                    final_row = next(rows)
-                except StopIteration:
-                    logger.warning(f"Unable to find L2 energy for {frag}.")
-                    l2_energy = np.nan
-                    break
-                for row in rows:
-                    final_row = row
-                l2_energy += final_row.data["energy"] * constants.EVtoHARTREE
-        else:
-            rows = db.select(name=f'{st_pt}_high')
-
-        if "_" not in st_pt or not all(is_species_name(part) for part in st_pt.split("_")):
-            # Wells and TSs
-            try:
-                final_row = next(rows)
-            except StopIteration:
-                logger.warning(f"Unable to find L2 energy for {st_pt}.")
-                continue
-            for row in rows:
-                final_row = row
-            l2_energy = final_row.data["energy"] * constants.EVtoHARTREE
-        e_diff = l3_energies[st_pt] - l2_energy
-        e_diffs[st_pt] = e_diff / constants.KCALtoHARTREE
-
     e_diff_avg = np.round(np.average(list(e_diffs.values())), 1)
     e_diff_std = np.round(np.std(list(e_diffs.values())), 1)
     logger.info(f'Avg difference: {e_diff_avg} kcal/mol, '
@@ -1990,7 +2247,7 @@ def check_l3_l2(l3_key: str, parent_specs: dict, reactions: list) -> None:
                  f'Min: {np.round(min(e_diffs.values()), 1)} kcal/mol, '
                  f'STDEV: {e_diff_std} kcal/mol.')
     for st_pt, e_diff in e_diffs.items():
-        if not e_diff_avg * 0.9 < e_diff < e_diff_avg * 1.1:
+        if abs(e_diff - e_diff_avg) > abs(0.1 * e_diff_avg):
             logger.info(f"Outlying L2-L3 difference found for {st_pt}. "
                         f"Energy difference after subtracting the avg difference:"
                         f"{np.round(e_diff-e_diff_avg, 1)} kcal/mol.")

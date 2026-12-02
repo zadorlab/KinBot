@@ -30,6 +30,7 @@ def _molecules(species, geom, tagged_atom=None):
     from rdkit import Chem
     from rdkit.Geometry import Point3D
     from kinbot.molecular_symmetry import chemical_graph
+    from kinbot.hydrogen_bridges import bridge_edges
 
     n = len(species.atom)
     bonds = list(getattr(species, 'bonds', []))
@@ -44,6 +45,7 @@ def _molecules(species, geom, tagged_atom=None):
     if tagged_atom is not None:
         isotopes[tagged_atom] = max(isotopes + [1000]) + 1
     result = []
+    shared_contacts = bridge_edges(species)
     for matrix in bonds:
         mol = Chem.RWMol()
         for i, element in enumerate(species.atom):
@@ -59,7 +61,11 @@ def _molecules(species, geom, tagged_atom=None):
         for i in range(n):
             for j in range(i):
                 order = int(matrix[i][j])
-                if order:
+                if frozenset((i, j)) in shared_contacts:
+                    # Zero-order edges retain the three-centre connection in
+                    # identity without assigning two ordinary C--H bonds.
+                    mol.AddBond(i, j, Chem.BondType.ZERO)
+                elif order:
                     mol.AddBond(i, j, {1: Chem.BondType.SINGLE,
                                      2: Chem.BondType.DOUBLE,
                                      3: Chem.BondType.TRIPLE}[order])
@@ -151,13 +157,17 @@ def log_input_stereochemistry(species, parameters, logger):
         smiles, '; '.join(graphs), population, included)
 
 
-def endpoint_configuration_allowed(endpoint, reference_geom, observed_geom):
+def endpoint_configuration_allowed(endpoint, reference_geom, observed_geom, *,
+                                   definite_only=False, require_assigned=False):
     """Compare configurations present in an endpoint and the discovery TS.
 
     Atom order and graph are fixed here. A centre becoming planar may lose its
     tag; it is not required to retain a fictitious R/S assignment. A definite
     opposite assignment still belongs to another configured endpoint channel.
+    For a proposed product minimum, require_assigned also rejects loss of a
+    configuration that was assigned in the starting product.
     """
+    from rdkit import Chem
     actual = _molecules(endpoint, endpoint.geom)
     reference = _molecules(endpoint, reference_geom)
     observed = _molecules(endpoint, observed_geom)
@@ -165,11 +175,13 @@ def endpoint_configuration_allowed(endpoint, reference_geom, observed_geom):
         for a, b, c in zip(stable.GetAtoms(), before.GetAtoms(), after.GetAtoms()):
             for tags in (tuple(int(atom.GetChiralTag()) for atom in (a, b, c)),
                          tuple(atom.GetAtomMapNum() for atom in (a, b, c))):
-                if all(tags) and tags[1] != tags[2]:
+                if all(tags[:2] if require_assigned else tags) and tags[1] != tags[2]:
                     return False
         for a, b, c in zip(stable.GetBonds(), before.GetBonds(), after.GetBonds()):
             tags = tuple(int(bond.GetStereo()) for bond in (a, b, c))
-            if all(tags) and tags[1] != tags[2]:
+            if definite_only:
+                tags = tuple(0 if tag == Chem.BondStereo.STEREOANY else tag for tag in tags)
+            if all(tags[:2] if require_assigned else tags) and tags[1] != tags[2]:
                 return False
     return True
 
@@ -235,6 +247,8 @@ def optical_scope(species, population='specified'):
             f'{identity.get("reason", "no assigned identity")}')
     mirror_allowed = population == 'racemic' or not identity['is_chiral_configuration']
     endpoints = getattr(species, 'ts_endpoint_identities', ())
+    if getattr(species, 'bimol_reactant_only', False):
+        endpoints = endpoints[:1]
     for side in endpoints:
         for item in side:
             if item.get('status') != 'assigned':

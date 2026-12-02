@@ -18,6 +18,11 @@ from kinbot.stereochemistry import (refine_equivalence_group, virtually_labelled
                                     configuration_erased_graph)
 
 
+def is_barrierless(name):
+    """Recognize declared product-based exits that do not require a saddle."""
+    return 'hom_sci' in name or 'h2_elim_barrierless' in name
+
+
 def endpoint_snapshot(species):
     """Retain the IRC graph/order before product reuse or optimization changes it."""
     from kinbot.stationary_pt import StationaryPoint
@@ -25,7 +30,7 @@ def endpoint_snapshot(species):
         atom=copy.deepcopy(species.atom), geom=copy.deepcopy(species.geom))
     # Copy the IRC atom order and graphs without live QC/reaction handles.
     names = ('bond', 'bond01', 'bonds', 'rads', 'atom_eqv', 'atomid',
-             'isotopes', 'formal_charges')
+             'isotopes', 'formal_charges', 'hydrogen_bridges')
     for name in names:
         if hasattr(species, name):
             setattr(snapshot, name, copy.deepcopy(getattr(species, name)))
@@ -126,6 +131,33 @@ def _has_joint_stereo_split(endpoints, roles):
     return False
 
 
+def prepare_irc_saddle(ts, reactant, product):
+    """Use the confirmed endpoint bonds and atom order for TS symmetry."""
+    if hasattr(reactant, 'isotopes'):
+        ts.isotopes = list(reactant.isotopes)
+    reactant_matrices = reactant.bonds or [reactant.bond]
+    product_matrices = product.bonds or [product.bond]
+    ts.bonds = []
+    for reactant_matrix in reactant_matrices:
+        for product_matrix in product_matrices:
+            matrix = np.maximum(reactant_matrix, product_matrix)
+            if not any(np.array_equal(matrix, existing)
+                       for existing in ts.bonds):
+                ts.bonds.append(matrix)
+    ts.bond = np.maximum(reactant.bond, product.bond)
+    ts.bond01 = (ts.bond > 0).astype(int)
+    ts.reac_bond = (np.asarray(product.bond01)
+                    - np.asarray(reactant.bond01))
+    from kinbot.hydrogen_bridges import spectator_bridges, find_bridges
+    ts.hydrogen_bridges = spectator_bridges(reactant, product)
+    ts.distance_mx()
+    ts.hydrogen_bridges = find_bridges(ts, ts.bond)
+    ts.find_cycle()
+    prepare_stereopath(ts, reactant, product)
+    ts.irc_symmetry_endpoints = ts.configuration_endpoints
+    ts.characterize(bond_mx=ts.bond)
+
+
 def prepare_stereopath(ts, reactant, product):
     """Protect all TS spectators; classify demonstrated reacting-site splits.
 
@@ -191,6 +223,16 @@ def path_geometry_allowed(species, geom, population=None):
         return configured_geometry_allowed(species, geom, population)
     population = population or getattr(species, 'optical_population', 'specified')
     mirror_allowed = optical_scope(species, population)['mirror_allowed']
+    if getattr(species, 'bimol_reactant_only', False):
+        # Refinement may discover another product. Only the requested entrance
+        # configuration constrains a working bimolecular TS; its IRC assigns products.
+        from kinbot.stereo_identity import endpoint_configuration_allowed
+        references = [species.ts_reference_geometry]
+        if mirror_allowed:
+            references.append(species.ts_reference_geometry * [-1., 1., 1.])
+        return any(endpoint_configuration_allowed(species.ts_endpoint_graphs[0], reference, geom,
+                                                  definite_only=True)
+                   for reference in references)
     reference = getattr(species, 'configuration_reference', None)
     if reference is not None:
         own, _ = _configured_pair(species.configuration_endpoints, geom)
@@ -204,7 +246,8 @@ def path_geometry_allowed(species, geom, population=None):
         references = [species.ts_reference_geometry]
         if mirror_allowed:
             references.append(species.ts_reference_geometry * [-1., 1., 1.])
-        if not any(all(endpoint_configuration_allowed(endpoint, reference, geom)
+        if not any(all(endpoint_configuration_allowed(endpoint, reference, geom,
+                           definite_only=hasattr(species, 'bimol_reactant_only'))
                        for endpoint in species.ts_endpoint_graphs) for reference in references):
             return False
     if hasattr(species, 'stereopath_reference'):
@@ -219,7 +262,7 @@ def path_geometry_allowed(species, geom, population=None):
 def reaction_path_id(reaction):
     ts = reaction.ts
     if not hasattr(ts, 'stereopath_metadata'):
-        if 'hom_sci' in reaction.instance_name:
+        if is_barrierless(reaction.instance_name):
             return None
         raise ValueError(f'Missing reaction-path metadata for {reaction.instance_name}.')
     if not path_geometry_allowed(ts, ts.geom):
@@ -249,7 +292,7 @@ def reject_invalid_pathway(species, index, par=None):
                 raise ValueError('Independent racemic fragments are not the two correlated '
                                  'product configurations of a global mirror pair; this product '
                                  'population is not represented by the current writer')
-        if species.reac_type[index] != 'hom_sci':
+        if not is_barrierless(species.reac_type[index]):
             reaction_path_id(reaction)
     except ValueError as error:
         logging.getLogger('KinBot').warning(
@@ -266,12 +309,12 @@ def compare_pathways(existing_name, existing_path, existing_energy,
                      candidate_complex=False):
     """Select barriers with matching endpoints: replace, keep, or distinct.
 
-    A homolytic-scission placeholder is superseded by an optimized saddle,
+    A declared barrierless exit is superseded by an optimized saddle,
     before comparing stereochemical saddle classes. Within an actual class,
     retain the lowest barrier; PES can retain its equal-energy complex tie rule.
     """
-    existing_hom = 'hom_sci' in existing_name
-    candidate_hom = 'hom_sci' in candidate_name
+    existing_hom = is_barrierless(existing_name)
+    candidate_hom = is_barrierless(candidate_name)
     if existing_hom or candidate_hom:
         return 'replace' if existing_hom and not candidate_hom else 'keep'
     if existing_path is None or candidate_path is None:
@@ -310,6 +353,6 @@ def read_summary_paths(lines):
         fields = line.split()
         if fields and fields[0] == 'SUCCESS' and len(fields) >= 3:
             name = fields[2]
-            if 'hom_sci' not in name and name not in paths:
+            if not is_barrierless(name) and name not in paths:
                 raise ValueError(f'Missing reaction-path metadata for {name}.')
     return paths

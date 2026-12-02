@@ -144,8 +144,6 @@ class Molpro:
         A non-object-oriented version is used in pes.py
         """
         fname = self.get_name(name, do_vdW)
-        if fname == '10000000000000000001':  # proton
-            return 1, 0.0
         if not VTS:
             status = os.path.exists('molpro/' + fname + '.out')
             if status:
@@ -182,6 +180,8 @@ class Molpro:
             molpro_head = self.par['q_temp_l3']
         with open(molpro_head) as f:
             tpl_head = f.read()
+        if self.par['queuing'] == 'pbs' and not self.par['q_temp_l3'] and not VTS:
+            tpl_head += '\ncd "$PBS_O_WORKDIR" || exit 1\n'
         molpro_tpl = f'{kb_path}/tpl/{self.par["queuing"]}_molpro.tpl'
         with open(molpro_tpl) as f:
             tpl = f.read()

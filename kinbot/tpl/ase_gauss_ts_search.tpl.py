@@ -4,14 +4,13 @@ import numpy as np
 
 from kinbot.ase_modules.calculators.gaussian import Gaussian
 from kinbot import reader_gauss
-from kinbot.utils import iowait
+from kinbot.utils import gaussian_normal_termination, iowait
 
 db = connect('{working_dir}/kinbot.db')
 label = '{label}'
 logfile = '{label}.log'
 
 scan = {scan}
-bimol = {bimol}
 mol = Atoms(symbols={atom}, positions={geom})
 
 kwargs = {kwargs}
@@ -20,45 +19,24 @@ calc = Gaussian(**kwargs)
 mol.calc = calc
 
 try:
-    e = mol.get_potential_energy()  # use the Gaussian optimizer
-except RuntimeError:
-    e = 0.
- 
-iowait(logfile, 'gauss')
-mol.positions = reader_gauss.read_geom(logfile, mol)
-if all([ci == 0 for mp in mol.positions for ci in mp]):
-    mol.positions = {geom}  # reset to the original geometry
-db.write(mol, name=label, data={{'energy': e, 'status': 'normal'}})
+    e = mol.get_potential_energy()
+    iowait(logfile, 'gauss')
+    if scan and not gaussian_normal_termination(logfile):
+        raise ValueError('Gaussian did not finish the constrained optimization.')
+    geom = reader_gauss.read_geom(logfile, mol, keep_input=not scan)
+    if not np.isfinite(e) or not np.all(np.isfinite(geom)) or (
+            len(mol) > 1 and np.all(geom == geom[0])):
+        raise ValueError('Missing scan geometry or energy.')
+except (RuntimeError, OSError, IndexError, ValueError):
+    if scan:
+        db.write(mol, name=label, data={{'status': 'error'}})
+    else:
+        # The next constrained guess can use the last geometry without an energy.
+        mol.positions = reader_gauss.read_geom(logfile, mol, keep_input=True)
+        db.write(mol, name=label, data={{'status': 'normal'}})
+else:
+    mol.positions = geom
+    db.write(mol, name=label, data={{'energy': e, 'status': 'normal'}})
 
-#for tr in range(ntrial):  # DELETED CURLY BRACKET
-#    try:
-#        success = True
-#        e = mol.get_potential_energy() # use the Gaussian optimizer (task optimize)
-#        iowait(logfile, 'gauss')
-#        mol.positions = reader_gauss.read_geom(logfile, mol)
-#        db.write(mol, name=label, data={{'energy': e,'status': 'normal'}})
-#        break
-#    except RuntimeError: 
-#        success = False
-#        
-#if not success:
-#    if not bimol:
-#        try:
-#            mol.positions = reader_gauss.read_geom(logfile, mol)
-#            del kwargs['opt']  # this is when we give up optimization!!
-#            calc = Gaussian(**kwargs)
-#            e = mol.get_potential_energy() 
-#            iowait(logfile, 'gauss')
-#            mol.positions = reader_gauss.read_geom(logfile, mol)
-#            db.write(mol, name=label, data={{'energy': e,'status': 'normal'}})
-#        except: 
-#            db.write(mol, name = label, data = {{'status': 'error'}})
-#    else:
-#        try:
-#            mol.positions = reader_gauss.read_geom(logfile, mol)
-#            db.write(mol, name=label, data={{'energy': e,'status': 'normal'}})
-#        except: 
-#            db.write(mol, name = label, data = {{'status': 'error'}})
-
-with open(logfile,'a') as f:
+with open(logfile, 'a') as f:
     f.write('done\n')

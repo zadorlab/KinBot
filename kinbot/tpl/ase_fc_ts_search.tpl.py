@@ -1,14 +1,10 @@
 import os
-import numpy as np
 import pickle
 
 from ase import Atoms
-from ase.io import read, write
-from sella import Sella, Constraints, Internals
 
 from fairchem.core import FAIRChemCalculator
-from kinbot.fairchem_utils import load_predictor
-from kinbot.utils import too_far
+from kinbot.fairchem_utils import load_predictor, constrained_ts_step, remaining_reverse_steps
 
 if os.path.isfile('{label}_sella.log'):
     os.remove('{label}_sella.log')
@@ -20,50 +16,23 @@ mol = Atoms(symbols={atom},
             positions={geom})
 kwargs = {kwargs}
 mol.info.update({{"charge": kwargs['charge'], "spin": kwargs['mult']}})
-mol.calc = FAIRChemCalculator(load_predictor('{fc_model_path}', '{fc_device}', compile_model={fc_compile}), task_name='{fc_task_name}')
-
-# constraints
-const = Constraints(mol)
-#internals = Internals(mol)
-base_0_fix = [[idx - 1 for idx in fix] for fix in {fix}]
-for fix in base_0_fix:
-    if len(fix) == 2:
-        #if fix not in internals:
-        #    internals.add_bond(fix)
-        const.fix_bond(fix)
-    elif len(fix) == 3:
-        const.fix_angle(fix)
-    elif len(fix) == 4:
-        const.fix_dihedral(fix)
-    else:
-        raise ValueError(f'Unexpected length of fix: {{fix}}')
-
-# sella
-fmax = 0.1
-steps = 100
-sella_kwargs = {sella_kwargs}
-
-opt = Sella(mol, 
-            order=0,
-            constraints=const,
-            trajectory='{label}.traj', 
-            logfile='{label}_sella.log',
-            **sella_kwargs)
-
-# run
+reverse = {reverse}
+search_from_product = {search_from_product}
 try:
-    converged = opt.run(fmax=fmax, steps=steps)
-except:
-    converged = False
-traj = read('{label}.traj', index=':')
-write('{label}.xyz', traj, format='xyz')
-e = mol.get_potential_energy()
-del mol.calc.results['forces']
+    mol.calc = FAIRChemCalculator(load_predictor('{fc_model_path}', '{fc_device}', compile_model={fc_compile}), task_name='{fc_task_name}')
+    energy = constrained_ts_step(mol, {fix}, '{label}', {sella_kwargs}, propagate_errors=search_from_product)
+    if reverse:
+        energy = remaining_reverse_steps(mol, reverse, '{label}', {sella_kwargs})
+    data = {{'energy': energy, 'status': 'normal'}}
+except Exception as error:
+    if not search_from_product:
+        raise
+    import traceback
+    traceback.print_exc()
+    data = {{'status': 'error', 'reason': str(error)}}
 
-if not mol.positions.any() or too_far(mol.positions):  # If all coordinates are 0 or too far
-    mol.positions = {geom}   # Reset to the original geometry
-data = {{'energy': e, 'status': 'normal'}}
-
+if {bimol}:
+    data.update(backend='fc', method='{fc_model_path}', basis=None)
 mol_pkl = {{'sym': mol.symbols,
             'pos': mol.positions,
             'calc': 'fairchemcalculator',

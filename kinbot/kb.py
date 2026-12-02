@@ -3,6 +3,7 @@ import sys
 import datetime
 import copy
 import logging
+import json
 
 from os.path import isfile
 
@@ -21,13 +22,27 @@ from kinbot.utils import make_dirs, clean_files
 from kinbot.config_log import config_log
 from kinbot.run_format import ensure_current_run
 from kinbot.stereo_identity import require_supported_identity, log_input_stereochemistry, UnsupportedStereochemistry
+from kinbot.fairchem_utils import SavedHydrogenError
 from kinbot.stereo_routing import StereoRoutingError
+
+
+def _bimol_preparation_failed(qc, job, reason):
+    """Make a failed reactant calculation visible to the calling script."""
+    log = logging.getLogger('KinBot')
+    rows = list(qc.db.select(name=job))
+    data = rows[-1].data if rows else {}
+    log.error('%s: %s', reason, data.get('error') or 'see the worker output')
+    spectrum = data.get('frequencies')
+    if spectrum is not None and len(spectrum):
+        log.error('Frequencies for %s (cm-1): %s', job,
+                  ', '.join(f'{float(value):.3f}' for value in spectrum))
+    raise SystemExit(1)
 
 
 def main():
     try:
         return _main()
-    except (StereoRoutingError, UnsupportedStereochemistry) as error:
+    except (StereoRoutingError, UnsupportedStereochemistry, SavedHydrogenError) as error:
         logging.getLogger('KinBot').error('KinBot stopped: %s', error)
         raise SystemExit(1) from None
 
@@ -117,20 +132,25 @@ def _main():
         err, well0.geom = qc.get_qc_geom(routing_name(well0) + '_well',
                                          well0.natom, wait=1)
         logger.debug(f'Initial well opt error {err}.')
+        if err < 0:
+            logger.error('Error with initial structure optimization.')
+            return
         err, well0.freq = qc.get_qc_freq(routing_name(well0) + '_well',
                                          well0.natom, wait=1)
         logger.debug(f'Initial well freq error {err}, frequencies are {well0.freq}.')
         if err < 0:
-            logger.error('Error with initial structure optimization.')
+            logger.error('Error with initial structure frequencies.')
             return
-        if well0.freq[0] <= 0:
+        minimum_frequency = min(well0.freq, default=0.)
+        if len(well0.freq) and well0.freq[0] <= 0:
             logger.warning(f'First frequency is {well0.freq[0]} for initial structure.')
             well0.freq[0] *= -1.
-        if well0.freq[1] <= 0:
+        if len(well0.freq) > 1 and well0.freq[1] <= 0:
             logger.error(f'Second frequency is {well0.freq[1]} for initial structure.')
             return
 
         # characterize again and look for differences
+        input_well = well0
         initial_frequencies = list(well0.freq)
         starting_reference = getattr(well0, 'optical_reference', None)
         well0 = StationaryPoint('well0',
@@ -140,8 +160,19 @@ def _main():
                                 geom=copy.deepcopy(well0.geom))
         # Rebuilding connectivity must not discard the checked QC frequencies.
         well0.freq = initial_frequencies
+        for field in ('isotopes', 'formal_charges'):
+            if hasattr(input_well, field):
+                setattr(well0, field, copy.deepcopy(getattr(input_well, field)))
         well0.short_name = 'w1'
         well0.characterize()
+        if well0.chemid != input_well.chemid and not par['cluster']:
+            raise StereoRoutingError(
+                f'The first well changed connectivity during optimization. Inspect {start_name}_well '
+                'in kinbot.db. To search from that structure, use its optimized coordinates '
+                'in a new directory.')
+        if well0.hydrogen_bridges and minimum_frequency < -par['imagfreq_threshold']:
+            raise StereoRoutingError(f'The optimized bridged ion has an imaginary frequency of '
+                                     f'{minimum_frequency:.1f} cm-1 and cannot serve as the initial minimum.')
         apply_input_reference(well0, dict(par, stereo_reference=starting_reference))
         if par['cluster']:
             well0.make_hbonds()
@@ -220,33 +251,10 @@ def _main():
 
     # BIMOLECULAR REACTANTS
     elif par['bimol'] == 1:
-        fragments = {'frag_a': None, 'frag_b': None} 
-        # initialize the reacting fragments
-        charge = 0
-        for ii, frag in enumerate(fragments):
-            fragments[frag] = StationaryPoint(frag,
-                                              par['charge'][ii],
-                                              par['mult'][ii],
-                                              structure=par['structure'][ii])
-            fragments[frag].characterize()
-            require_supported_identity(fragments[frag])
-            fragments[frag].name = routing_name(fragments[frag])
-            charge += par['charge'][ii]
-         
-        # this is just formally a well
-        well0 = StationaryPoint('bimolecular',
-                                par['charge'],
-                                par['mult'][2],
-                                smiles=par['smiles'],
-                                structure=par['structure'],
-                                fragA=fragments['frag_a'],
-                                fragB=fragments['frag_b'],
-                                )
-        well0.characterize()
-        well0.short_name = 'w1'
-        well0.chemid = '_'.join(sorted(str(frag.chemid) for frag in fragments.values()))
-        well0.name = routing_name(well0)
- 
+        from kinbot.bimol import prepare_reactants
+        well0 = prepare_reactants(par)
+        fragments = {'frag_a': well0.fragA, 'frag_b': well0.fragB}
+
         qc = QuantumChemistry(par)
 
         logger.info('\tStarting optimization of fragments...')
@@ -255,24 +263,27 @@ def _main():
             err, frag.geom = qc.get_qc_geom(routing_name(frag) + '_well',
                                             frag.natom, wait=1)
             if err < 0:
-                logger.error(f'Error with initial structure optimization of {frag.name}.')
-                return
+                _bimol_preparation_failed(qc, routing_name(frag) + '_well',
+                    f'Reactant preparation failed for {frag.name}; reaction search was not started')
             err, frag.freq = qc.get_qc_freq(routing_name(frag) + '_well',
                                             frag.natom, wait=1)
+            if err < 0:
+                _bimol_preparation_failed(qc, routing_name(frag) + '_well',
+                    f'Cannot read reactant frequencies for {frag.name}')
             if frag.freq and frag.freq[0] <= 0. and frag.freq[0] >= -20.:
                 logger.warning(f'Found imaginary frequency {frag.freq[0]} for {frag.name}. It is flipped.')
                 frag.freq[0] *= -1.
             elif frag.freq and frag.freq[0] < -20.:
                 logger.error(f'Found imaginary frequency {frag.freq[0]} for {frag.name}.')
-                return
+                raise SystemExit(1)
             if len(frag.freq) > 1 and frag.freq[1] <= 0:
                 logger.error(f'Found two imaginary frequencies {frag.freq[1]} for {frag.name}.')
-                return
+                raise SystemExit(1)
             # characterize again and look for differences
             frag.characterize()
             if frag.name != routing_name(frag):
                 logger.error(f'Reactant {frag} optimized to a structure different from the input.')
-                return
+                raise SystemExit(1)
 
         well0.energy = 0.
         well0.zpe = 0.
@@ -289,7 +300,13 @@ def _main():
             frag_opt.do_optimization()
             if frag_opt.shigh == -999:
                 logger.error(f'Error with high level optimization for {frag.name}.')
-                return
+                raise SystemExit(1)
+            from kinbot.bimol import load_selected_species_properties
+            try:
+                load_selected_species_properties(frag_opt, qc)
+            except ValueError as exc:
+                logger.error('%s', exc)
+                raise SystemExit(1)
 
         well0.fragA = fragments['frag_a']  # update
         well0.fragB = fragments['frag_b']  # update
@@ -303,11 +320,21 @@ def _main():
             logger.info('\tStarting bimolecular reaction search...')
             rf = ReactionFinderBimol(well0, par, qc)
             rf.find_reactions()
+            from kinbot.bimol_association import prepare as prepare_association
+            prepare_association(well0, par, qc)
             rg = ReactionGenerator(well0, par, qc, input_file)
             rg.generate()
 
     if par['me'] > 0:  # it will be 2 for kinbots when the mess file is needed but not run
-        mess = MESS(par, well0)
+        if par['bimol']:
+            from kinbot.bimol_mess import BimolecularMESS
+            if not par['reaction_search']:
+                from kinbot.bimol_network import BimolecularNetwork
+                BimolecularNetwork(well0, par).write_json()
+            with open('bimol_network.json') as handle:
+                mess = BimolecularMESS(par, json.load(handle))
+        else:
+            mess = MESS(par, well0)
         mess.write_input(qc)
 
     # Preserve the completed search even if the separate rate calculation fails.

@@ -152,10 +152,39 @@ def _shift_eckart_depths(block, changes):
                   update_tunneling, block, flags=re.M | re.S)
 
 
+def well_geometry(block):
+    theory = re.search(r'^! kinbot_well_theory (\S+) ([0-9,]+)$', block, re.M)
+    geom = re.search(r'Geometry\[angstrom\]\s+(\d+)[^\n]*\n', block)
+    if not theory or not geom:
+        return None
+    isotopes = theory[2].split(',')
+    lines = block[geom.end():].splitlines()[:int(geom[1])]
+    parsed = [row.split() for row in lines]
+    if len(parsed) != len(isotopes) or any(len(row) != 4 for row in parsed):
+        return None
+    return (theory[1], [(row[0], mass) for row, mass in zip(parsed, isotopes)],
+            [[float(x) for x in row[1:]] for row in parsed])
+
+
+def prefer_well_block(current, proposed, *, mirror):
+    """Use a scanned single well only for a matching geometry and theory."""
+    from kinbot.well_rotors import same_well_geometry
+    if any(_HEADER.search(b)[1] != 'Well' or re.search(r'^\s*Union\b', b, re.M)
+           for b in (current, proposed)):
+        return False
+    rotor = r'^\s*Rotor\s+(?:Hindered|Free)\b'
+    if re.search(rotor, current, re.M) or not re.search(rotor, proposed, re.M):
+        return False
+
+    a, b = well_geometry(current), well_geometry(proposed)
+    return bool(a and b and a[0] == b[0] and
+                same_well_geometry(a[1], a[2], b[1], b[2], mirror=mirror))
+
+
 def _reuse_mirror_populations(blocks):
     """Use one complete calculated model for each explicitly supplied mirror pair.
 
-    The first supplied population is the reference. Its entire RRHO/HIR or MC
+    An equivalent scanned well takes precedence over a harmonic well. Its entire RRHO/HIR or MC
     model is reflected, never matched conformer-by-conformer to another search.
     Other pathways remain present. Their Eckart depths follow the substituted
     endpoint reference; the TS calculations themselves remain unchanged.
@@ -173,6 +202,11 @@ def _reuse_mirror_populations(blocks):
             continue
         seen.update((own, mirror))
         target_name, target = populations[mirror]
+        if f'! reflected population model from {target_name};' in source:
+            continue
+        if prefer_well_block(source, target, mirror=True):
+            source_name, target_name = target_name, source_name
+            source, target = target, source
         # Populations without a statistical model have nothing to reflect.
         if not _population_energies(source) or not _population_energies(target):
             continue

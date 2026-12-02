@@ -13,7 +13,8 @@ import numpy as np
 from kinbot import kb_path
 from kinbot import license_message
 from kinbot import constants
-from kinbot.reaction_path import summary_path_line, reject_invalid_pathway, same_path_class
+from kinbot.reaction_path import (summary_path_line, reject_invalid_pathway,
+                                  same_path_class, is_barrierless)
 
 
 def creatMLInput(species, qc, par):
@@ -107,23 +108,81 @@ def create_summary_file(species, qc, par):
         s.append(f"# WARNING: incomplete {rejection['family']} discovery: {reason}. "
                  'Reaction network is incomplete.')
     for reaction in species.reac_obj:
+        for warning in getattr(reaction, 'product_warnings', ()):
+            s.append('# WARNING: ' + ' '.join(str(warning).split()))
         reason = getattr(reaction, 'stereochemical_rejection', None)
         if reason:
             reason = ' '.join(str(reason).split())
             s.append(f'# WARNING: omitted channel {reaction.instance_name}: {reason}. '
                      'Reaction network is incomplete.')
 
+    promoted_parents = {getattr(reaction, 'search_parent', None)
+                        for reaction in species.reac_obj} if par.get('bimol') else set()
+    if par.get('bimol'):
+        from kinbot.bimol_association import association_products
+        for association in getattr(species, 'bimol_associations', []):
+            product_points = association_products(association)
+            products = ' + '.join(routing_name(point) for point in product_points)
+            if association.get('declared'):
+                s.append(f'# WARNING: {association["warning"]}')
+                s.append(f'DECLARED_PST {products}; reaction E + ZPE '
+                         f'{association["reaction_energy_kcal"]:.2f} kcal/mol; '
+                         'PST assigned after unsuccessful addition searches.')
+            else:
+                s.append(f'BARRIERLESS {products}; reaction E + ZPE '
+                         f'{association["reaction_energy_kcal"]:.2f} kcal/mol; '
+                         f'{association["start_distance"]:.2f} A minimum starting separation; '
+                         'PST capture approximation (no saddle barrier).')
+        promoted_parents.update(member['reaction'] for reaction in species.reac_obj
+                                for member in getattr(reaction, 'search_members', []))
     for index in range(len(species.reac_inst)):
+        reaction = species.reac_obj[index]
+        if par.get('bimol'):
+            if getattr(reaction, 'association_covered', None):
+                s.append(f'# BARRIERLESS-COVERED {reaction.instance_name}; '
+                         f'product {reaction.association_covered}')
+                continue
+            if getattr(reaction, 'product_search_template', False):
+                from collections import Counter
+                import json
+                states = [state for state in getattr(species, 'bimol_product_searches', [])
+                          if state['reaction'] is reaction]
+                records = [json.loads(state['result_file'].read_text()) for state in states]
+                phases = Counter(record.get('final_status', 'l1_saddle_ready')
+                                 if record['phase'] == 'promoted' else record['phase']
+                                 for record in records)
+                counts = ', '.join(f'{phase}: {count}' for phase, count in sorted(phases.items()))
+                s.append(f'# PRODUCT SEARCH {reaction.instance_name}: {counts or "no usable product guesses"}.')
+                if not getattr(reaction, 'product_enumeration', {}).get('complete', True):
+                    s.append('# Product sampling reached its finite budget; exhaustive coverage is not established.')
+                continue
+            # A search that supplied an L1 candidate is not a failed reaction.
+            # Keep searches without any candidate visible as failures.
+            if (getattr(reaction, 'pose_search_template', False)
+                    and reaction.instance_name in promoted_parents):
+                continue
+            if getattr(reaction, 'bimol_final_status', None) == 'covered_by_association':
+                s.append(f'# BARRIERLESS-COVERED {reaction.instance_name}; '
+                         'L0 saddles with an existing barrierless connection '
+                         'did not require new L1 calculations.')
+                continue
+            representative = getattr(reaction, 'final_representative', None)
+            if species.reac_ts_done[index] == -998 and representative:
+                status = ('CONFORMER' if getattr(reaction, 'final_conformer_role', '')
+                          == 'archived conformer' else 'DUPLICATE')
+                s.append(f'# {status} {reaction.instance_name}; represented by {representative}')
+                continue
         if species.reac_ts_done[index] == -1:
             path_line = summary_path_line(species.reac_obj[index])
             if path_line:
                 s.append(path_line)
             ts = species.reac_obj[index].ts
-            if l3status and species.reac_type[index] != 'hom_sci':
+            if l3status and not is_barrierless(species.reac_type[index]):
                 energy = (ts.l3energy + ts.zpe
                           - species.l3energy - species.zpe)
                 energy *= constants.AUtoKCAL
             elif species.reac_type[index] in constants.mp2_list \
+                    and not par.get('bimol') \
                     and not par['high_level'] \
                     and qc.qc != 'fc':
                 mp2_energy = qc.get_qc_energy(routing_name(species)
@@ -131,11 +190,11 @@ def create_summary_file(species, qc, par):
                 mp2_zpe = qc.get_qc_zpe(routing_name(species) + '_well_mp2')[1]
                 energy = (ts.energy + ts.zpe
                           - mp2_energy - mp2_zpe) * constants.AUtoKCAL
-            elif species.reac_type[index] == 'hom_sci':
+            elif is_barrierless(species.reac_type[index]):
                 if l3status:
                     energy = (sum([pr.l3energy + pr.zpe
                                    for pr in species.reac_obj[index].products])
-                              - species.energy - species.zpe)
+                              - species.l3energy - species.zpe)
                     energy *= constants.AUtoKCAL
                 else:
                     energy = (sum([pr.energy + pr.zpe
@@ -189,6 +248,13 @@ def createPESViewerInput(species, qc, par):
     """
     Write an input file for the PESViewer code
     """
+    if par['bimol']:
+        from kinbot.bimol_network import BimolecularNetwork
+        species.bimol_network = BimolecularNetwork(species, par)
+        species.bimol_network.write_json()
+        species.bimol_network.write_pesviewer()
+        return
+
     # make the directory for the well and bimolecular xyz files
     dir_xyz = 'xyz/'
     if not os.path.exists(dir_xyz):
@@ -277,12 +343,13 @@ def createPESViewerInput(species, qc, par):
             continue
         ts = species.reac_obj[index].ts
         if species.reac_type[index] in constants.mp2_list \
+                and not par.get('bimol') \
                 and not par['high_level'] \
                 and qc.qc != 'fc':
             we_energy = qc.get_qc_energy(routing_name(species) + '_well_mp2')[1]
             we_zpe = qc.get_qc_zpe(routing_name(species) + '_well_mp2')[1]
             energy = (ts.energy + ts.zpe - we_energy - we_zpe) * constants.AUtoKCAL
-        elif species.reac_type[index] == 'hom_sci':
+        elif is_barrierless(species.reac_type[index]):
             continue
         else:
             energy = (ts.energy + ts.zpe - well_energy) * constants.AUtoKCAL
@@ -313,7 +380,7 @@ def createPESViewerInput(species, qc, par):
     
     # Barrierless reactions
     for index in range(len(species.reac_inst)):
-        if species.reac_ts_done[index] != -1 or species.reac_type[index] != 'hom_sci':
+        if species.reac_ts_done[index] != -1 or not is_barrierless(species.reac_type[index]):
             continue
         name = []
         for st_pt in species.reac_obj[index].products:

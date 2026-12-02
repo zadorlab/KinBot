@@ -193,6 +193,9 @@ def carry_out_reaction(rxn, step, command, bimol=0):
                                 qc_command=command,
                                 working_dir=os.getcwd(),
                                 scan=rxn.scan,
+                                auto_read_guess=(qc.qc == 'qchem' and 0 < step < rxn.max_step
+                                    and not any(key.lower() == 'scf_guess'
+                                                for key in worker_par['calc_kwargs'])),
                                 code=code,  # Sella
                                 Code=Code,  # Sella
                                 fix=get_unique_list_of_lists(fix),  # Sella

@@ -1,5 +1,4 @@
 """Frequency-only recovery at the selected geometry; no optimization."""
-import numpy as np
 from ase import Atoms
 from kinbot.ase_modules.calculators.qchem import QChem
 from ase.db import connect
@@ -15,11 +14,11 @@ mol.calc = calc
 try:
     energy = mol.get_potential_energy()
     iowait(label + '_freq.out', 'qchem')
-    freq = reader_qchem.read_freq(label + '_freq.out', {atom})
-    zpe = reader_qchem.read_zpe(label + '_freq.out')
-    data = {{'energy': energy, 'frequencies': np.asarray(freq),
+    freq, zpe = reader_qchem.read_harmonics(label + '_freq.out', mol)
+    data = {{'energy': energy, 'frequencies': freq,
              'zpe': zpe, 'status': 'normal'}}
-except RuntimeError:
+except (RuntimeError, OSError, ValueError, IndexError) as error:
+    print(f'{{label}}: {{error}}')
     data = {{'status': 'error'}}
 db.write(mol, name=label, data=data)
 with open(label + '.out', 'a') as handle:

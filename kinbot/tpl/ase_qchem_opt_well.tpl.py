@@ -1,64 +1,49 @@
 import numpy as np
 from ase import Atoms
-from kinbot.ase_modules.calculators.qchem import QChem
 from ase.db import connect
 
+from kinbot.ase_modules.calculators.qchem import QChem, scratch_id
 from kinbot import reader_qchem
 from kinbot.utils import iowait
 
 db = connect('{working_dir}/kinbot.db')
 label = '{label}'
-logfile = '{label}.out'
-
+logfile = label + '.out'
+scratch = scratch_id(label) + '.sv'
 mol = Atoms(symbols={atom}, positions={geom})
 kwargs = {kwargs}
 if len(mol) == 1:
-     # Perform SPE if there's only one atom
-     kwargs['jobtype'] = 'sp'
-calc = QChem(**kwargs)
-calc.command = '{qc_command} -nt {ppn} -save PREFIX.inp PREFIX.out PREFIX.sv'
-mol.calc = calc
+    kwargs['jobtype'] = 'sp'
+mol.calc = QChem(**kwargs)
+mol.calc.command = f'{qc_command} -nt {ppn} -save PREFIX.inp PREFIX.out {{scratch}}'
 
-# Perform Geometry optimization
 try:
-    e = mol.get_potential_energy()  # It's actually peforming an optimization
-    iowait(logfile, 'qchem')
-except RuntimeError:
     try:
-        # Try again with the last geometry just in case.
+        energy = mol.get_potential_energy()
+    except RuntimeError:
         mol.positions = reader_qchem.read_geom(logfile, mol)
-        e = mol.get_potential_energy()
-        iowait(logfile, 'qchem')
-    except RuntimeError:
-        db.write(mol, name=label, data={{'status': 'error'}})
+        energy = mol.get_potential_energy()
+    iowait(logfile, 'qchem')
 
-if len(mol) > 1:
-    # Perform a vibrational analysis on the optimized geometry
-    mol.positions = reader_qchem.read_geom(logfile, mol)
-    kwargs['jobtype'] = 'freq'
-    kwargs['xc_grid'] = '3'
-    kwargs['label'] = kwargs['label'] + '_freq'
-    calc = QChem(**kwargs)
-    calc.command = '{qc_command} -nt {ppn} PREFIX.inp PREFIX.out {label}.sv'
-    mol.calc = calc
-
-    try:
-        e = mol.get_potential_energy()  # Compute frequencies
-        iowait(logfile, 'qchem')
-    except RuntimeError:
-        db.write(mol, name=label, data={{'status': 'error'}})
-
-    freq = reader_qchem.read_freq('{label}_freq.out', {atom})
-    zpe = reader_qchem.read_zpe('{label}_freq.out')
-
-    db.write(mol, name=label, data={{'energy': e, 'frequencies': np.asarray(freq),
-                                     'zpe': zpe, 'status': 'normal'}})
-    with open('{label}_freq.out', 'a') as f:
-        f.write('done\n')
-
-    db.write(mol, name=label, data={{'energy': e, 'frequencies': np.asarray(freq), 'zpe': zpe, 'status': 'normal'}})
-else:
-    db.write(mol, name=label, data={{'energy': e, 'frequencies': np.array([]), 'zpe': 0, 'status': 'normal'}})
-
-with open(logfile, 'a') as f:
-    f.write('done\n')
+    if len(mol) == 1:
+        frequencies, zpe = np.array([]), 0.
+    else:
+        mol.positions = reader_qchem.read_geom(logfile, mol)
+        kwargs['jobtype'] = 'freq'
+        kwargs['xc_grid'] = '3'
+        kwargs['label'] = label + '_freq'
+        mol.calc = QChem(**kwargs)
+        mol.calc.command = f'{qc_command} -nt {ppn} PREFIX.inp PREFIX.out {{scratch}}'
+        mol.get_potential_energy()
+        freq_file = label + '_freq.out'
+        iowait(freq_file, 'qchem')
+        frequencies, zpe = reader_qchem.read_harmonics(freq_file, mol)
+        with open(freq_file, 'a') as handle:
+            handle.write('done\n')
+    data = {{'status': 'normal', 'energy': energy, 'frequencies': frequencies, 'zpe': zpe}}
+except (RuntimeError, OSError, ValueError, IndexError) as error:
+    print(f'{{label}}: {{error}}')
+    data = {{'status': 'error'}}
+db.write(mol, name=label, data=data)
+with open(logfile, 'a') as handle:
+    handle.write('done\n')

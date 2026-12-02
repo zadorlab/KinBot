@@ -129,8 +129,9 @@ def create_calculator(qc, module, calculator_class, kwargs, command, ppn,
     if qc == 'gauss':
         calculator.command = f'{command} < PREFIX.com > PREFIX.log'
     elif qc == 'qchem':
-        calculator.command = (f'{command} -nt {ppn} -save '
-                              'PREFIX.inp PREFIX.out PREFIX.sv')
+        from kinbot.ase_modules.calculators.qchem import scratch_id
+        calculator.command = (f'{command} -nt {ppn} -save PREFIX.inp PREFIX.out '
+                              f'{scratch_id(calculator.label)}.sv')
     return calculator
 
 

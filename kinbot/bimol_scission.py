@@ -33,7 +33,14 @@ def _record(state, **updates):
 
 
 def _read_product_search(path):
-    return json.loads(path.read_text())
+    saved = json.loads(path.read_text())
+    # Recompute assumed capture from the current workers and actual entrances.
+    # An earlier fallback can have gained a calculated mirror pathway.
+    if saved.get('declared_pst'):
+        for key in ('declared_pst', 'declared_product', 'declared_source_job', 'warning'):
+            saved.pop(key, None)
+        _json(path, saved)
+    return saved
 
 
 def initialize_product_searches(species, par, qc):
@@ -432,3 +439,180 @@ def recover_addition_minimum(species, reaction, requested, par, qc):
             continue
         return product, state['job']
     return None
+
+
+def connected_addition_products(species):
+    """Recognize actual entrance connections, including saddles screened later.
+
+    A valid final IRC still locates a saddle when a later product calculation
+    fails or its barrier exceeds the discovery window. Such a channel must
+    not acquire an assumed capture rate in place of that known saddle.
+    """
+    products = set()
+    fragments = [canonical_identity(fragment) for fragment in (species.fragA, species.fragB)]
+    # Inverting the entire entrance must reproduce the specified reactants.
+    # A reflected product alone can be a different diastereomeric pathway.
+    pair_is_self_mirror = (all(item['status'] == 'assigned' for item in fragments)
+        and sorted(item['id'] for item in fragments) == sorted(item['mirror_id'] for item in fragments))
+    endpoints = [reaction.irc_prod for reaction in species.reac_obj
+                 if getattr(reaction, 'final_irc_processed', False)
+                 and getattr(reaction, 'initial_reactant_connected', False)
+                 and getattr(reaction, 'bimol_final_status', None) != 'ts_frequency_failed'
+                 and getattr(reaction, 'irc_prod', None) is not None]
+    from kinbot.bimol_association import association_products
+    for record in getattr(species, 'bimol_associations', []):
+        if record.get('validated') and not record.get('declared'):
+            points = association_products(record)
+            if len(points) == 1:
+                endpoints.extend(points)
+    for point in endpoints:
+        identity = canonical_identity(point)
+        if identity.get('status') == 'assigned':
+            products.add(identity['id'])
+            if pair_is_self_mirror:
+                products.add(identity['mirror_id'])
+    return products
+
+
+def missing_addition_products(species, reaction):
+    return set(intended_addition_products(species, reaction)) - connected_addition_products(species)
+
+
+def _prepare_declared_product(state, species, par, qc, expected):
+    """Reuse the L1 minimum and ordinary conformer/L2/rotor treatment."""
+    from kinbot.species_routing import register_optimized_product
+    from kinbot.bimol import load_selected_species_properties
+    from kinbot.bimol_association import check_product
+    from kinbot.optimize import Optimize
+    if 'fallback_opt' not in state:
+        backend = qc.for_level('l1')
+        point = register_optimized_product(backend, state['point'],
+            copy.copy(state['minimum']), state['job'])
+        check_product(point, expected, par['imagfreq_threshold'])
+        state['fallback_opt'] = Optimize(point, par, qc)
+    optimization = state['fallback_opt']
+    optimization.do_optimization()
+    if optimization.shigh == -999:
+        raise ValueError('The intended addition product could not be refined.')
+    if optimization.shigh != 1 or optimization.shir != 1:
+        return None
+    load_selected_species_properties(optimization, qc)
+    check_product(optimization.species, expected, par['imagfreq_threshold'])
+    return optimization.species
+
+
+def advance_addition_fallbacks(species, par, qc):
+    """Try forces after reverse searches, then assign PST to missing stable adducts."""
+    if par.get('bimol_addition_search', 'auto') != 'auto':
+        return False
+    states = [state for state in getattr(species, 'bimol_product_searches', [])
+              if state['reaction'].family_name == 'R_Addition_MultipleBond']
+    reactions = [reaction for reaction in species.reac_obj
+                 if getattr(reaction, 'product_search_template', False)
+                 and reaction.family_name == 'R_Addition_MultipleBond'
+                 and not getattr(reaction, 'association_covered', None)]
+    if not reactions:
+        return False
+    if any(not state['done'] for state in states):
+        return True
+    for status, reaction in zip(species.reac_ts_done, species.reac_obj):
+        if not hasattr(reaction, 'product_search_result'):
+            continue
+        if status == -998 and hasattr(reaction, 'final_representative'):
+            index = species.reac_name.index(reaction.final_representative)
+            status = species.reac_ts_done[index]
+        if status >= 0:
+            return True
+    # Failed scissions also need their completed product on restart. Do not
+    # rerun the failed scission merely to recover that minimum.
+    backend = qc.for_level('l1')
+    for state in states:
+        if 'minimum' not in state and not state.get('minimum_unusable'):
+            try:
+                if backend.check_qc(state['job']) != 'normal':
+                    raise ValueError('No completed L1 product minimum.')
+                state['minimum'] = _minimum(state, species, backend, imagfreq_threshold=par.get('imagfreq_threshold', 50.))
+            except ValueError:
+                state['minimum_unusable'] = True
+    from kinbot.bimol import add_pose_search, _search_all_poses
+    all_poses = []
+    if not hasattr(species, 'bimol_pose_searches'):
+        species.bimol_pose_searches = []
+    for reaction in reactions:
+        if getattr(reaction, 'addition_fallback', False):
+            continue
+        products = intended_addition_products(species, reaction)
+        if products and not missing_addition_products(species, reaction):
+            continue
+        reaction.addition_fallback = True
+        index = species.reac_obj.index(reaction)
+        if par.get('bimol_search_kwargs', {}).get('sequential', True):
+            add_pose_search(species, index, qc)
+        else:
+            all_poses.append(index)
+        logger.info('%s: reverse beta-scission searches did not establish every '
+                    'intended entrance connection; trying the forward force search.',
+                    reaction.instance_name)
+    if all_poses:
+        parents = {index: species.reac_obj[index] for index in all_poses}
+        complete = _search_all_poses(species, par, qc, all_poses, fallback=True)
+        for index, reaction in parents.items():
+            species.bimol_pose_searches.append(dict(reaction=reaction, done=True,
+                outcome=('pose budget exhausted' if complete[index] else 'force search incomplete')))
+        return True
+    poses = [state for state in getattr(species, 'bimol_pose_searches', [])
+             if getattr(state['reaction'], 'addition_fallback', False)]
+    if any(not state['done'] for state in poses):
+        return True
+    # An all-poses worker promotes several saddles together. Their final IRCs
+    # can still establish the entrance for any of the outstanding products.
+    if not par.get('bimol_search_kwargs', {}).get('sequential', True):
+        parents = {state['reaction'].instance_name for state in poses}
+        for index, candidate in enumerate(species.reac_obj):
+            if getattr(candidate, 'search_parent', None) in parents:
+                name = getattr(candidate, 'final_representative', None)
+                if species.reac_ts_done[species.reac_name.index(name) if name else index] >= 0:
+                    return True
+    associations = getattr(species, 'bimol_associations', [])
+    from kinbot.bimol_association import association_products
+    species.bimol_associations = associations
+    pending = False
+    for reaction in reactions:
+        pose = next((state for state in poses if state['reaction'] is reaction), None)
+        if pose is None or pose.get('outcome') != 'pose budget exhausted':
+            continue
+        for identity, state in intended_addition_products(species, reaction).items():
+            if (identity in connected_addition_products(species)
+                    or any(len(association_products(record)) == 1
+                           and canonical_identity(association_products(record)[0])['id'] == identity
+                           for record in associations)
+                    or state.get('fallback_failed')):
+                continue
+            try:
+                point = _prepare_declared_product(state, species, par, qc, identity)
+                if point is None:
+                    pending = True
+                    continue
+            except (ValueError, OSError, RuntimeError) as error:
+                state['fallback_failed'] = True
+                pending = True
+                logger.warning('%s: no assumed PST was added because the intended '
+                               'product could not be retained: %s', reaction.instance_name, error)
+                continue
+            warning = (f'{reaction.instance_name}: assigning assumed PST capture for stable '
+                f'product {routing_name(point)} because reverse beta scission and '
+                f'forward force searches did not locate its entrance saddle '
+                f'({pose.get("outcome", "search finished")}). The separate association '
+                'class did not establish this connection; barrierless association '
+                'is assumed, not demonstrated.')
+            record = dict(product=point, reactants=[species.fragA, species.fragB],
+                source_job=point.source_job, validated=True, declared=True,
+                warning=warning, reaction=reaction.instance_name,
+                level='L2' if par.get('high_level') else 'L1',
+                reaction_energy_kcal=(point.energy + point.zpe
+                    - species.energy - species.zpe) * constants.AUtoKCAL)
+            associations.append(record)
+            _record(state, declared_pst=True, warning=warning,
+                    declared_product=identity, declared_source_job=point.source_job)
+            logger.warning('%s', warning)
+    return pending

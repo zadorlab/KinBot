@@ -1812,10 +1812,19 @@ def advance_pose_searches(species, par, qc):
                     continue
             if status >= 0:
                 continue
+            if getattr(state['reaction'], 'addition_fallback', False):
+                from kinbot.bimol_scission import (missing_addition_products,
+                                                  intended_addition_products)
+                targets = missing_addition_products(species, state['reaction'])
+                if intended_addition_products(species, state['reaction']) and not targets:
+                    state.update(done=True, outcome='entrance connection found')
+                    continue
             ts_rejected = getattr(previous, 'bimol_final_status', None) in {
                 'final_barrier_rejected', 'ts_frequency_failed'}
             unexpected = (getattr(previous, 'final_irc_processed', False)
                           and not getattr(previous, 'product_matches_expected', True))
+            if getattr(state['reaction'], 'addition_fallback', False) and targets:
+                unexpected = True
             if not unexpected and (status != -999 or (
                     getattr(previous, 'final_irc_processed', False) and not ts_rejected)):
                 # A later fragment/HIR failure does not justify another TS search.

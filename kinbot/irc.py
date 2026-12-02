@@ -84,7 +84,7 @@ class IRC:
                                    self.rxn.species.mult,
                                    atom=self.rxn.species.atom,
                                    geom=geom)
-            if self.par['bimol'] and hasattr(self.rxn.species, 'isotopes'):
+            if hasattr(self.rxn.species, 'isotopes'):
                 temp.isotopes = list(self.rxn.species.isotopes)
             temp.characterize()
             st_pts[i] = temp
@@ -119,6 +119,7 @@ class IRC:
                                            self.par.get('optical_population', 'specified'))
                 if matches:
                     ini_well_hits += 1
+                    ini_well_hit = i
                 else:
                     prod_hit = i  # this leaves the possibility of a chirality changing reaction
 
@@ -154,6 +155,7 @@ class IRC:
             return 0
         else:
             logger.info('\tIRCs successful for {}'.format(instance_name))
+            self.rxn.irc_reactant = st_pts[ini_well_hit]
             return st_pts[prod_hit]
 
     def problem_in_geom(self, geom):

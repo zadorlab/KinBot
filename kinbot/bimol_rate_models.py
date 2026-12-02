@@ -13,7 +13,7 @@ import numpy as np
 from kinbot.calculation import array_fingerprint
 from kinbot.conformer_counting import evaluate_members
 from kinbot.conformer_records import ConformerRecord, retain
-from kinbot.molecular_symmetry import chemical_graph
+from kinbot.molecular_symmetry import chemical_graph, electronic_states, _physical_role_graphs
 from kinbot.reaction_path import compare_pathways, reaction_path_id
 from kinbot.stereo_identity import canonical_identity
 from kinbot import frequencies
@@ -26,27 +26,23 @@ def population_route(left, right):
     return min((left[0], right[0]), (left[1], right[1]))
 
 
-def _resonance_states(point, order):
-    matrices = list(getattr(point, 'bonds', ())) or [point.bond]
-    radicals = list(getattr(point, 'rads', ()))
-    return {tuple(np.asarray(matrix)[np.ix_(order, order)].ravel()) +
-            tuple(np.asarray(radicals[i])[order] if i < len(radicals) else ())
-            for i, matrix in enumerate(matrices)}
-
-
 def atom_order(target, source):
     """Map an observation into the reference order, preserving reacting roles."""
     if (target.natom, target.charge, target.mult) != (source.natom, source.charge, source.mult):
         raise ValueError('Conformer atoms, charge or multiplicity differ.')
-    matcher = nx.algorithms.isomorphism.GraphMatcher(
-        chemical_graph(target), chemical_graph(source),
-        node_match=lambda a, b: a['label'] == b['label'],
-        edge_match=lambda a, b: a['label'] == b['label'])
-    reference = _resonance_states(target, list(range(target.natom)))
-    for mapping in matcher.isomorphisms_iter():
-        order = [mapping[i] for i in range(target.natom)]
-        if _resonance_states(source, order) == reference:
-            return order
+    reference = electronic_states(target, list(range(target.natom)))
+    target_graph = chemical_graph(target)
+    source_graph = chemical_graph(source)
+    graphs = (_physical_role_graphs(source_graph, source)
+              if getattr(source, 'irc_symmetry_endpoints', ()) else (source_graph,))
+    for graph in graphs:
+        matcher = nx.algorithms.isomorphism.GraphMatcher(target_graph, graph,
+            node_match=lambda a, b: a['label'] == b['label'],
+            edge_match=lambda a, b: a['label'] == b['label'])
+        for mapping in matcher.isomorphisms_iter():
+            order = [mapping[i] for i in range(target.natom)]
+            if electronic_states(source, order) == reference:
+                return order
     raise ValueError('Conformer chemical graphs or reacting-bond roles differ.')
 
 

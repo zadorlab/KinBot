@@ -66,6 +66,14 @@ def spin_copy(fragment, mult):
     return point
 
 
+def check_product_spins(products, endpoint):
+    """Refuse products that cannot reproduce the parent charge and spin."""
+    if (sum(point.charge for point in products) != endpoint.charge
+            or not spin_allowed([point.mult for point in products], endpoint.mult)):
+        raise ValueError('Final product charges or multiplicities cannot reproduce '
+                         f'parent charge {endpoint.charge} and multiplicity {endpoint.mult}.')
+
+
 def fragment_state_combinations(endpoint):
     """Enumerate fragment states that can carry the parent's charge and spin.
 

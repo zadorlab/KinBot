@@ -553,6 +553,42 @@ def _endpoint(atoms, calculator, settings, expected, directory):
     return result, atoms
 
 
+def _irc_endpoints(ts, calculator, settings, expected, directory):
+    """Follow both L0 IRC directions and optimize their endpoint basins."""
+    atoms = ts.copy()
+    atoms.calc = calculator
+    irc = SellaIRC(atoms, dx=.1, eta=1.e-4, gamma=0., keep_going=True,
+                   logfile=str(directory / 'irc.log'))
+    frames = []
+    irc.attach(lambda: frames.append(atoms.copy()))
+    endpoints = []
+    for direction in ('forward', 'reverse'):
+        endpoint_dir = directory / f'irc_{direction}'
+        endpoint_dir.mkdir(exist_ok=True)
+        frames.clear()
+        irc.nsteps = 0
+        error = None
+        try:
+            irc_converged = bool(irc.run(
+                fmax=settings['irc_fmax'], steps=settings['irc_steps'],
+                direction=direction))
+        except (RuntimeError, ValueError) as exc:
+            irc_converged = False
+            error = str(exc)
+        if not frames or not np.array_equal(
+                frames[-1].positions, atoms.positions):
+            frames.append(atoms.copy())
+        write(endpoint_dir / 'path.xyz', frames)
+        endpoint, _ = _endpoint(
+            atoms, calculator, settings, expected, endpoint_dir)
+        endpoint.update({'direction': direction,
+                         'irc_converged': irc_converged})
+        if error:
+            endpoint['irc_error'] = error
+        endpoints.append(endpoint)
+    return endpoints
+
+
 def _refine_candidate(candidate, charge, mult, calculator, settings,
                       directory):
     directory.mkdir(parents=True, exist_ok=True)
@@ -587,6 +623,482 @@ def _refine_candidate(candidate, charge, mult, calculator, settings,
     write(directory / 'candidate.xyz', atoms, format='xyz')
     _json(directory / 'result.json', result)
     return result, atoms
+
+
+def matches_expected_product(species, geom, formed_bonds, broken_bonds,
+                             product_check=None, alternatives=()):
+    """Recognize the enumerated attachment, including its equivalent atoms."""
+    atoms = Atoms(species.atom, positions=geom)
+    atoms.info.update(charge=species.charge, spin=species.mult)
+    for key in ('isotopes', 'formal_charges'):
+        if hasattr(species, key):
+            atoms.info[key] = list(getattr(species, key))
+    graph = _endpoint_graph(atoms)
+    choices = [dict(formed_bonds=formed_bonds, broken_bonds=broken_bonds), *alternatives]
+    return any(graph == _expected_graphs(species, choice['formed_bonds'], choice['broken_bonds'])[1]
+               and (product_check is None or product_check(species, geom, choice['formed_bonds']))
+               for choice in choices)
+
+
+def validate_candidate(species, geom, formed_bonds, broken_bonds, calculator,
+                       workdir, search_kwargs=None, product_check=None):
+    """Validate one unique L0 saddle by following both IRC directions."""
+    settings = _search_settings(search_kwargs)
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    atoms = Atoms(species.atom, positions=geom)
+    atoms.info.update({'charge': species.charge, 'spin': species.mult})
+    for key in ('isotopes', 'formal_charges'):
+        if hasattr(species, key):
+            atoms.info[key] = list(getattr(species, key))
+    expected = _expected_graphs(species, formed_bonds, broken_bonds)
+    expected += (formed_bonds, broken_bonds)
+    endpoints = _irc_endpoints(
+        atoms, calculator, settings, expected, workdir)
+    for endpoint in endpoints:
+        if endpoint['state'] == 'reactant':
+            if _requested_reactant_configuration(species, {'endpoints': [endpoint]},
+                    settings.get('optical_population', 'specified')):
+                continue
+            endpoint['state'] = 'unexpected'
+        matched = matches_expected_product(species, endpoint['geometry_angstrom'],
+            formed_bonds, broken_bonds, product_check,
+            settings.get('equivalent_bond_changes', ()))
+        endpoint['state'] = 'product' if matched else 'unexpected'
+    states = [endpoint['state'] for endpoint in endpoints]
+    identities = []
+    for endpoint in endpoints:
+        identity = endpoint.get('configured_identity', {})
+        if identity.get('status') != 'assigned':
+            point = Atoms(species.atom, positions=endpoint['geometry_angstrom'])
+            point.info.update(atoms.info)
+            identity = _endpoint_configuration(point)
+            endpoint['configured_identity'] = identity
+        identities.append(identity)
+    distinct = (len(identities) == 2
+                and all(identity.get('status') == 'assigned' for identity in identities)
+                and (identities[0]['id'] != identities[1]['id']
+                     or _endpoint_graph(Atoms(species.atom, positions=endpoints[0]['geometry_angstrom'], info=atoms.info))
+                        != _endpoint_graph(Atoms(species.atom, positions=endpoints[1]['geometry_angstrom'], info=atoms.info))))
+    observed_product = next((endpoint for endpoint in endpoints
+                             if endpoint['state'] != 'reactant'), None)
+    result = {
+        'endpoints': endpoints,
+        'valid': bool(all(endpoint['converged'] for endpoint in endpoints) and distinct),
+        'initial_reactant_connected': states.count('reactant') == 1,
+        'product_matches_expected': (
+            observed_product is not None
+            and observed_product['state'] == 'product'),
+    }
+    _json(workdir / 'validation.json', result)
+    return result
+
+
+def _requested_reactant_configuration(species, validation, population):
+    """Compare endpoint fragments with the requested configured reactants."""
+    from kinbot.stereo_identity import identity_matches, require_supported_identity
+    endpoint = next((item for item in validation['endpoints']
+                     if item['state'] == 'reactant'), None)
+    if endpoint is None or 'geometry_angstrom' not in endpoint:
+        return False
+    geometry = np.asarray(endpoint['geometry_angstrom'])
+    offset = 0
+    original_matches, mirror_matches = [], []
+    for fragment in (species.fragA, species.fragB):
+        observed = StationaryPoint('l0_reactant', fragment.charge, fragment.mult,
+            atom=fragment.atom, geom=geometry[offset:offset + fragment.natom])
+        for key in ('isotopes', 'formal_charges'):
+            if hasattr(fragment, key):
+                setattr(observed, key, list(getattr(fragment, key)))
+        observed.characterize()
+        reference = require_supported_identity(fragment)
+        observation = require_supported_identity(observed)
+        original_matches.append(identity_matches(reference, observation, 'specified'))
+        mirror_matches.append(identity_matches(dict(reference, id=reference['mirror_id']),
+                                               observation, 'specified'))
+        offset += fragment.natom
+    # Match the same global-mirror population used by final IRC and counting.
+    # Reflecting just one of two chiral reactants is a different population.
+    return all(original_matches) or (population == 'racemic' and all(mirror_matches))
+
+
+def _check_encounter_restart(workdir, species, conformers_a, conformers_b,
+                             instance, encounter_generator, settings, cursor):
+    """Do not combine a saved force path with a reordered encounter pool."""
+    for first, geom_a in enumerate(conformers_a):
+        for second, geom_b in enumerate(conformers_b):
+            if (first, second) > tuple(cursor[:2]):
+                continue
+            directory = workdir / f'c{first:04d}_{second:04d}'
+            saved = {int(path.parent.name[1:]): path
+                     for path in directory.glob('p*/encounter.xyz')
+                     if (first, second, int(path.parent.name[1:])) <= tuple(cursor[:3])}
+            if not saved:
+                continue
+            current = {info['pose']: atoms for atoms, info in encounter_generator(
+                species, geom_a, geom_b, instance, settings)}
+            for pose, path in saved.items():
+                previous = read(path)
+                atoms = current.get(pose)
+                if (atoms is None or atoms.get_chemical_symbols() != previous.get_chemical_symbols()
+                        or not np.allclose(atoms.positions, previous.positions, rtol=0., atol=1.e-7)):
+                    raise ValueError('Bimolecular encounter poses have changed since this search '
+                        f'was saved ({path}). Use a fresh calculation directory with the new '
+                        'encounter settings. Existing encounter and force-path files were not changed.')
+
+
+def find_ts_candidates(species, conformers_a, conformers_b, instance,
+                       formed_bonds, broken_bonds, encounter_generator,
+                       calculator, workdir, search_kwargs=None, start_after=None,
+                       product_check=None):
+    """Search one KinBot bimolecular channel for L0 saddle candidates.
+
+    Args:
+        species: Combined bimolecular :class:`StationaryPoint`.
+        conformers_a: Optimized geometries of ``species.fragA``.
+        conformers_b: Optimized geometries of ``species.fragB``.
+        instance: Combined indices defining the reaction-family instance.
+        formed_bonds: Atom-index pairs attracted by the force bias.
+        broken_bonds: Atom-index pairs repelled by the force bias.
+        encounter_generator: Reaction-family encounter-pose generator.
+        calculator: Unbiased ASE calculator used for paths and refinement.
+        workdir: Directory for auditable search output.
+        search_kwargs: Overrides for :data:`DEFAULTS`.
+
+    Returns:
+        ``(status, geometries, metadata)``. Sequential mode returns the first
+        saddle with distinct IRC endpoints and a cursor for the remaining trials.
+        Exhaustive mode returns every locally refined first-order saddle.
+    """
+    settings = _search_settings(search_kwargs)
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    sequential = settings['sequential']
+    if sequential and start_after is not None:
+        _check_encounter_restart(workdir, species, conformers_a, conformers_b,
+                                 instance, encounter_generator, settings, start_after)
+    summary = {'instance': list(instance), 'attempts': [], 'observations': [],
+               'sequential': sequential, 'start_after': start_after,
+               'conformer_pair_shape': [len(conformers_a), len(conformers_b)],
+               'sampling_complete': False,
+               'sampling_policy': ('first distinct-endpoint IRC-validated pose; TS conformers sampled subsequently'
+                                   if sequential else 'all encounter poses')}
+    if sequential and start_after is not None and (workdir / 'search.json').is_file():
+        saved = json.loads((workdir / 'search.json').read_text())
+        # Keep completed IRC checks when a failed L1 calculation reopens the
+        # remaining poses. Later saved poses do not belong to this continuation.
+        summary['observations'] = [item for item in saved.get('observations', [])
+            if 'cursor' in item and tuple(item['cursor']) <= tuple(start_after)]
+    saddles = []
+    for index_a, geom_a in enumerate(conformers_a):
+        for index_b, geom_b in enumerate(conformers_b):
+            pair_dir = workdir / f'c{index_a:04d}_{index_b:04d}'
+            try:
+                encounters = encounter_generator(
+                    species, geom_a, geom_b, instance, settings)
+                for encounter, pose_data in encounters:
+                    pose_key = (index_a, index_b, pose_data['pose'])
+                    if start_after is not None and pose_key < tuple(start_after[:3]):
+                        continue
+                    pose = dict(pose_data)
+                    pose['conformers'] = [index_a, index_b]
+                    pose_dir = pair_dir / f'p{pose["pose"]:03d}'
+                    pose_dir.mkdir(parents=True, exist_ok=True)
+                    summary['attempts'].append(pose)
+                    try:
+                        write(pose_dir / 'encounter.xyz', encounter)
+                        pose['collision_free'] = _collision_free(
+                            encounter, species.fragA.natom, formed_bonds,
+                            settings['collision_scale'])
+                        if not pose['collision_free']:
+                            _json(workdir / 'search.json', summary)
+                            continue
+                        encounter.info.update({'charge': species.charge,
+                                               'spin': species.mult})
+                        saved_candidates = pose_dir / 'force_candidates.json'
+                        if (start_after is not None and pose_key == tuple(start_after[:3])
+                                and saved_candidates.is_file()):
+                            saved = json.loads(saved_candidates.read_text())
+                            candidates = [dict(atoms=Atoms(species.atom, positions=item['geometry']),
+                                               mode=np.asarray(item['mode']), source=item['source'])
+                                          for item in saved['candidates']]
+                            path = saved['path']
+                        else:
+                            candidates, path = _force_path(
+                                encounter, formed_bonds, broken_bonds, calculator,
+                                settings, pose_dir / 'force')
+                            if sequential:
+                                _json(saved_candidates, {'path': path, 'candidates': [
+                                    dict(geometry=item['atoms'].positions.tolist(),
+                                         mode=np.asarray(item['mode']).tolist(), source=item['source'])
+                                    for item in candidates]})
+                        pose['path'] = path['status']
+                    except Exception:
+                        pose.update({'status': 'error',
+                                     'traceback': traceback.format_exc()})
+                        _json(workdir / 'search.json', summary)
+                        continue
+                    for candidate_index, candidate in enumerate(candidates):
+                        cursor = [*pose_key, candidate_index]
+                        if start_after is not None and tuple(cursor) <= tuple(start_after):
+                            continue
+                        candidate_dir = pose_dir / (
+                            f'candidate_{candidate_index:02d}')
+                        try:
+                            result, ts = _refine_candidate(
+                                candidate, species.charge, species.mult,
+                                calculator, settings, candidate_dir)
+                        except Exception:
+                            candidate_dir.mkdir(parents=True, exist_ok=True)
+                            result = {'converged': False, 'saddle': False,
+                                      'traceback': traceback.format_exc()}
+                            _json(candidate_dir / 'result.json', result)
+                            continue
+                        if result['saddle']:
+                            observation = {
+                                'conformers': [index_a, index_b],
+                                'pose': pose['pose'],
+                                'candidate': candidate_index,
+                                'directory': str(candidate_dir),
+                                'geometry': ts.positions.tolist(),
+                                'result': result,
+                            }
+                            if sequential:
+                                observation['cursor'] = cursor
+                                previous = next((item for item in summary['observations']
+                                    if _completed_l0_irc(item.get('validation', {}))
+                                    and _same_l0_saddle(species, observation, item,
+                                        instance, instance,
+                                        settings.get('bimol_ts_rmsd', .1),
+                                        settings.get('bimol_energy_tolerance', .25),
+                                        settings.get('allow_reflection',
+                                                     not np.any(species.chiral)))), None)
+                                if previous is not None:
+                                    # Keep the original endpoint atom order in its
+                                    # own files; a symmetry match may permute atoms.
+                                    observation['irc_reused_from'] = previous['directory']
+                                    summary['observations'].append(observation)
+                                    continue
+                                validation_dir = candidate_dir / 'validation'
+                                try:
+                                    validation = validate_candidate(species, ts.positions,
+                                        formed_bonds, broken_bonds, calculator,
+                                        validation_dir, settings,
+                                        **({'product_check': product_check} if product_check else {}))
+                                    validation['reactant_configuration_matches'] = (
+                                        _requested_reactant_configuration(species, validation,
+                                            settings.get('optical_population', 'specified')))
+                                    _json(validation_dir / 'validation.json', validation)
+                                except Exception:
+                                    validation = {'valid': False, 'traceback': traceback.format_exc()}
+                                observation.update(validation=validation,
+                                    validation_source=str(validation_dir), cursor=cursor)
+                                summary['observations'].append(observation)
+                                if not validation.get('valid'):
+                                    continue
+                            saddles.append(observation)
+                            if sequential:
+                                summary.update(status='normal', candidates=saddles,
+                                               next_cursor=cursor, exhausted=False)
+                                _json(workdir / 'search.json', summary)
+                                return 0, [ts.positions.copy()], summary
+                    _json(workdir / 'search.json', summary)
+            except Exception:
+                summary['attempts'].append({
+                    'conformers': [index_a, index_b],
+                    'status': 'encounter_error',
+                    'traceback': traceback.format_exc(),
+                })
+                _json(workdir / 'search.json', summary)
+    summary.update({'status': 'normal' if saddles else 'error',
+                    'candidates': saddles, 'exhausted': True,
+                    'sampling_complete': True})
+    _json(workdir / 'search.json', summary)
+    geometries = [np.asarray(candidate['geometry']) for candidate in saddles]
+    return (0 if geometries else -1), geometries, summary
+
+
+def _completed_l0_irc(validation):
+    """Reuse completed endpoint checks, including ordinary IRC point limits."""
+    endpoints = validation.get('endpoints', [])
+    return (not validation.get('traceback') and len(endpoints) == 2
+            and 'reactant_configuration_matches' in validation
+            and all(endpoint.get('converged') and not endpoint.get('error')
+                    and not endpoint.get('irc_error') for endpoint in endpoints))
+
+
+def _same_l0_saddle(species, first, second, first_instance, second_instance,
+                    rmsd_threshold, energy_tolerance, allow_reflection):
+    """Compare L0 energy and geometry while preserving reacting atom roles."""
+    from kinbot.bimol_network import symmetry_rmsd
+
+    tolerance = energy_tolerance * constants.KCALtoHARTREE / constants.EVtoHARTREE
+    energy = first.get('result', {}).get('energy')
+    other = second.get('result', {}).get('energy')
+    if energy is not None and other is not None and abs(energy - other) > tolerance:
+        return False
+    return symmetry_rmsd(species, species, first['geometry'], second['geometry'],
+        first_instance, second_instance, allow_reflection=allow_reflection) <= rmsd_threshold
+
+
+def cluster_candidates(species, entries, rmsd_threshold, energy_tolerance):
+    """Cluster symmetry-equivalent L0 saddles across reaction channels."""
+    ordered = sorted(entries, key=lambda item: (
+        item['candidate'].get('result', {}).get('energy', np.inf),
+        item['reaction'].instance_name,
+        item['candidate'].get('directory', '')))
+    groups = []
+    for entry in ordered:
+        match = None
+        for group in groups:
+            for member in group:
+                if (entry['reaction'].family_name
+                        != member['reaction'].family_name):
+                    continue
+                if not same_stereopath(
+                        entry['reaction'], member['reaction']):
+                    continue
+                if _same_l0_saddle(
+                    species, entry['candidate'], member['candidate'],
+                    entry['reaction'].instance, member['reaction'].instance,
+                    rmsd_threshold, energy_tolerance,
+                    allow_reflection=(getattr(
+                        entry['reaction'], 'allow_reflection', True)
+                        and getattr(member['reaction'],
+                                    'allow_reflection', True))):
+                    match = group
+                    break
+            if match is not None:
+                break
+        if match is None:
+            groups.append([entry])
+        else:
+            match.append(entry)
+    return groups
+
+
+def _group_members(group):
+    return [{
+        'reaction': member['reaction'].instance_name,
+        'instance': list(member['reaction'].instance),
+        'source': member['candidate'].get('directory'),
+        'energy': member['candidate'].get('result', {}).get('energy'),
+    } for member in group]
+
+
+def _candidate_digest(species, group, representative, append):
+    from kinbot.bimol_network import geometry_signature
+
+    candidate = representative['candidate']
+    energy = candidate.get('result', {}).get('energy')
+    identity = '|'.join(
+        [geometry_signature(species, candidate['geometry']), str(energy)]
+        + sorted(member['reaction'].instance_name for member in group))
+    if append:
+        # Distinct retries can have the same rounded geometry signature.
+        identity += '|' + candidate['directory'] + '|' + repr(candidate.get('cursor'))
+    return hashlib.sha1(identity.encode()).hexdigest()[:10]
+
+
+def export_unique_candidates(species, groups,
+                             directory='bimol/unique_candidates', append=False):
+    """Export one representative geometry for each L0 saddle cluster."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    index = []
+    for group in groups:
+        representative = min(group, key=lambda item: item['candidate'].get(
+            'result', {}).get('energy', np.inf))
+        candidate = representative['candidate']
+        energy = candidate.get('result', {}).get('energy')
+        digest = _candidate_digest(species, group, representative, append)
+        candidate_id = f'candidate_{digest}'
+        target = directory / candidate_id
+        target.mkdir(exist_ok=True)
+        atoms = Atoms(species.atom, positions=candidate['geometry'])
+        write(target / 'candidate.xyz', atoms, format='xyz')
+        members = _group_members(group)
+        metadata = {
+            'id': candidate_id,
+            'representative': representative['reaction'].instance_name,
+            'instance': list(representative['reaction'].instance),
+            'energy': energy,
+            'members': members,
+            'source_result': str(Path(candidate['directory'], 'result.json')),
+        }
+        _json(target / 'metadata.json', metadata)
+        index.append(metadata)
+        representative['cluster_id'] = candidate_id.removeprefix('candidate_')
+        representative['validation_directory'] = str(target)
+        representative['members'] = members
+    _write_candidate_index(directory / 'index.json', 'unique_candidates', index, append)
+    return groups
+
+
+def _write_candidate_index(path, key, records, append):
+    if append and path.is_file():
+        old = json.loads(path.read_text())[key]
+        replacements = {item['id']: item for item in records}
+        records = [replacements.pop(item['id'], item) for item in old] + list(replacements.values())
+    _json(path, {key: records})
+
+
+def export_validated_l0(species, representatives,
+                        directory='bimol/validated_l0', append=False):
+    """Export unique L0 saddles with validated L0 IRC connectivity."""
+    directory = Path(directory)
+    if directory.exists() and not append:
+        shutil.rmtree(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    index = []
+    for representative in representatives:
+        ts_id = f'l0_ts_{representative["cluster_id"]}'
+        target = directory / ts_id
+        target.mkdir(exist_ok=True)
+        candidate = representative['candidate']
+        write(target / 'ts.xyz', Atoms(
+            species.atom, positions=candidate['geometry']), format='xyz')
+        source = Path(representative.get('validation_source', representative['validation_directory']))
+        validation = representative['validation']
+        endpoints = validation['endpoints']
+        same_state = len(endpoints) == 2 and endpoints[0]['state'] == endpoints[1]['state']
+        exported = []
+        for endpoint in endpoints:
+            direction = endpoint['direction']
+            state = endpoint['state']
+            if same_state:
+                # Both optimized minima can have the expected product bonding.
+                state += '_1' if direction == 'forward' else '_2'
+            path = source / f'irc_{direction}' / 'path.xyz'
+            endpoint_file = source / f'irc_{direction}' / 'endpoint.xyz'
+            if path.is_file():
+                shutil.copy2(path, target / f'irc_{direction}.xyz')
+            destination = target / f'{state}.xyz'
+            if endpoint_file.is_file():
+                shutil.copy2(endpoint_file, destination)
+            elif 'geometry_angstrom' in endpoint:
+                write(destination, Atoms(species.atom, positions=endpoint['geometry_angstrom']),
+                      format='xyz')
+            else:
+                continue
+            exported.append(state)
+        if same_state and len(exported) == 2:
+            (target / (endpoints[0]['state'] + '.xyz')).unlink(missing_ok=True)
+        metadata = {
+            'id': ts_id,
+            'level': 'L0',
+            'validation_status': 'l0_validated',
+            'source_result': str(Path(candidate['directory'], 'result.json')),
+            'representative': representative['reaction'].instance_name,
+            'instance': list(representative['reaction'].instance),
+            'energy': candidate.get('result', {}).get('energy'),
+            'members': representative['members'],
+            'validation': validation,
+        }
+        _json(target / 'metadata.json', metadata)
+        index.append(metadata)
+        representative['unique_id'] = ts_id
+    _write_candidate_index(directory / 'index.json', 'validated_l0', index, append)
 
 
 _REACTION_FIELDS = ('reac_type', 'reac_inst', 'reac_step', 'reac_scan_energy',

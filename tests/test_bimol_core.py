@@ -1,15 +1,18 @@
 """Unit tests for bimolecular geometry and force helpers."""
 
+import copy
 import unittest
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np
 from ase import Atoms
 from ase.build import molecule
 from ase.calculators.calculator import Calculator, all_changes
 from kinbot import bimol
+from kinbot.bimol_network import symmetry_rmsd
 from kinbot.reactions.reac_abstraction import _roles, generate_encounters
 from kinbot.stationary_pt import StationaryPoint
 
@@ -173,3 +176,133 @@ class TestBimol(unittest.TestCase):
                 Path(directory))
         self.assertEqual(forces, [.1, .2])
         self.assertEqual(directories, ['001_coarse', '002_coarse'])
+
+    def test_expected_graphs_are_order_independent(self):
+        forward = combined(self.methane, self.hydroxyl)
+        reverse = combined(self.hydroxyl, self.methane)
+        reactant, product = bimol._expected_graphs(
+            forward, [[5, 1]], [[1, 0]])
+        self.assertIn((0, 1), reactant)
+        self.assertNotIn((0, 1), product)
+        self.assertIn((1, 5), product)
+        reactant, product = bimol._expected_graphs(
+            reverse, [[0, 3]], [[3, 2]])
+        self.assertIn((2, 3), reactant)
+        self.assertNotIn((2, 3), product)
+        self.assertIn((0, 3), product)
+
+    def test_search_retains_every_saddle_without_running_irc(self):
+        species = combined(self.hydroxyl, self.methane)
+        encounter = Atoms(species.atom, positions=species.geom)
+        candidate = {'atoms': encounter, 'mode': np.ones(3 * species.natom)}
+        poses = [(encounter, {'pose': index, 'angle': 180., 'r_ah': 2.})
+                 for index in range(2)]
+        result = {'saddle': True, 'converged': True}
+        with TemporaryDirectory() as directory, \
+                patch.object(bimol, '_collision_free', return_value=True), \
+                patch.object(bimol, '_force_path',
+                             return_value=([candidate], {'status': 'ok'})), \
+                patch.object(bimol, '_refine_candidate',
+                             return_value=(result, encounter)), \
+                patch.object(bimol, '_irc_endpoints',
+                             side_effect=AssertionError):
+            status, geometries, metadata = bimol.find_ts_candidates(
+                species, [self.hydroxyl.geom], [self.methane.geom],
+                [0, 3, 2], [[0, 3]], [[3, 2]],
+                lambda *args: iter(poses), ZeroCalculator(), directory,
+                {'sequential': False})
+        self.assertEqual(status, 0)
+        self.assertEqual(len(geometries), 2)
+        self.assertEqual(len(metadata['candidates']), 2)
+
+    def test_one_failed_pose_does_not_discard_other_saddles(self):
+        species = combined(self.hydroxyl, self.methane)
+        encounter = Atoms(species.atom, positions=species.geom)
+        candidate = {'atoms': encounter, 'mode': np.ones(3 * species.natom)}
+        poses = [(encounter.copy(), {'pose': index, 'angle': 180.})
+                 for index in range(2)]
+        with TemporaryDirectory() as directory, \
+                patch.object(bimol, '_collision_free', return_value=True), \
+                patch.object(bimol, '_force_path', side_effect=[
+                    RuntimeError('one bad pose'),
+                    ([candidate], {'status': 'ok'}),
+                ]), \
+                patch.object(bimol, '_refine_candidate', return_value=(
+                    {'saddle': True, 'converged': True}, encounter)):
+            status, geometries, metadata = bimol.find_ts_candidates(
+                species, [self.hydroxyl.geom], [self.methane.geom],
+                [0, 3, 2], [[0, 3]], [[3, 2]],
+                lambda *args: iter(poses), ZeroCalculator(), directory,
+                {'sequential': False})
+        self.assertEqual(status, 0)
+        self.assertEqual(len(geometries), 1)
+        self.assertEqual(metadata['attempts'][0]['status'], 'error')
+        self.assertEqual(metadata['attempts'][1]['conformers'], [0, 0])
+
+    def test_symmetry_rmsd_handles_equivalent_atom_permutations(self):
+        first = stationary(molecule('CH4'), 1)
+        order = [0, 2, 1, 3, 4]
+        second = stationary(Atoms(
+            [first.atom[index] for index in order],
+            positions=first.geom[order]), 1)
+        self.assertLess(symmetry_rmsd(first, second), 1.e-5)
+
+    def test_symmetry_rmsd_handles_reflections(self):
+        species = combined(self.hydroxyl, self.methane)
+        geom = species.geom + np.random.default_rng(7).normal(
+            0., .13, species.geom.shape)
+        reflected = geom * [-1., 1., 1.]
+        self.assertLess(symmetry_rmsd(
+            species, species, geom, reflected,
+            [0, 3, 2], [0, 3, 2]), 1.e-5)
+        self.assertGreater(symmetry_rmsd(
+            species, species, geom, reflected,
+            [0, 3, 2], [0, 3, 2], allow_reflection=False), .05)
+
+    def test_symmetry_rmsd_preserves_bond_order_labels(self):
+        first = stationary(molecule('CH4'), 1)
+        second = copy.deepcopy(first)
+        second.bond[0][1] = second.bond[1][0] = 2
+        for matrix in second.bonds:
+            matrix[0][1] = matrix[1][0] = 2
+        self.assertTrue(np.isinf(symmetry_rmsd(first, second)))
+
+    def test_l0_clustering_collapses_symmetry_equivalent_sites(self):
+        species = combined(self.hydroxyl, self.methane)
+        first = SimpleNamespace(instance_name='first', instance=[0, 3, 2],
+                                family_name='abstraction')
+        second = SimpleNamespace(instance_name='second', instance=[0, 4, 2],
+                                 family_name='abstraction')
+        permuted = species.geom.copy()
+        permuted[[3, 4]] = permuted[[4, 3]]
+        entries = [
+            {'reaction': first, 'candidate': {
+                'geometry': species.geom.tolist(),
+                'result': {'energy': -10.}}},
+            {'reaction': second, 'candidate': {
+                'geometry': permuted.tolist(),
+                'result': {'energy': -10.}}},
+        ]
+        groups = bimol.cluster_candidates(
+            species, entries, .1, .25)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0]), 2)
+
+    def test_l0_clustering_collapses_mirrored_candidates(self):
+        species = combined(self.hydroxyl, self.methane)
+        reaction = SimpleNamespace(instance_name='first',
+                                   instance=[0, 3, 2],
+                                   family_name='abstraction')
+        geom = species.geom + np.random.default_rng(7).normal(
+            0., .13, species.geom.shape)
+        entries = [
+            {'reaction': reaction, 'candidate': {
+                'geometry': geom.tolist(), 'result': {'energy': -10.}}},
+            {'reaction': SimpleNamespace(
+                instance_name='second', instance=[0, 3, 2],
+                family_name='abstraction'), 'candidate': {
+                    'geometry': (geom * [-1., 1., 1.]).tolist(),
+                    'result': {'energy': -10.}}},
+        ]
+        groups = bimol.cluster_candidates(species, entries, .1, .25)
+        self.assertEqual(len(groups), 1)

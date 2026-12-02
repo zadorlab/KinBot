@@ -17,6 +17,9 @@ KCALtoHARTREE = 0.0015936010974213599
 R = 8.31446261815324  # J K−1 mol−1
 CALtoJ = 4.184
 
+# Extra distance beyond covalent radii for initial bimolecular encounters, in Å.
+BIMOL_EXTRA_DISTANCE = 2.5
+
 # elements currently in KinBot
 elements = ['C', 'H', 'O', 'N', 'S', 'F', 'Cl', 'Br', 'I', 'Si']
 

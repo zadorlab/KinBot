@@ -108,7 +108,8 @@ def test_spectator_bridge_must_fit_the_current_ts_geometry(monkeypatch, distance
     monkeypatch.setattr(bimol, 'load_calculation_record', lambda *args: None)
     # These tests isolate copying already confirmed contacts; they do not
     # claim that the displaced geometry is a calculated reaction saddle.
-    monkeypatch.setattr('kinbot.reaction_path.prepare_stereopath', lambda *args: None)
+    from kinbot.reaction_path import prepare_ts_context
+    monkeypatch.setattr('kinbot.reaction_path.prepare_stereopath', prepare_ts_context)
     monkeypatch.setattr(bimol, 'assign_observed_site', lambda *args: None)
     ts = bimol.build_bimolecular_ts(reaction, qc)
     assert bool(ts.hydrogen_bridges) is retained

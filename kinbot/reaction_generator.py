@@ -22,7 +22,7 @@ from kinbot.reac_General import GeneralReac
 from kinbot.stationary_pt import StationaryPoint
 from kinbot.stereo_identity import (canonical_identity, require_supported_identity,
                                    UnsupportedStereochemistry)
-from kinbot.reaction_path import prepare_stereopath, endpoint_snapshot, is_barrierless
+from kinbot.reaction_path import prepare_irc_saddle, endpoint_snapshot, is_barrierless
 from kinbot.product_states import InvalidDissociation, participating_fragment_states, spin_allowed
 from kinbot.stereo_routing import require_same_configuration, StereoRoutingError
 from kinbot.profiled_qc import MissingL1Result
@@ -956,24 +956,14 @@ class ReactionGenerator:
                         # Preserve the final bimolecular saddle through product handling.
                         if not self.par['bimol'] and not is_barrierless(self.species.reac_type[index]):
                             endpoint = obj.irc_product_reference
-                            bond_mx = np.maximum(self.species.bond, endpoint.bonds[0])
                             err, geom = self.qc.get_qc_geom(obj.instance_name, self.species.natom)
                             ts = StationaryPoint(obj.instance_name, self.species.charge, self.species.mult,
                                                  atom=self.species.atom, geom=geom, wellorts=1)
-                            from kinbot.hydrogen_bridges import spectator_bridges
-                            ts.hydrogen_bridges = spectator_bridges(self.species, endpoint)
                             ts.optical_reference = canonical_identity(self.species)
                             err, ts.energy = self.qc.get_qc_energy(obj.instance_name)
                             err, ts.zpe = self.qc.get_qc_zpe(obj.instance_name)
                             err, ts.freq = self.qc.get_qc_freq(obj.instance_name, self.species.natom)
-                            ts.distance_mx()
-                            ts.bond_mx()
-                            ts.bond = np.maximum(ts.bond, bond_mx)
-                            # -1: broken, 0: no change, +1: formed
-                            ts.reac_bond = (np.asarray(endpoint.bond) > 0).astype(int) - np.array(self.species.bond01)
-                            ts.find_cycle()
-                            ts.find_conf_dihedral()
-                            prepare_stereopath(ts, self.species, endpoint)
+                            prepare_irc_saddle(ts, getattr(obj, 'irc_reactant', self.species), endpoint)
                             obj.ts = ts
                             # do the ts optimization
                             obj.ts_opt = Optimize(obj.ts, self.par, self.qc)

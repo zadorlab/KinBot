@@ -1005,6 +1005,138 @@ class QuantumChemistry:
         return self._write_bimol_job(
             job, 'ase_bimol_irc.tpl.py', values, species)
 
+    def _barrierless_calculator_kwargs(self, job, species):
+        if self.qc == 'qchem':
+            # Preserve the job labels used by existing barrierless searches.
+            from kinbot.ase_modules.calculators.qchem import scratch_id
+            job += '_' + scratch_id(job)
+        kwargs = self._bimol_single_point_kwargs(job, species)
+        if self.qc == 'orca':
+            kwargs['directory'] = job + '_orca'
+        elif self.qc in ('gauss', 'qchem'):
+            kwargs['label'] = job
+        return kwargs
+
+    def qc_barrierless_fragments(self, species, previous=None):
+        """Prepare the isolated fragments once before submitting their orientations."""
+        import json
+        from pathlib import Path
+        from kinbot.bimol import _json
+        from kinbot.bimol_association import settings, L1_ORIENTATION_POLICY, search_directory, report_path
+        level = getattr(self, 'theory_level', None) or ('l1' if previous else 'l0')
+        options = settings(self.par.get('bimol_barrierless_kwargs', {}))
+        directory = search_directory() / level
+        job = str(directory / 'barrierless_fragments')
+        report_file = report_path(directory)
+        if report_file.exists():
+            report = json.loads(report_file.read_text())
+            if report['options']['max_poses'] > options['max_poses']:
+                raise ValueError('Association pose budget was reduced below the saved calculation; use the recorded budget.')
+            if previous is not None and report.get('orientation_policy') != L1_ORIENTATION_POLICY:
+                raise ValueError('The saved L1 association search may have skipped orientations '
+                                 'after finding a product. Preserve its results and use a fresh directory.')
+        values = self._bimol_template_values(job, species,
+            calculator_kwargs=self._barrierless_calculator_kwargs(job, species))
+        a = (previous['conformers_a'] if previous else
+             [species.fragA.geom])
+        b = (previous['conformers_b'] if previous else
+             [species.fragB.geom])
+        payload = dict(conformers_a=np.asarray(a).tolist(), conformers_b=np.asarray(b).tolist(),
+            kind='fragments', overrides={key: value for key, value in options.items() if key != 'max_poses'},
+            directory=str(directory))
+        values.update(payload=payload, reactant_geom=np.asarray(species.geom).tolist())
+        values['fragment_kwargs'] = [self._barrierless_calculator_kwargs(
+            job+f'_fragment_{index}', fragment)
+            for index, fragment in enumerate((species.fragA, species.fragB))]
+        from kinbot.bimol_scission import _fragment_labels
+        from kinbot.profiled_qc import _profile_payload, _backend_parameters
+        from kinbot.theory import resolve_profiles
+        labels = _fragment_labels(species)
+        payload['fragment_labels'] = [{key: [int(value) for value in getattr(fragment, key)]
+            for key in ('isotopes', 'formal_charges') if hasattr(fragment, key)}
+            for fragment in (species.fragA, species.fragB)]
+        values['fragment_labels'] = payload['fragment_labels']
+        profile = getattr(self, 'theory_profile', None)
+        if profile is None:
+            profile = resolve_profiles(self.par)['l1']
+        theory = _profile_payload(profile, self.par)
+        generated = _backend_parameters(self.par, profile)['calc_kwargs']
+        overrides = {key: value for key, value in self.par.get('calc_kwargs', {}).items()
+                     if key not in generated or generated[key] != value}
+        removed = sorted(key for key in profile.calculator_kwargs
+                         if key not in self.par.get('calc_kwargs', {}))
+        if overrides or removed:
+            theory['backend_overrides'] = dict(values=overrides, removed=removed)
+        theory.update(effective_method=self.method, effective_basis=self.basis)
+        record = dict(payload=payload, atom=plain_symbols(species.atom), charge=species.charge,
+                      spin=species.mult, calculator=values['calculator_kwargs'],
+                      model=values['model'], task=values['task'],
+                      fragment_kwargs=values['fragment_kwargs'],
+                      theory=theory, atom_labels=labels)
+        # Reuse the ordinary scientific theory record. Executable paths,
+        # device and generated resource keywords remain worker provenance.
+        search_input = dict(atom=plain_symbols(species.atom), charge=species.charge,
+            spin=species.mult, conformers_a=payload['conformers_a'],
+            conformers_b=payload['conformers_b'],
+            fragment_states=[(fragment.charge, fragment.mult)
+                             for fragment in (species.fragA, species.fragB)],
+            atom_labels=labels,
+            options={key: value for key, value in options.items() if key != 'max_poses'},
+            theory=theory, model=values['model'], task=values['task'])
+        search_input = json.loads(json.dumps(search_input))
+        common = directory / 'search_input.json'
+        if common.exists():
+            saved = json.loads(common.read_text())
+            if 'theory' not in saved:
+                raise ValueError(f'{job}: saved association input lacks the scientific theory record; '
+                                 'preserve its files and use a fresh directory.')
+            if saved != search_input:
+                raise ValueError(f'{job}: association calculation settings changed; use a fresh directory.')
+        common.parent.mkdir(parents=True, exist_ok=True)
+        if not common.exists():
+            if any(directory.glob('fragment_*')) or any(directory.glob('p[0-9]*')):
+                raise ValueError(f'{directory}: existing barrierless calculations lack their scientific theory record.')
+            _json(common, search_input)
+        path = Path(job+'_input.json')
+        record = json.loads(json.dumps(record))
+        if path.exists():
+            saved = json.loads(path.read_text())
+            fields = ('payload', 'atom', 'charge', 'spin', 'theory', 'atom_labels')
+            if any(saved.get(key) != record.get(key) for key in fields):
+                raise ValueError(f'{job}: association input changed; use a fresh calculation directory.')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            _json(path, record)
+        if self.check_qc(job) in ('normal', 'error', 'running'):
+            return job
+        self._write_bimol_job(job, 'ase_bimol_barrierless.tpl.py', values, species)
+        return job
+
+    def qc_barrierless_orientation(self, species, job, payload):
+        """Submit one rigid orientation, with independent calculator files."""
+        from pathlib import Path
+        import json
+        from kinbot.bimol import _json
+
+        path = Path(job + '_input.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            if json.loads(path.read_text()) != payload:
+                raise ValueError(f'{job}: saved barrierless orientation differs from the requested one.')
+        else:
+            if Path(job + '.py').exists() or Path(job + '.done').exists():
+                raise ValueError(f'{job}: worker input is missing; cannot verify the saved orientation.')
+            _json(path, payload)
+        if self.check_qc(job) != 0:
+            return
+        kwargs = self._barrierless_calculator_kwargs(job, species)
+        values = self._bimol_template_values(job, species, calculator_kwargs=kwargs)
+        values.update(payload=payload, reactant_geom=np.asarray(species.geom).tolist(),
+                      fragment_labels=[{key: [int(v) for v in getattr(frag, key)]
+                          for key in ('isotopes', 'formal_charges') if hasattr(frag, key)}
+                          for frag in (species.fragA, species.fragB)], fragment_kwargs=[])
+        self._write_bimol_job(job, 'ase_bimol_barrierless.tpl.py', values, species)
+
     def qc_opt_ts(self, species, geom, high_level=0, ext=None, fdir=None):
         '''Creates a ts optimization input and runs it
         '''

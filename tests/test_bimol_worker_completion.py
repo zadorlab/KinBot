@@ -179,7 +179,7 @@ def completed_search_writer(tmp_path, sequential=False):
     def completed(job, template, values, submitted_species):
         submissions.append((job, values))
         database.write(Atoms(species.atom, positions=species.geom), name=job,
-            data=dict(status='normal', search=dict(candidates=[], exhausted=True)))
+            data=dict(status='normal', search=dict(candidates=[], exhausted=True, calculation_failed=False)))
         return job
 
     def status(job):
@@ -211,6 +211,19 @@ def test_default_writer_keeps_explicit_exhaustive_input_policy(tmp_path):
     assert job == bimol.search_job(reaction.instance_name, sequential=False)
     assert values['search_kwargs']['sequential'] is False
     assert par['bimol_search_kwargs']['sequential'] is False
+
+
+def test_automatic_retry_reads_the_completed_worker_with_exhaustive_input(tmp_path):
+    species, par, qc, submissions = completed_search_writer(tmp_path, sequential=False)
+    species.bimol_pose_searches = []
+    species.reac_obj[0].addition_fallback = True
+    bimol.add_pose_search(species, 0)
+    assert bimol.advance_pose_searches(species, par, qc)
+    assert not bimol.advance_pose_searches(species, par, qc)
+    assert len(submissions) == 1
+    assert submissions[0][1]['search_kwargs']['sequential'] is True
+    assert species.bimol_pose_searches[0]['done']
+    assert species.bimol_pose_searches[0]['outcome'] == 'pose budget exhausted'
 
 
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])

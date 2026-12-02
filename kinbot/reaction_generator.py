@@ -755,6 +755,17 @@ class ReactionGenerator:
                                 source_job,
                                 frag.natom,
                                 reorder=True)
+                            if e < 0 and self.par['bimol'] and initial_product:
+                                from kinbot.bimol_scission import recover_addition_minimum
+                                recovered = recover_addition_minimum(
+                                    self.species, obj, requested_fragment, self.par, self.qc)
+                                if recovered is not None:
+                                    obj.products[fragii], accepted_job = recovered
+                                    self._record_bimol_status(obj, failed_product_job=source_job,
+                                        recovered_product_job=accepted_job)
+                                    logger.info('%s: %s failed; reusing L1 minimum %s.',
+                                                obj.instance_name, source_job, accepted_job)
+                                    continue
                             if e < 0:
                                 logger.info(f'\tProduct optimization failed for {obj.instance_name}, product {frag.chemid}')
                                 if self.species.reac_type[index] == 'h2_elim_barrierless':
@@ -1161,7 +1172,6 @@ class ReactionGenerator:
                                     obj, final_status='l2_barrier_rejected',
                                     l2_barrier_excess=float(valid))
                                 continue
-                        # continue to PES search in case a new well was found
                         if self.par['pes']:
                             # verify if product is monomolecular, and if it is new
                             if len(obj.products) == 1:

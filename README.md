@@ -132,6 +132,17 @@ Use `examples/bimol_addition/ethene_oh.json` and supply your theory profiles
 and machine settings. Select `bimol_families: ["R_Addition_MultipleBond"]`
 for radical addition to double or triple bonds. Equivalent attachments are
 grouped; both attack faces and distinct product configurations are retained.
+Add `"barrierless"` to that family list to try unforced approaches from
+separated reactants before searching for saddles. KinBot submits one
+optimization per distinct orientation. `queue_job_limit` limits submissions
+by counting all queued or running jobs for the user. `ppn` sets the requested
+cores per job. KinBot tries every selected orientation, including those
+remaining after a product is found.
+The search retains covalent adducts and reactions giving separate molecules,
+including H transfer. Once KinBot validates a barrierless channel, it skips
+new saddle searches for those same products and still tries other product
+configurations and spins.
+See `RELEASE_NOTES.md` for the search procedure and rate approximations.
 
 With `conformer_search: 0`, one geometry per distinct addition product starts
 the L1 optimization and reverse beta scission. With `conformer_search: 1`,

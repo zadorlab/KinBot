@@ -160,6 +160,8 @@ def test_qchem_endpoint_worker_publishes_harmonic_properties(
         return optimized.copy()
     monkeypatch.setattr(reader_qchem, 'read_geom', last_geometry)
     script = Path(kb_path, 'tpl/ase_qchem_irc.tpl.py').read_text().format(
+        endpoint_symmetry_breaking=('    from kinbot.geometry import perturb_geometry\n'
+            '    mol.positions = perturb_geometry(mol.positions)\n' if bimol else ''),
         working_dir=str(tmp_path), label='irc_F', atom=['H', 'H'],
         geom=[[0., 0., 0.], [1., 0., 0.]],
         kwargs=dict(label='irc_F', jobtype='freq'),

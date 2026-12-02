@@ -547,7 +547,6 @@ class TestBimolecularMESS(unittest.TestCase):
 if __name__ == '__main__':
     unittest.main()
 
-
 def test_corrected_complex_energy_is_not_rounded_below_its_well(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     records = methanol_records(hir=False)

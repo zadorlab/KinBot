@@ -251,5 +251,343 @@ def _collision_free(atoms, size_a, formed_bonds, scale):
     return True
 
 
+def _bias_constraints(strength, formed_bonds, broken_bonds, settings):
+    constraints = [ExternalForce(*bond,
+                                 strength * settings['break_scale'])
+                   for bond in broken_bonds]
+    constraints.extend(ExternalForce(*bond,
+                                     -strength * settings['form_scale'])
+                       for bond in formed_bonds)
+    return constraints
+
+
+def _distances(atoms, formed_bonds, broken_bonds):
+    return {
+        'formed': [float(atoms.get_distance(*bond)) for bond in formed_bonds],
+        'broken': [float(atoms.get_distance(*bond)) for bond in broken_bonds],
+    }
+
+
+def _progress_milestone(atoms, reference, continuation=None):
+    """Find a compact new contact or a stretched original bond, of any kind."""
+    if continuation is not None:
+        pair = continuation['bond']
+        distance = atoms.get_distance(*pair)
+        target = continuation['distance']
+        reached = (distance <= target + 1.e-12 if continuation['kind'] == 'formed'
+                   else distance >= target - 1.e-12)
+        return dict(continuation, distance=distance) if reached else None
+    original = _bond_graph(reference)
+    for first in range(len(atoms)):
+        for second in range(first + 1, len(atoms)):
+            pair = (first, second)
+            distance = atoms.get_distance(*pair)
+            if pair in original:
+                reached = distance >= 1.5 * reference.get_distance(*pair) - 1.e-12
+                kind = 'broken'
+            else:
+                limit = sum(covalent_radii[atoms.numbers[i]] for i in pair) + .15
+                reached = distance <= limit + 1.e-12
+                kind = 'formed'
+            if reached:
+                return {'kind': kind, 'bond': list(pair), 'distance': distance}
+    return None
+
+
+def _trial(start, strength, formed_bonds, broken_bonds, calculator, settings,
+           directory, reference=None, continuation=None):
+    class MilestoneReached(RuntimeError):
+        pass
+
+    reference = start if reference is None else reference
+    original = _bond_graph(reference)
+    atoms = start.copy()
+    atoms.calc = calculator
+    atoms.set_constraint(_bias_constraints(
+        strength, formed_bonds, broken_bonds, settings))
+    frames = []
+    first_change = None
+    milestone = None
+
+    def monitor():
+        nonlocal first_change, milestone
+        frame = atoms.copy()
+        frame.set_constraint()
+        frame.info.update({
+            'force': strength,
+            'energy': float(atoms.get_potential_energy(apply_constraint=False)),
+        })
+        frames.append(frame)
+        if first_change is None and _bond_graph(atoms) != original:
+            first_change = len(frames) - 1
+        milestone = _progress_milestone(atoms, reference, continuation)
+        if milestone is not None:
+            raise MilestoneReached
+
+    optimizer = BFGS(atoms, logfile=str(directory / 'opt.log'), maxstep=.05)
+    optimizer.attach(monitor)
+    try:
+        converged = bool(optimizer.run(fmax=settings['path_fmax'],
+                                       steps=settings['path_steps']))
+    except MilestoneReached:
+        converged = False
+    record = {
+        'force': strength,
+        'energy': float(atoms.get_potential_energy(apply_constraint=False)),
+        'distances': _distances(atoms, formed_bonds, broken_bonds),
+        'state': 'changed' if _bond_graph(atoms) != original else 'reactant',
+        'milestone': milestone,
+        'converged': converged,
+        'first_connectivity_change': first_change,
+    }
+    atoms.set_constraint()
+    write(directory / 'path.xyz', frames)
+    _json(directory / 'result.json', record)
+    return {'force': strength, 'atoms': atoms.copy(), 'frames': frames,
+            'milestone': milestone, 'first_change': first_change,
+            'record': record}
+
+
+def _tangent(frames, index):
+    before = frames[max(0, index - 1)].positions
+    after = frames[min(len(frames) - 1, index + 1)].positions
+    return unit_vector((after - before).ravel())
+
+
+def _force_path(encounter, formed_bonds, broken_bonds, calculator, settings,
+                directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    trials = []
+
+    def run(start, force, phase, parent, continuation=None):
+        trial_dir = directory / f'{len(trials) + 1:03d}_{phase}'
+        trial_dir.mkdir(exist_ok=True)
+        trial_settings = (dict(settings, path_steps=min(80, settings['path_steps']))
+                          if continuation else settings)
+        result = _trial(start, force, formed_bonds, broken_bonds, calculator,
+                        trial_settings, trial_dir, reference=encounter,
+                        **({'continuation': continuation} if continuation else {}))
+        history = parent.get('history', [])
+        frames = result['frames']
+        if history and frames and np.array_equal(history[-1].positions, frames[0].positions):
+            frames = frames[1:]
+        result['history'] = history + frames
+        trials.append(result)
+        return result
+
+    low = {'force': 0., 'atoms': encounter.copy(), 'frames': [],
+           'milestone': None}
+    high = None
+    for force in np.linspace(0., settings['force_max'],
+                             settings['force_levels'])[1:]:
+        trial = run(low['atoms'], float(force), 'coarse', low)
+        if trial.get('milestone') is not None:
+            high = trial
+            break
+        low = trial
+    if high is not None:
+        for _ in range(settings['force_bisections']):
+            force = .5 * (low['force'] + high['force'])
+            trial = run(low['atoms'], force, 'bisect', low)
+            if trial.get('milestone') is not None:
+                high = trial
+            else:
+                low = trial
+
+    # One probe for the selected path, not for every force or saved image.
+    selected = high if high is not None else trials[-1]
+    probe = None
+    if high is not None:
+        probe_dir = directory / 'minimum_check'
+        probe_dir.mkdir(exist_ok=True)
+        try:
+            original_identity = _endpoint_configuration(encounter)
+            expected = (_bond_graph(encounter), set(), formed_bonds, broken_bonds)
+            probe, _ = _endpoint(selected['atoms'].copy(), calculator,
+                dict(settings, endpoint_steps=min(50, settings['endpoint_steps'])),
+                expected, probe_dir)
+            identity = probe.get('configured_identity', {})
+            changed_graph = ('bonds' in probe and
+                {tuple(pair) for pair in probe['bonds']} != _bond_graph(encounter))
+            different = (original_identity.get('status') == identity.get('status') == 'assigned'
+                         and (original_identity['id'] != identity['id'] or changed_graph))
+            probe['different_minimum'] = bool(probe['converged'] and different)
+            probe['state'] = ('different_minimum' if probe['different_minimum'] else
+                              'reactant' if probe['converged'] and not different
+                              and identity.get('status') == 'assigned' else 'unresolved')
+        except Exception:
+            probe = {'converged': False, 'different_minimum': False,
+                     'state': 'unresolved', 'traceback': traceback.format_exc()}
+        _json(probe_dir / 'result.json', probe)
+        if not probe['different_minimum']:
+            milestone = selected['milestone']
+            direction = -.15 if milestone['kind'] == 'formed' else .15
+            continuation = dict(milestone, distance=milestone['distance'] + direction)
+            increment = settings['force_max'] / (settings['force_levels'] - 1)
+            force = min(settings['force_max'], selected['force'] + increment)
+            selected = run(selected['atoms'], force, 'continue', selected, continuation)
+
+    # A probe or a milestone does not decide whether a saddle may be searched.
+    # Preserve maxima even when none of the force trials reached a milestone.
+    peaks, anchors, bordering = [], [], []
+    ordered = [selected] + [trial for trial in reversed(trials) if trial is not selected]
+    for trial in ordered:
+        frames = trial['history']
+        if len(frames) < 2:
+            continue
+
+        def candidate(index, source):
+            return {'atoms': frames[index].copy(), 'mode': _tangent(frames, index),
+                    'source': source}
+
+        energies = [frame.info['energy'] for frame in frames]
+        original = _bond_graph(encounter)
+        change = next((i for i, frame in enumerate(frames)
+                       if _bond_graph(frame) != original), None)
+        maxima = []
+        for index in range(1, len(frames) - 1):
+            if (energies[index] >= max(energies[index - 1], energies[index + 1])
+                    and energies[index] > min(energies[index - 1], energies[index + 1])):
+                maxima.append(index)
+                peaks.append(candidate(index, 'energy_maximum'))
+        if change is not None:
+            before = [i for i in maxima if i < change]
+            after = [i for i in maxima if i >= change]
+            for index in before[-1:] + after[:1]:
+                bordering.append(candidate(index, 'energy_maximum'))
+        if change is not None:
+            anchors.append(candidate(max(0, change - 1), 'pre_connectivity'))
+        coordinate = [sum(frame.get_distance(*bond) for bond in broken_bonds)
+                      - sum(frame.get_distance(*bond) for bond in formed_bonds)
+                      for frame in frames]
+        anchors.append(candidate(int(np.argmax(np.abs(np.diff(coordinate)))),
+                                 'pre_discontinuity'))
+        anchors.append(candidate(len(frames) - 1, 'force_endpoint'))
+    # Start with the bond-change geometry. Approach-energy maxima can occur
+    # before H transfer and waste a full saddle search on a distant guess.
+    contacts = [item for item in anchors if item['source'] == 'pre_connectivity']
+    raw = contacts[:1] + bordering[:2] + peaks + anchors
+    candidates = []
+    for candidate in raw:
+        if all(rmsd.kabsch_rmsd(candidate['atoms'].positions, kept['atoms'].positions,
+                             translate=True) >= settings['candidate_rmsd']
+               for kept in candidates):
+            candidates.append(candidate)
+        if len(candidates) == settings['max_candidates']:
+            break
+    metadata = {
+        'status': 'candidates generated' if candidates else 'no usable force path',
+        'critical_force': [low['force'], high['force']] if high is not None else None,
+        'trials': [trial['record'] for trial in trials],
+        'minimum_check': probe,
+        'candidates': [candidate['source'] for candidate in candidates],
+    }
+    _json(directory / 'path.json', metadata)
+    return candidates, metadata
+
+
+def _endpoint_point(atoms):
+    point = StationaryPoint('l0_endpoint', atoms.info['charge'], atoms.info['spin'],
+                            atom=atoms.get_chemical_symbols(), geom=atoms.positions)
+    for key in ('isotopes', 'formal_charges'):
+        if key in atoms.info:
+            setattr(point, key, list(atoms.info[key]))
+    point.characterize()
+    return point
+
+
+def _endpoint_graph(atoms):
+    """Keep validated C-H-C bridges when classifying relaxed cation endpoints."""
+    if atoms.info.get('charge', 0) > 0 and 'spin' in atoms.info:
+        try:
+            point = _endpoint_point(atoms)
+            if point.hydrogen_bridges:
+                return {(i, j) for i in range(point.natom)
+                        for j in range(i + 1, point.natom) if point.bond01[i, j]}
+        except (ValueError, RuntimeError, KeyError):
+            pass
+    # The force search still uses its original distance-based graph. Only
+    # relaxed endpoints can be interpreted as positive-ion minima here.
+    return _bond_graph(atoms)
+
+
+def _endpoint_configuration(atoms):
+    """Record the supplied total charge/spin without guessing fragment states."""
+    from kinbot.stereo_identity import canonical_identity
+    if 'charge' not in atoms.info or 'spin' not in atoms.info:
+        return {'status': 'unavailable', 'reason': 'endpoint total charge/spin not supplied'}
+    try:
+        return canonical_identity(_endpoint_point(atoms))
+    except (ValueError, RuntimeError, KeyError) as error:
+        return {'status': 'unsupported', 'reason': str(error)}
+
+
+def _endpoint(atoms, calculator, settings, expected, directory):
+    atoms = atoms.copy()
+    atoms.calc = calculator
+    optimizer = Sella(atoms, order=0, internal=False,
+                      trajectory=str(directory / 'opt.traj'),
+                      logfile=str(directory / 'opt.log'))
+    error = None
+    try:
+        converged = bool(optimizer.run(
+            fmax=settings['endpoint_fmax'],
+            steps=settings['endpoint_steps']))
+    except (RuntimeError, ValueError) as exc:
+        converged = False
+        error = str(exc)
+    graph = _endpoint_graph(atoms)
+    state = 'reactant' if graph == expected[0] else (
+        'product' if graph == expected[1] else 'unexpected')
+    write(directory / 'endpoint.xyz', atoms, format='xyz')
+    result = {
+        'converged': converged,
+        'state': state,
+        'bonds': [list(bond) for bond in sorted(graph)],
+        'distances': _distances(atoms, expected[2], expected[3]),
+        'geometry_angstrom': atoms.positions.tolist(),
+        'configured_identity': _endpoint_configuration(atoms),
+    }
+    if error:
+        result['error'] = error
+    return result, atoms
+
+
+def _refine_candidate(candidate, charge, mult, calculator, settings,
+                      directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    atoms = candidate['atoms'].copy()
+    atoms.info.update({'charge': charge, 'spin': mult})
+    atoms.calc = calculator
+    optimizer = Sella(atoms, order=1, internal=False,
+                      trajectory=str(directory / 'sella.traj'),
+                      logfile=str(directory / 'sella.log'))
+    # Sella currently expects v0 in its projected free-coordinate basis.
+    optimizer.pes.v0 = (unit_vector(candidate['mode'])
+                        @ optimizer.pes.get_Ufree())
+    error = None
+    try:
+        converged = bool(optimizer.run(
+            fmax=settings.get('sella_fmax', .005),
+            steps=settings.get('sella_steps', 300)))
+    except (RuntimeError, ValueError) as exc:
+        converged = False
+        error = str(exc)
+    result = {'converged': converged, 'saddle': False}
+    if error:
+        result['error'] = error
+    if converged:
+        optimizer.pes.diag()
+        free = optimizer.pes.get_Ufree()
+        projected = optimizer.pes.get_HL_projected(free)
+        result['sella_order'] = int(np.count_nonzero(projected.evals < 0.))
+        if result['sella_order'] == 1:
+            result['energy'] = float(atoms.get_potential_energy())
+            result['saddle'] = True
+    write(directory / 'candidate.xyz', atoms, format='xyz')
+    _json(directory / 'result.json', result)
+    return result, atoms
+
+
 _REACTION_FIELDS = ('reac_type', 'reac_inst', 'reac_step', 'reac_scan_energy',
                     'reac_ts_done', 'reac_ts_geom', 'reac_ts_freq', 'reac_name', 'reac_obj')

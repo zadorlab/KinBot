@@ -4,12 +4,23 @@ import unittest
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import numpy as np
 from ase import Atoms
 from ase.build import molecule
+from ase.calculators.calculator import Calculator, all_changes
 from kinbot import bimol
 from kinbot.reactions.reac_abstraction import _roles, generate_encounters
 from kinbot.stationary_pt import StationaryPoint
+
+
+class ZeroCalculator(Calculator):
+    implemented_properties = ['energy', 'forces']
+
+    def calculate(self, atoms=None, properties=('energy', 'forces'),
+                  system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        self.results = {'energy': 0., 'forces': np.zeros((len(atoms), 3))}
 
 
 def stationary(atoms, mult):
@@ -108,3 +119,57 @@ class TestBimol(unittest.TestCase):
         self.assertEqual(angles.count(20), 4)
         self.assertEqual(angles.count(40), 4)
         self.assertEqual(angles.count(60), 4)
+
+    def test_linear_bias_force_signs(self):
+        atoms = Atoms(['C', 'H', 'O'], positions=[[0., 0., 0.],
+                                                  [1., 0., 0.],
+                                                  [3., 0., 0.]])
+        atoms.calc = ZeroCalculator()
+        settings = {'break_scale': 1., 'form_scale': 1.}
+        atoms.set_constraint(bimol._bias_constraints(
+            1., [[2, 1]], [[1, 0]], settings))
+        forces = atoms.get_forces()
+        np.testing.assert_allclose(forces, [[-1., 0., 0.],
+                                           [2., 0., 0.],
+                                           [-1., 0., 0.]])
+        self.assertAlmostEqual(atoms.get_potential_energy(), 1.)
+        self.assertAlmostEqual(
+            atoms.get_potential_energy(apply_constraint=False), 0.)
+
+    def test_force_path_frames_do_not_retain_bias(self):
+        atoms = Atoms(['O', 'H', 'C'], positions=[[3., 0., 0.],
+                                                  [1., 0., 0.],
+                                                  [0., 0., 0.]])
+        settings = bimol.DEFAULTS.copy()
+        settings['path_steps'] = 1
+        with TemporaryDirectory() as directory:
+            trial = bimol._trial(
+                atoms, .1, [[0, 1]], [[1, 2]], ZeroCalculator(),
+                settings, Path(directory))
+        self.assertTrue(trial['frames'])
+        self.assertTrue(all(not frame.constraints
+                            for frame in trial['frames']))
+
+    def test_force_path_starts_at_first_nonzero_force(self):
+        species = combined(self.hydroxyl, self.methane)
+        encounter = Atoms(species.atom, positions=species.geom)
+        settings = bimol.DEFAULTS.copy()
+        settings.update({'force_max': .2, 'force_levels': 3})
+        forces = []
+        directories = []
+
+        def trial(start, force, formed, broken, calculator, settings,
+                  directory, **kwargs):
+            forces.append(force)
+            directories.append(directory.name)
+            return {'force': force, 'atoms': start.copy(), 'frames': [],
+                    'product': False, 'first_product': None,
+                    'record': {'force': force}}
+
+        with TemporaryDirectory() as directory, \
+                patch.object(bimol, '_trial', side_effect=trial):
+            bimol._force_path(
+                encounter, [[0, 3]], [[3, 2]], ZeroCalculator(), settings,
+                Path(directory))
+        self.assertEqual(forces, [.1, .2])
+        self.assertEqual(directories, ['001_coarse', '002_coarse'])

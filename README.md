@@ -126,6 +126,13 @@ retained. Unspecified stereochemistry selects one reproducible starting
 structure; it does not request all stereoisomers. Supply coordinates to select
 a particular cumulene orientation. Coordinate inputs are not changed.
 
+### Bimolecular radical addition
+
+Use `examples/bimol_addition/ethene_oh.json` and supply your theory profiles
+and machine settings. Select `bimol_families: ["R_Addition_MultipleBond"]`
+for radical addition to double or triple bonds. Equivalent attachments are
+grouped; both attack faces and distinct product configurations are retained.
+
 ### Product complexes in MESS
 
 `me_skip_vdW` controls the final MESS network in both a single-well search and

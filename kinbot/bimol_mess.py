@@ -285,6 +285,13 @@ class BimolecularMESS(RecordRenderer):
             identity['id'], identity['mirror_id'] = identity['mirror_id'], identity['id']
         return result
 
+    def _usable_model(self, point, depths=None):
+        try:
+            self.rrho(point, self.reference, depths=depths)
+        except ValueError:
+            return False
+        return True
+
     def _reuse_specified_mirror_models(self):
         """Reuse one complete endpoint calculation, as the shared writer does."""
         if self.par.get('optical_population', 'specified') != 'specified':
@@ -300,6 +307,14 @@ class BimolecularMESS(RecordRenderer):
             target_id = populations.get(self._identity_pair(source, mirror=True))
             if target_id is None or target_id == source_id:
                 continue
+            if source['kind'] == 'well' and self.par.get('rotor_scan'):
+                from kinbot.well_rotors import prefer_rotor_well
+                first = source['stationary_point']
+                second = self.nodes[target_id]['stationary_point']
+                if ((prefer_rotor_well(first, second, mirror=True) or not self._usable_model(first))
+                        and self._usable_model(second)):
+                    source_id, target_id = target_id, source_id
+                    source = self.nodes[source_id]
             visited.update((source_id, target_id))
             mirrored = ([self._mirror_point(d) for d in source['fragment_data']]
                         if source['kind'] == 'bimolecular'

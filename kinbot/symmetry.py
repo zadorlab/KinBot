@@ -64,10 +64,11 @@ def configured_external_labels(species):
             for graph in item['canonical_graphs']) for item in identities):
         return None
     groups = {}
-    labels = list(species.atomid)
+    confirmed = getattr(species, 'irc_symmetry_endpoints', ())
+    labels = list(range(species.natom)) if confirmed else list(species.atomid)
     next_label = 0
     for atom in range(species.natom):
-        groups.setdefault(species.atomid[atom], []).append(atom)
+        groups.setdefault(str(species.atom[atom]) if confirmed else species.atomid[atom], []).append(atom)
     split = False
     for group in groups.values():
         classes = {}
@@ -77,6 +78,8 @@ def configured_external_labels(species):
             # Own IDs preserve homotopy. Mirror-family IDs would incorrectly
             # license the exchange of R and S arms in meso molecules.
             key = tuple(item['id'] for item in tagged)
+            if confirmed:
+                key = tuple(sorted(key))
             if key not in classes:
                 classes[key] = next_label
                 next_label += 1

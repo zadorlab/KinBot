@@ -321,27 +321,8 @@ def update_ts_topology_from_irc(reaction):
     reactant = reaction.irc_reactant
     product = reaction.irc_prod
     ts = reaction.ts
-    reactant_matrices = reactant.bonds or [reactant.bond]
-    product_matrices = product.bonds or [product.bond]
-    ts.bonds = []
-    for reactant_matrix in reactant_matrices:
-        for product_matrix in product_matrices:
-            matrix = np.maximum(reactant_matrix, product_matrix)
-            if not any(np.array_equal(matrix, existing)
-                       for existing in ts.bonds):
-                ts.bonds.append(matrix)
-    ts.bond = np.maximum(reactant.bond, product.bond)
-    ts.bond01 = (ts.bond > 0).astype(int)
-    ts.reac_bond = (np.asarray(product.bond01)
-                    - np.asarray(reactant.bond01))
-    from kinbot.hydrogen_bridges import spectator_bridges, find_bridges
-    ts.hydrogen_bridges = spectator_bridges(reactant, product)
-    ts.distance_mx()
-    ts.hydrogen_bridges = find_bridges(ts, ts.bond)
-    ts.find_cycle()
-    ts.characterize(bond_mx=ts.bond)
-    from kinbot.reaction_path import prepare_stereopath
-    prepare_stereopath(ts, reactant, product)
+    from kinbot.reaction_path import prepare_irc_saddle
+    prepare_irc_saddle(ts, reactant, product)
     reaction.actual_bond_changes = {
         'formed': [[first, second] for first in range(ts.natom)
                    for second in range(first + 1, ts.natom)

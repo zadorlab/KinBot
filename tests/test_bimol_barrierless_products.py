@@ -170,6 +170,19 @@ def test_saved_farther_check_reuses_seed_after_an_identity_correction(monkeypatc
     assert not minimum.called
 
 
+def test_dipolar_ring_closure_uses_product_charges_without_moving_atoms(tmp_path, monkeypatch):
+    from tests.test_bimol_cycloaddition import setup_search
+    species, _, _ = setup_search(tmp_path, monkeypatch, first='C=[O+][O-]',
+                                 second='C=O', family='r32_cycloaddition')
+    species.fragA.formal_charges = [0, 1, -1, 0, 0]
+    seed = species.bimol_product_searches[0]['seed']
+    product = association._product_endpoint(species, seed['geom'])
+    assert product.formal_charges == [0] * species.natom
+    np.testing.assert_array_equal(product.geom, seed['geom'])
+    assert canonical_identity(product)['id'] == canonical_identity(
+        species.bimol_product_searches[0]['point'])['id']
+
+
 def test_covered_reverse_minimum_is_rechecked_if_association_is_disabled(tmp_path, monkeypatch):
     from kinbot import bimol_scission, reac_family
     from tests.test_bimol_scission import setup_search

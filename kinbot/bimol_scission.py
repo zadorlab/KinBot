@@ -53,14 +53,19 @@ def initialize_product_searches(species, par, qc):
     covered = covered_product_keys(species)
     additions = [(index, reaction) for index, reaction in enumerate(species.reac_obj)
                  if getattr(reaction, 'bimol_search', False)
-                 and getattr(reaction, 'family_name', None) == 'R_Addition_MultipleBond'
-                 and par.get('bimol_addition_search', 'auto') in {'auto', 'scission'}
+                 and (hasattr(reaction, 'cycloaddition') or (
+                     getattr(reaction, 'family_name', None) == 'R_Addition_MultipleBond'
+                     and par.get('bimol_addition_search', 'auto') in {'auto', 'scission'}))
                  and (not getattr(reaction, 'association_covered', None)
                       or has_saved_search(reaction))]
     if not additions:
         return
-    from kinbot.bimol_adducts import enumerate_adducts
     for index, reaction in additions:
+        cycloaddition = hasattr(reaction, 'cycloaddition')
+        if cycloaddition:
+            from kinbot.bimol_cycloaddition import enumerate_adducts
+        else:
+            from kinbot.bimol_adducts import enumerate_adducts
         reaction.product_search_template = True
         reaction.pose_search_template = True
         species.reac_ts_done[index] = -998
@@ -85,11 +90,17 @@ def initialize_product_searches(species, par, qc):
                 # Older search names identify openings from every sampled conformer.
                 requested['reverse_start_conformer'] = 'lowest'
             requested['atom_labels'] = _fragment_labels(species)
+            if cycloaddition:
+                requested['reverse_family'] = seed['reverse_family']
+                requested['product_formal_charges'] = list(map(int, seed['formal_charges']))
+                # Different input records give new job names, so an old
+                # unoptimized opening cannot replace this minimum's search.
+                requested['reverse_start'] = 'optimized_product'
             digest = hashlib.sha256(json.dumps(requested, sort_keys=True).encode()).hexdigest()[:20]
             directory = Path('bimol', 'products', digest)
             point = StationaryPoint(f'adduct_{digest}', species.charge, species.mult,
                 atom=species.atom, geom=np.asarray(seed['geom']))
-            _fragment_labels(species, point)
+            _product_labels(species, seed, point)
             point.characterize()
             if not directory.exists() and product_key([point]) in covered:
                 continue
@@ -100,10 +111,12 @@ def initialize_product_searches(species, par, qc):
                     raise ValueError(f'{directory}: product search input changed.')
             else:
                 _json(result_file, dict(input=requested, search_level='L1',
-                    search_method='optimized adduct followed by ordinary beta scission',
+                    search_method=('cycloadduct followed by its mapped reverse reaction'
+                                   if cycloaddition else
+                                   'optimized adduct followed by ordinary beta scission'),
                     phase='adduct', scission_step=0))
                 write(directory / 'input.xyz', Atoms(species.atom, positions=seed['geom']))
-            job = routing_name(point) + f'_pi_adduct_{digest}'
+            job = routing_name(point) + f'_{"cyclo" if cycloaddition else "pi"}_adduct_{digest}'
             # One initial optimization is sufficient for a product in this
             # atom order. Different mapped cuts can reuse its conformers.
             for previous in species.bimol_product_searches:
@@ -117,8 +130,10 @@ def initialize_product_searches(species, par, qc):
             state = dict(reaction=reaction, values=values, point=point, seed=seed,
                 digest=digest, initial_job=job, job=selected or job, result_file=result_file,
                 done=False, selected_product_job=selected, step=int(saved.get('scission_step', 0)))
+            state['scan_energies'] = saved.get('scission_scan_energies', [])
+            state['scan_recorded_step'] = saved.get('scission_scan_recorded_step', -1)
             if saved.get('phase') in {'product_failed', 'duplicate_minimum', 'scission_failed'}:
-                reverse_name = 'pi_scission_' + digest
+                reverse_name = ('cyclo_scission_' if cycloaddition else 'pi_scission_') + digest
                 state['done'] = not (saved.get('phase') == 'duplicate_minimum'
                     and qc.for_level('l1').check_qc(reverse_name) != 0)
             species.bimol_product_searches.append(state)
@@ -179,7 +194,7 @@ def _minimum(state, species, qc, job=None, *, imagfreq_threshold=50.):
         raise ValueError('The product optimization did not converge.')
     point = StationaryPoint(state['point'].name, species.charge, species.mult,
         atom=species.atom, geom=np.asarray(row.positions))
-    _fragment_labels(species, point)
+    _product_labels(species, state['seed'], point)
     point.characterize()
     load_calculation_record(point, qc, job)
     check_product_minimum(point, imagfreq_threshold)
@@ -193,11 +208,12 @@ def _minimum(state, species, qc, job=None, *, imagfreq_threshold=50.):
             and not endpoint_configuration_allowed(reference, reference.geom, point.geom,
                                                    definite_only=True, require_assigned=True)):
         raise ValueError('Product optimization changed a specified stereochemical configuration.')
-    first, second, third = state['seed']['instance']
-    if not any(rad[first] > 0 and matrix[first, second] > 0
-               and matrix[second, third] > 0
-               for matrix, rad in zip(point.bonds, point.rads)):
-        raise ValueError('The optimized product has no corresponding radical beta-scission motif.')
+    if not hasattr(state['reaction'], 'cycloaddition'):
+        first, second, third = state['seed']['instance']
+        if not any(rad[first] > 0 and matrix[first, second] > 0
+                   and matrix[second, third] > 0
+                   for matrix, rad in zip(point.bonds, point.rads)):
+            raise ValueError('The optimized product has no corresponding radical beta-scission motif.')
     return point
 
 
@@ -214,6 +230,16 @@ def _fragment_labels(species, point=None):
     return labels
 
 
+def _product_labels(species, seed, point):
+    """A cycloaddition can move formal charge while preserving total charge."""
+    _fragment_labels(species, point)
+    if 'formal_charges' in seed:
+        charges = list(map(int, seed['formal_charges']))
+        if len(charges) != species.natom or sum(charges) != species.charge:
+            raise ValueError('Cycloaddition product atom charges do not match its total charge.')
+        point.formal_charges = charges
+
+
 def _duplicate_minimum(state, states, point, par):
     """Compare the same bond cut under proper rotations, retaining stereoisomers."""
     identity = canonical_identity(point)
@@ -222,12 +248,20 @@ def _duplicate_minimum(state, states, point, par):
         if (previous is None or other is state
                 or other.get('duplicate')
                 or (par.get('conformer_search') and not other.get('selected_product_job'))
+                or not other.get('product_minimum_valid', True)
                 or list(other['seed']['instance']) != list(state['seed']['instance'])
+                or other['seed'].get('reverse_family') != state['seed'].get('reverse_family')
                 or canonical_identity(previous)['id'] != identity['id']
                 or abs(point.energy + point.zpe - previous.energy - previous.zpe)
                     * constants.AUtoKCAL > par.get('bimol_energy_tolerance', .25)):
             continue
-        distance = symmetry_rmsd(point, previous, allow_reflection=False)
+        if hasattr(state['reaction'], 'cycloaddition'):
+            from kinbot.bimol_cycloaddition import product_geometry_rmsd
+            distance = product_geometry_rmsd(point, previous,
+                state['reaction'].cycloaddition['formed_bonds'],
+                other['reaction'].cycloaddition['formed_bonds'])
+        else:
+            distance = symmetry_rmsd(point, previous, allow_reflection=False)
         if distance <= par.get('bimol_ts_rmsd', .1):
             return other
     return None
@@ -237,10 +271,16 @@ def _promote(species, par, qc, state):
     parent = state['reaction']
     name = state['scission'].instance_name
     variant = type(parent)(species, qc, par, parent.instance, name)
+    if hasattr(parent, 'cycloaddition'):
+        variant.cycloaddition = copy.deepcopy(parent.cycloaddition)
+        variant.expected_cycloadduct = canonical_identity(state['point'], state['seed']['geom'])
+        variant.family_name = parent.family_name
     variant.search_parent = parent.instance_name
     variant.product_search_result = str(state['result_file'])
     variant.product_search_endpoints = [species, state['minimum']]
-    variant.pose_search_policy = dict(mode='L1 beta scission of optimized adduct',
+    variant.pose_search_policy = dict(mode=(
+        'L1 reverse cycloaddition' if hasattr(parent, 'cycloaddition') else
+        'L1 beta scission of optimized adduct'),
         product_job=state['job'], scission_job=name,
         scission_instance=list(map(int, state['seed']['instance'])),
         product_sampling_complete=parent.product_enumeration.get('complete', False))
@@ -255,6 +295,47 @@ def _promote(species, par, qc, state):
     for field in _REACTION_FIELDS:
         getattr(species, field).append(values[field])
     _record(state, phase='promoted', scission_job=name, final_status='l1_saddle_ready')
+
+
+def _reverse_scan_step(state, backend):
+    """Use the ordinary ring-opening scan's maximum or slope-change guess."""
+    reaction, step = state['scission'], state['step']
+    if not reaction.scan or step == 0 or step > reaction.max_step:
+        return step
+    status = backend.check_qc(reaction.instance_name)
+    if status == 'running':
+        return None
+    if status in (0, 'error'):
+        # A missing ring-opening result cannot supply the geometry for the
+        # next step, even when an earlier step used the same job name.
+        return -1
+    error, energy = backend.get_qc_energy(reaction.instance_name)
+    if error:
+        return None if error == 1 else -1
+    if not np.isfinite(energy):
+        return -1
+    if energy == 0. and backend.qc == 'gauss' and not backend.use_sella:
+        # Earlier Gaussian workers saved zero as a normal energy after an error.
+        from kinbot.utils import gaussian_normal_termination
+        logfile = Path(reaction.instance_name + '.log')
+        if not logfile.is_file() or not gaussian_normal_termination(logfile):
+            return -1
+    if state['scan_recorded_step'] != step:
+        state['scan_energies'].append(float(energy))
+        state['scan_recorded_step'] = step
+        _record(state, scission_scan_energies=state['scan_energies'],
+                scission_scan_recorded_step=step)
+    if step == reaction.max_step:
+        return step
+    differences = np.diff(state['scan_energies'])
+    if len(differences) >= 2 and differences[-1] < 0 < differences[-2]:
+        step = reaction.max_step
+    elif len(differences) >= 3:
+        if any(value == 0 for value in differences[-2:]):
+            step = -1
+        elif 10. * differences[-3] / differences[-2] < differences[-2] / differences[-1]:
+            step = reaction.max_step
+    return step
 
 
 def advance_product_searches(species, par, qc):
@@ -288,11 +369,36 @@ def advance_product_searches(species, par, qc):
                 rows = list(backend.db.select(name=state['job']))
                 if rows and state['job'] == state['initial_job']:
                     write(state['result_file'].parent / 'optimized.xyz', rows[-1].toatoms())
-                if status != 'normal':
+                data = rows[-1].data if rows else {}
+                frequencies = np.asarray(data.get('frequencies', []))
+                failed_minimum_check = (
+                    hasattr(state['reaction'], 'cycloaddition') and status == 'error'
+                    and data.get('converged') is True and len(frequencies)
+                    and np.isfinite(frequencies).all() and np.any(frequencies < -50.))
+                if status != 'normal' and not failed_minimum_check:
                     raise ValueError('L1 product optimization failed.')
-                point = _minimum(state, species, backend, imagfreq_threshold=par.get('imagfreq_threshold', 50.))
+                try:
+                    if failed_minimum_check:
+                        raise ValueError('L1 optimization reached its force threshold '
+                                         'but the proposed cycloadduct has an imaginary frequency.')
+                    point = _minimum(state, species, backend, imagfreq_threshold=par.get('imagfreq_threshold', 50.))
+                    state['product_minimum_valid'] = True
+                except ValueError as exc:
+                    if (not hasattr(state['reaction'], 'cycloaddition')
+                            or state['job'] != state['initial_job']):
+                        raise
+                    # A short-lived cycloadduct can fragment during relaxation.
+                    # Its original ring still supplies an opening guess; only
+                    # the final saddle and IRC can establish a reaction.
+                    point = state['point']
+                    state['product_minimum_valid'] = False
+                    _record(state, product_optimization_error=str(exc),
+                            using_initial_ring_for_opening=True)
+                    logger.warning('%s: %s Trying a reverse saddle search from '
+                                   'the original ring geometry.', state['job'], exc)
                 state['minimum'] = point
-                write(state['result_file'].parent / 'minimum.xyz',
+                filename = 'minimum.xyz' if state['product_minimum_valid'] else 'ring_guess.xyz'
+                write(state['result_file'].parent / filename,
                       Atoms(point.atom, positions=point.geom))
             except ValueError as exc:
                 state['done'] = True
@@ -317,7 +423,8 @@ def advance_product_searches(species, par, qc):
                 selected = state['initial_job']
             state.update(job=selected, selected_product_job=selected)
             _record(state, selected_product_job=selected)
-        reverse_name = 'pi_scission_' + state['digest']
+        reverse_name = ('cyclo_scission_' if hasattr(state['reaction'], 'cycloaddition')
+                        else 'pi_scission_') + state['digest']
         if 'scission' not in state and state['step'] > 0:
             # A queued continuation reuses the same job name. Wait for its own
             # database row even when an earlier step already has a done stamp.
@@ -325,7 +432,7 @@ def advance_product_searches(species, par, qc):
             if saved:
                 backend.job_ids.setdefault(reverse_name, saved['job_id'])
                 backend._rows_at_submit.setdefault(reverse_name, saved['previous_rows'])
-        if ('scission' not in state
+        if ('scission' not in state and state.get('product_minimum_valid')
                 and backend.check_qc(reverse_name) == 0):
             duplicate = _duplicate_minimum(state, states, state['minimum'], par)
             if duplicate is not None:
@@ -335,8 +442,13 @@ def advance_product_searches(species, par, qc):
                 continue
         if 'scission' not in state:
             point = state['minimum']
-            state['scission'] = RAdditionMultipleBond(point, qc, par,
-                state['seed']['instance'], reverse_name)
+            if hasattr(state['reaction'], 'cycloaddition'):
+                from kinbot.reactions.reac_bimol_cycloaddition import reverse_reaction
+                state['scission'] = reverse_reaction(copy.copy(point), qc, par,
+                    state['seed'], reverse_name)
+            else:
+                state['scission'] = RAdditionMultipleBond(point, qc, par,
+                    state['seed']['instance'], reverse_name)
             state['scission'].search_from_product = True
             from kinbot.bimol_association import covered_product_keys, product_key
             if (product_key([point]) in covered_product_keys(species)
@@ -344,12 +456,29 @@ def advance_product_searches(species, par, qc):
                 state['done'] = True
                 _record(state, phase='association_covered')
                 continue
+            properties = (dict(product_energy_hartree=point.energy,
+                               product_zpe_hartree=point.zpe)
+                          if state.get('product_minimum_valid', True) else {})
             _record(state, phase='scission', product_job=state['job'],
-                product_identity=canonical_identity(point), product_energy_hartree=point.energy,
-                product_zpe_hartree=point.zpe)
+                product_minimum_valid=state.get('product_minimum_valid', True),
+                product_identity=canonical_identity(point), **properties)
         reaction = state['scission']
         previous_step = state['step']
-        state['step'] = reac_family.carry_out_reaction(reaction, previous_step, backend.qc_command, bimol=0)
+        scan_step = _reverse_scan_step(state, backend)
+        if scan_step is None:
+            continue
+        if scan_step == -1:
+            state['step'] = -1
+        elif reaction.scan and previous_step == reaction.max_step:
+            # When opening an epoxide the energy can still be rising at the
+            # last point. Release the constraints there and try the L1 saddle.
+            energies = state['scan_energies']
+            use_last = len(energies) == 1 or energies[-1] >= energies[-2]
+            state['step'] = reac_family.carry_out_reaction(
+                reaction, scan_step, backend.qc_command, use_last_scan_point=use_last)
+        else:
+            state['step'] = reac_family.carry_out_reaction(
+                reaction, scan_step, backend.qc_command, bimol=0)
         if state['step'] != previous_step:
             updates = {}
             job_id = getattr(backend, 'job_ids', {}).get(reverse_name)
@@ -397,6 +526,85 @@ def intended_addition_products(species, reaction):
                 previous['minimum'].energy + previous['minimum'].zpe):
             products[key] = state
     return products
+
+
+def select_cycloadduct_well(species, reaction, well, qc, par):
+    """Choose the L1 ring for subsequent well calculations after confirming its IRC."""
+    from kinbot.bimol_association import check_product
+    from kinbot.stereo_routing import _chemical_context, _row_species
+
+    expected = reaction.expected_cycloadduct.get('id')
+    if (not expected or not reaction.initial_reactant_connected
+            or not reaction.product_matches_expected or len(reaction.products) != 1
+            or canonical_identity(well).get('id') != expected):
+        return
+    target = routing_name(well) + '_well'
+    backend = qc.for_level('l1')
+    if qc.for_job(target) is not backend:
+        return
+
+    # On restart the conventional well can already hold a third conformer.
+    # Include the isolated product optimization as well as the mapped rings.
+    jobs = {routing_name(well) + '_product': well}
+    for state in species.bimol_product_searches:
+        if state.get('product_minimum_valid') and hasattr(state['reaction'], 'cycloaddition'):
+            jobs[state['job']] = state['minimum']
+    lowest = well.energy + well.zpe
+    winner = None
+    for job, point in jobs.items():
+        if (list(point.atom) != list(well.atom)
+                or not np.array_equal(point.bond01, well.bond01)
+                or qc.for_job(job) is not backend):
+            continue
+        row = next(backend.db.select(name=job, sort='-id', limit=1), None)
+        if (row is None or row.data.get('status') != 'normal'
+                or row.data.get('converged') is False
+                or row.data.get('energy') is None or row.data.get('zpe') is None
+                or row.data.get('frequencies') is None
+                or list(row.symbols) != list(well.atom)):
+            continue
+        ground = row.data['energy'] * constants.EVtoHARTREE + row.data['zpe']
+        if not ground < lowest or not np.isfinite(row.positions).all():
+            continue
+        reference = next(backend.db.select(name='stereochemistry/' + job,
+                                           sort='-id', limit=1), None)
+        candidate = _row_species(point, row, job, reference)
+        # Conformer rows may omit the isotope and formal charge labels stored
+        # with their parent ring. Keep every indexed quantity in that order.
+        for key in ('isotopes', 'formal_charges'):
+            if hasattr(point, key) and not hasattr(candidate, key):
+                setattr(candidate, key, list(getattr(point, key)))
+        if (list(candidate.atom) != list(well.atom)
+                or any(item['value'] != getattr(well, key)
+                       for key, data in candidate.calculation_state_evidence.items()
+                       for item in data['observations'])
+                or any(not np.array_equal(getattr(candidate, key, [0] * well.natom),
+                                          getattr(well, key, [0] * well.natom))
+                       for key in ('isotopes', 'formal_charges'))):
+            continue
+        try:
+            check_product(candidate, expected, par['imagfreq_threshold'])
+        except ValueError:
+            continue
+        if np.array_equal(candidate.bond01, well.bond01):
+            lowest, winner = ground, row
+    if winner is not None:
+        # Keep the original starting geometry for an ordinary conformer search
+        # so that a restart reads the same ring and torsion calculations.
+        well.cycloadduct_minimum_job = winner.name
+        if par['conformer_search']:
+            return
+        logger.info('%s: using L1 ring minimum %s for %s (lower by %.3f kcal/mol).',
+                    reaction.instance_name, winner.name, target,
+                    (well.energy + well.zpe - lowest) * constants.AUtoKCAL)
+        qc.publish_result(winner, target, chemical_context=_chemical_context(well))
+        load_calculation_record(well, backend, target)
+    elif not par['conformer_search']:
+        # A restart may already hold the selected ring under the usual well
+        # name. Its L2 optimization must still start from that L1 conformer.
+        row = next(backend.db.select(name=target, sort='-id', limit=1), None)
+        if row is not None and row.data.get('copied_from_job') in jobs:
+            well.cycloadduct_minimum_job = row.data['copied_from_job']
 
 
 def recover_addition_minimum(species, reaction, requested, par, qc):
@@ -516,7 +724,8 @@ def advance_addition_fallbacks(species, par, qc):
     if any(not state['done'] for state in states):
         return True
     for status, reaction in zip(species.reac_ts_done, species.reac_obj):
-        if not hasattr(reaction, 'product_search_result'):
+        if (not hasattr(reaction, 'product_search_result')
+                or hasattr(reaction, 'cycloaddition')):
             continue
         if status == -998 and hasattr(reaction, 'final_representative'):
             index = species.reac_name.index(reaction.final_representative)

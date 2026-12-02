@@ -1,10 +1,35 @@
 # Unreleased
 
-Radical addition uses the ordinary `conformer_search` option for reverse
-beta scission. With it off, one structure per product configuration starts
-the search. With it on, the single L1 structure selected by KinBot for each
-product configuration starts its reverse search.
-The separate `bimol_adduct_conformers` setting has been removed.
+Bimolecular cycloadditions enumerate mapped cyclic products and use L1
+reverse-reaction searches. Diels–Alder enumeration includes heteroatoms and
+alkyne dienophiles; reverse four- and three-membered-ring searches reuse the
+existing reaction classes. New five-membered-ring searches cover gas-phase
+1,3-dipoles, including ozone and carbonyl oxides, and cheletropic SO2
+addition. Reacting faces, regioisomers and distinct product configurations
+are enumerated without a separate product-geometry limit; the
+`bimol_adduct_conformers` input option has been removed. When
+`conformer_search` is off, one geometry per product configuration proceeds
+to L1 optimization and reverse search. When it is on, the existing ring and
+torsional conformer searches also run on each product. Each mapped reverse
+reaction starts from the single L1 structure selected by KinBot's ordinary
+conformer search, which can retain the original optimized product.
+This also applies to reverse beta scission for radical pi-bond additions.
+Reverse searches start from the optimized product coordinates.
+Equivalent minima use one reverse search for
+the same bond cut, while different product configurations remain distinct.
+If a bimolecular reverse scan reaches its last point without selecting a
+saddle guess, KinBot releases the constraints and tries one L1 saddle
+optimization. KinBot uses the last geometry when the final energy rises or
+stays level and the preceding geometry when it falls.
+The final IRC assigns the actual connection. Once the IRC confirms the
+expected ring, KinBot compares its L1 energy plus ZPE with the minima
+already optimized for that product configuration. The selected ring
+supplies its geometry and vibrations together. With conformer sampling on,
+the prepared ring participates in the ordinary conformer comparison.
+For addition from achiral reactants to two enantiomers with a single
+TS conformer per pathway, MESS uses the lower valid entrance saddle and
+its reflection. Unexpected reactions remain in the network. No PST
+fallback is applied to these cycloaddition families.
 
 Before using an optimized addition product for reverse beta scission,
 KinBot checks its bonds, specified stereochemistry, and number of
@@ -28,6 +53,13 @@ small, reproducible coordinate displacements before optimization to avoid
 remaining at unstable planar or linear structures. This includes the separate
 minimum optimization after an IRC; the IRC itself, frequency checks and
 ordinary unimolecular calculations are unchanged.
+
+When a completed calculation record identifies changed connectivity or a
+failed minimum-frequency check, the proposed cycloadduct's original cyclic
+geometry can still start the constrained reverse search. The output
+distinguishes that guess from an optimized minimum. A worker error without
+those diagnostics stops that product attempt. The saddle and its IRC must
+pass the ordinary checks before the reaction is exported.
 
 Bimolecular reverse scans retain their assigned L1 method instead of the
 older unimolecular scan-method override. Bimolecular summaries and PES plots

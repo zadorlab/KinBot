@@ -399,14 +399,22 @@ class Optimize:
                                     self.species.conformer_zeroenergy = [self.species.energy + self.qc.get_qc_zpe(f"{self.species.name}_high", wait=0)[1]]
                                 else:
                                     name = routing_name(self.species)
-                                    self.qc.qc_opt(self.species, self.species.geom, high_level=1)
+                                    if getattr(self.species, 'cycloadduct_minimum_job', None):
+                                        job = self._cycloadduct_l2_job(self.species.geom)
+                                        self._ring_l2_jobs = {-1: job}
+                                        self.qc.qc_opt(self.species, self.species.geom, high_level=1,
+                                                       ext=job[len(name):])
+                                    else:
+                                        self.qc.qc_opt(self.species, self.species.geom, high_level=1)
                                 if self.par['multi_conf_tst']:
                                     for ci, conindx in enumerate(self.species.conformer_index):
-                                        self.qc.qc_opt(self.species, 
-                                                       self.species.conformer_geom[ci], 
-                                                       high_level=1,
-                                                       ext=f'_{str(conindx).zfill(4)}_high',
-                                                       )
+                                        geom = self.species.conformer_geom[ci]
+                                        ext = f'_{str(conindx).zfill(4)}_high'
+                                        if hasattr(self, '_ring_l2_jobs'):
+                                            job = self._cycloadduct_l2_job(geom, conf=conindx)
+                                            self._ring_l2_jobs[conindx] = job
+                                            ext = job[len(name):]
+                                        self.qc.qc_opt(self.species, geom, high_level=1, ext=ext)
                                 if self.par['calc_aie']:
                                      for ci, conindx in enumerate(self.species.conformer_index):
                                         self.qc.qc_aie(self.species, 
@@ -419,7 +427,7 @@ class Optimize:
                         if self.shigh == 0:
                             # high level calculation is running
                             # check if finished
-                            job = getattr(self, '_hir_refinement_job', None) or self.log_name(1)
+                            job = getattr(self, '_hir_refinement_job', None) or self._l2_job()
                             status = self._refinement_status(job)
                             if status == 'error':
                                 # found an error
@@ -435,11 +443,12 @@ class Optimize:
                                     # log_name would resolve it to the parent.
                                     stati[ci] = 1
                                     continue
-                                status = self._refinement_status(self.log_name(1, conf=conindx))
+                                job = self._l2_job(conindx)
+                                status = self._refinement_status(job)
                                 if status == 'error':
                                     stati[ci] = 1
                                     update_member(self.species, conindx, accepted=False,
-                                                  source_job=self.log_name(1, conf=conindx))
+                                                  source_job=job)
                                     self.species.conformer_index[ci] = -999
                                 elif status == 'normal':
                                     stati[ci] = 1
@@ -667,6 +676,33 @@ class Optimize:
         return 0
 
 
+    def _l2_job(self, conf=-1):
+        return getattr(self, '_ring_l2_jobs', {}).get(conf, self.log_name(1, conf=conf))
+
+    def _cycloadduct_l2_job(self, geom, conf=-1):
+        """Reuse L2 only if it was started from the selected L1 ring."""
+        from kinbot.molecular_symmetry import proper_rmsd
+        from itertools import count
+        ordinary = self.log_name(1, conf=conf)
+        if self.restart:
+            return ordinary
+        db = self.qc.db
+        shift = geometry.perturb_geometry(np.zeros_like(geom))
+        for index in count():
+            job = ordinary if index == 0 else f'{ordinary[:-5]}_ring_{index}_high'
+            row = next(db.select(name=job, sort='-id', limit=1), None)
+            # A finished optimization can be copied onto the usual well name.
+            # Compare the input that produced its current energy and frequencies.
+            source = row.data.get('copied_from_job', job) if row is not None else job
+            reference = next(db.select(name='stereochemistry/' + source, sort='-id', limit=1), None)
+            if reference is None and row is None:
+                return job
+            if reference is not None and list(reference.symbols) == list(self.species.atom):
+                # qc_opt perturbs its starting geometry in the laboratory frame.
+                # Removing that shift lets proper rotations preserve a match.
+                if proper_rmsd(reference.positions - shift, geom) < 1.e-6:
+                    return job
+
     def log_name(self, high, conf=-1, hir=0, r=None, s=None):
         """
         Provide base file names.
@@ -695,7 +731,8 @@ class Optimize:
         """
 
         # creating a species for the L2
-        job = self.log_name(1, conf=conf) if job is None else job
+        if job is None:
+            job = self._l2_job(conf)
         err, new_geom = self.qc.get_qc_geom(job, self.species.natom, wait=self.wait)
         dummy = StationaryPoint('dummy',
                                 self.species.charge,

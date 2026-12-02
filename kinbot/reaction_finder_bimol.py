@@ -4,6 +4,7 @@ import logging
 
 from kinbot.reactions.reac_abstraction import Abstraction
 from kinbot.reactions.reac_bimol_addition import BimolecularAddition
+from kinbot.reactions.reac_bimol_cycloaddition import BimolecularCycloaddition
 from kinbot.species_routing import routing_name
 from kinbot.stereochemistry import (motif_identity, refine_equivalence_group, stereotopic_classes,
                                      stereotopic_site_signature)
@@ -45,6 +46,7 @@ class ReactionFinderBimol:
         self._stereotopic_cache = {}
         self._site_signature_cache = {}
         self._addition_sites = {}
+        self._cycloadditions = {}
 
     def _site_classes(self, species, atoms):
         key = (id(species), tuple(sorted(int(atom) for atom in atoms)))
@@ -91,6 +93,12 @@ class ReactionFinderBimol:
                             reaction_names[rn](
                                 natomB, atomB, bondB, radB, uniqB,
                                 natomA, atomA, bondA, radA, uniqA, natomA, 0)
+
+        from kinbot.bimol_cycloaddition import find_cycloadditions
+        for recipe in find_cycloadditions(self.species, self.par):
+            name, instance = recipe['family'], list(recipe['instance'])
+            self._cycloadditions[name, tuple(instance)] = recipe
+            self.reactions.setdefault(name, []).append(instance)
 
         for name in self.reactions:
             self.reaction_matrix(self.reactions[name], name) 
@@ -269,12 +277,22 @@ class ReactionFinderBimol:
                         + '_'.join(str(atom + 1) for atom in instance))
                 if face is not None:
                     name += f'_face{face}'
-                reaction = classes[reac_id](self.species, self.qc, self.par, instance, name)
+                recipe = self._cycloadditions.get((reac_id, tuple(instance)))
+                cls = BimolecularCycloaddition if recipe is not None else classes[reac_id]
+                reaction = cls(self.species, self.qc, self.par, instance, name)
+                if recipe is not None:
+                    reaction.cycloaddition = recipe
+                    reaction.family_name = reac_id
                 if face is not None:
                     reaction.addition_face = face
-                for key, value in self.site_metadata.get(
-                        tuple(instance), {}).items():
+                metadata = (recipe.get('metadata', {}) if recipe is not None else
+                            self.site_metadata.get(tuple(instance), {}))
+                for key, value in metadata.items():
                     setattr(reaction, key, value)
+                if recipe is not None and not hasattr(reaction, 'site_degeneracy'):
+                    # Ring atoms cannot exchange independently. The existing
+                    # rotational/optical treatment counts the represented route.
+                    reaction.site_degeneracy = 1
                 self.species.reac_type.append(reac_id)
                 self.species.reac_inst.append(instance)
                 self.species.reac_step.append(0)

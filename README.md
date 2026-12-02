@@ -151,10 +151,25 @@ Use `pes input.json` to continue reaction searches from associated molecules.
 The initial worker keeps both reactants; each optimized adduct receives an
 ordinary molecular search with the same theory profiles.
 
-With `conformer_search: 0`, one geometry per distinct addition product starts
-the L1 optimization and reverse beta scission. With `conformer_search: 1`,
-KinBot samples the product conformers and starts each mapped reverse search
-from the one L1 structure selected by KinBot's ordinary conformer search.
+For cycloadditions, select `Diels_alder_addition`, `r32_cycloaddition`,
+`r22_cycloaddition`, `r12_cycloaddition`, or `cheletropic_addition` in
+`bimol_families`. KinBot builds cyclic products, samples distinct reacting
+faces and orientations, and searches their reverse reactions at L1.
+These families include Diels–Alder addition to alkenes or alkynes,
+1,3-dipolar addition, four- and three-membered-ring formation, and
+cheletropic SO2 addition. With `conformer_search: 0`, one geometry per
+distinct product configuration starts its L1 optimization and reverse search.
+With `conformer_search: 1`, KinBot also searches the product's ring and
+torsional conformers. Each mapped reverse reaction starts from the one L1
+structure selected by KinBot's ordinary conformer search. The same procedure
+applies to reverse beta-scission searches for radical pi-bond additions.
+Final IRC endpoints identify the actual reaction, including an
+unexpected product. Failed cycloaddition searches do not receive PST rates.
+The inputs in `examples/bimol_cycloaddition` search for stationary points.
+Choose theory profiles and execution settings for your system. To also
+calculate rates, set `me` and `run_me` to 1 and supply the Lennard-Jones
+collision diameter `sigma` (Å) and well depth `epsilon` (K by default)
+for the reacting complex.
 
 ### Product complexes in MESS
 

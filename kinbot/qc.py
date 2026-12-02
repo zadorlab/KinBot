@@ -1411,8 +1411,8 @@ class QuantumChemistry:
     def _bimolecular_worker(self, job):
         """Include product-first workers in bimolecular path and failure handling."""
         return bool(self.par.get('bimol') and (
-            job.startswith(('bimol/', 'product_spin/', 'pi_scission_'))
-            or '_pi_adduct_' in job))
+            job.startswith(('bimol/', 'product_spin/', 'pi_scission_', 'cyclo_scission_'))
+            or '_pi_adduct_' in job or '_cyclo_adduct_' in job))
 
     def submit_qc(self, job, nproc, singlejob=1, jobtype=None):
         '''Submit a job to the queue, unless the job:

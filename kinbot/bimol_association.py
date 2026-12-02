@@ -51,6 +51,23 @@ def _product_endpoint(species, geom):
     point.characterize()
     charges = getattr(point, 'formal_charges', [])
     if any(charges):
+        source = np.zeros_like(point.bond01)
+        size = species.fragA.natom
+        source[:size, :size], source[size:, size:] = species.fragA.bond01, species.fragB.bond01
+        if any(np.any(point.bond01[index] != source[index])
+               for index, charge in enumerate(charges) if charge):
+            # A dipole can consume its charge-separated bond description on
+            # ring closure. Reuse the mapped cycloaddition charges instead of
+            # attaching the reactants' O(+)/O(-) labels to a neutral ozonide.
+            from kinbot.bimol_cycloaddition import find_cycloadditions
+            assignments = {tuple(alternative['product_formal_charges'])
+                for recipe in find_cycloadditions(species, dict(bimol=1, bimol_families=['all']))
+                for alternative in recipe['equivalent_bond_changes']
+                if np.array_equal(point.bond01, np.asarray(alternative['product_bond']) > 0)}
+            if len(assignments) > 1:
+                raise ValueError('The changed endpoint has ambiguous mapped formal-charge assignments.')
+            if assignments:
+                point.formal_charges = list(next(iter(assignments)))
         from rdkit import Chem
         from kinbot.stereo_identity import _molecules
         valid = False

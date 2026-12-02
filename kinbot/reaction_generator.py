@@ -853,6 +853,9 @@ class ReactionGenerator:
                                                 reorder_coord(mol_A=obj.products[fri],
                                                               mol_B=frag)
                                             obj.products[fri].geom = frag.geom
+                                            if self.par['bimol'] and hasattr(obj, 'expected_cycloadduct'):
+                                                from kinbot.bimol_scission import select_cycloadduct_well
+                                                select_cycloadduct_well(self.species, obj, fr, self.qc, self.par)
 
                         if ndone == len(obj.products) and self.species.reac_ts_done[index] != -999:  # all currently recognized fragments are done
                             # delete invalid ones

@@ -10,7 +10,7 @@ from kinbot.utils import get_unique_list_of_lists, plain_symbols, plain_geometry
 
 logger = logging.getLogger('KinBot')
 
-def carry_out_reaction(rxn, step, command, bimol=0):
+def carry_out_reaction(rxn, step, command, bimol=0, *, use_last_scan_point=False):
     """
     Verify what has been done and what needs to be done
     skip: boolean which tells to skip the first 12 steps in case of an instance 
@@ -79,8 +79,11 @@ def carry_out_reaction(rxn, step, command, bimol=0):
         geom = rxn.species.geom
 
     elif step == rxn.max_step and rxn.scan:
-        err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom,
-                                       allow_error=1, previous=1)
+        err, geom = qc.get_qc_geom(
+            rxn.instance_name, rxn.species.natom,
+            allow_error=not use_last_scan_point, previous=not use_last_scan_point)
+        if use_last_scan_point and err:
+            return step if err == 1 else -1
     else:
         err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom, allow_error=1)
 
@@ -92,7 +95,8 @@ def carry_out_reaction(rxn, step, command, bimol=0):
         code = 'gaussian'
         Code = 'Gaussian'
         kwargs['addsec'] = ''
-        if (not bimol or step == 0) and not qc.use_sella:
+        final_reverse_scan = search_options and rxn.scan and step == rxn.max_step
+        if (not bimol or step == 0) and not qc.use_sella and not final_reverse_scan:
             # here addsec contains the constraints
             for fixi in fix:
                 kwargs['addsec'] += f"{' '.join(str(f) for f in fixi)} F\n"

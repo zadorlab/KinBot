@@ -87,6 +87,11 @@ class IRC:
             if hasattr(self.rxn.species, 'isotopes'):
                 temp.isotopes = list(self.rxn.species.isotopes)
             temp.characterize()
+            if self.par['bimol'] and hasattr(self.rxn, 'cycloaddition'):
+                # Dipole charges can change during ring closure. Copy the
+                # labels for the identified side, not the TS charge pattern.
+                self.rxn.label_endpoint(temp)
+
             st_pts[i] = temp
             if self.par['bimol']:
                 from kinbot.bimol import _expected_graphs, matches_expected_product
@@ -134,6 +139,14 @@ class IRC:
             left = ini_well_hit if connected else min(
                 range(2), key=lambda i: (identities[i]['id'], tuple(st_pts[i].bond01.ravel())))
             right = 1 - left
+            target = getattr(self.rxn, 'expected_cycloadduct', None)
+            if connected and product_matches_expected and target is not None:
+                # Opening an endo ring can reach its exo diastereomer. Keep
+                # that pathway under the configuration its IRC actually found.
+                reflected = (self.par.get('optical_population') == 'racemic'
+                             and identities[left]['id'] != reference_identity['id'])
+                key = 'mirror_id' if reflected else 'id'
+                product_matches_expected = identities[right]['id'] == target.get(key)
             if not connected:
                 product_matches_expected = False
                 logger.info('Retaining %s between its observed IRC endpoints; '

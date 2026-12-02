@@ -57,13 +57,14 @@ def _atomic_text(path, value):
 def _graph(species):
     """Build a graph using KinBot's characterized chemical information."""
     graph = nx.Graph()
+    isotopes = getattr(species, 'isotopes', [0] * species.natom)
     for index, element in enumerate(species.atom):
         radicals = tuple(sorted(
             int(radical_pattern[index])
             for radical_pattern in getattr(species, 'rads', [])
         ))
         graph.add_node(
-            index, element=str(element),
+            index, element=str(element), isotope=int(isotopes[index]),
             atomid=int(species.atomid[index]), radicals=radicals)
     for first in range(species.natom):
         for second in range(first):
@@ -94,6 +95,7 @@ def symmetry_rmsd(first, second, first_geom=None, second_geom=None,
         _graph(first), _graph(second),
         node_match=lambda a, b: (
             a['element'] == b['element']
+            and a['isotope'] == b['isotope']
             and a['atomid'] == b['atomid']
             and a['radicals'] == b['radicals']),
         edge_match=lambda a, b: a['orders'] == b['orders'])

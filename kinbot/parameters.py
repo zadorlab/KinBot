@@ -77,7 +77,11 @@ class Parameters:
             # and resume remaining poses if refinement fails or finds another product.
             # Set sequential=False to explore all poses before L1 selection.
             'bimol_search_kwargs': {},
-            # Pi additions start from optimized adducts and use ordinary beta scission.
+            # Barrierless approaches start at the specified closest interfragment distance.
+            'bimol_barrierless_kwargs': {},
+            # Divide capture among distinct products, independently of how many poses reach each.
+            'bimol_barrierless_branching': 'equal',
+            # Select reverse beta scission or a forward force search for radical addition.
             'bimol_addition_search': 'scission',
             # Structural clustering thresholds for bimolecular networks
             'bimol_basin_rmsd': 0.15,
@@ -562,8 +566,12 @@ class Parameters:
             if self.par['bimol_addition_search'] not in {'scission', 'force'}:
                 err = 'bimol_addition_search must be scission or force.'
             from kinbot.bimol import validate_search_kwargs
+            from kinbot.bimol_association import settings as barrierless_settings
             try:
                 validate_search_kwargs(self.par['bimol_search_kwargs'])
+                barrierless_settings(self.par['bimol_barrierless_kwargs'])
+                if self.par['bimol_barrierless_branching'] != 'equal':
+                    raise ValueError('bimol_barrierless_branching must be equal.')
             except (TypeError, ValueError) as exc:
                 err = str(exc)
 
@@ -691,6 +699,8 @@ class Parameters:
             msg = 'Input file {} does not exist'.format(self.input_file)
             raise IOError(msg)
         aliases = {
+            'bimol_association_kwargs': 'bimol_barrierless_kwargs',
+            'bimol_association_branching': 'bimol_barrierless_branching',
             'semi_emp_conformer_search': 'l0_conformer_search',
             'semi_emp_method': 'l0_method',
             'L0_conformer_search': 'l0_conformer_search',

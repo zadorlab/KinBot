@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+import pytest
 from ase.build import molecule
 
 from kinbot import bimol
@@ -40,6 +41,26 @@ def prepared_cluster(tmp_path, monkeypatch):
             (directory / str(i) / 'metadata.json').write_text(json.dumps({'id': str(i)}))
     return NS(reac_obj=reactions, reac_ts_done=[6, 6]), {
         'multi_conf_tst': 0, 'bimol_energy_tolerance': .25, 'bimol_ts_rmsd': .1}
+
+
+@pytest.mark.parametrize('coverage', [dict(association_covered=('known product',)),
+                                    dict(bimol_final_status='covered_by_association')])
+def test_covered_site_does_not_block_another_selected_saddles_irc(tmp_path, monkeypatch, coverage):
+    species, par = prepared_cluster(tmp_path, monkeypatch)
+    parent = NS(bimol_search=True, instance_name='covered_site', **coverage)
+    species.reac_obj.insert(0, parent)
+    species.reac_ts_done.insert(0, -998)
+    assert bimol.release_final_ts_clusters(species, par)
+    assert species.reac_ts_done == [-998, 7, 8]
+    assert species.reac_obj[1].final_irc_attempted
+
+
+def test_a_promoted_saddle_is_preserved_even_when_its_target_is_covered(tmp_path, monkeypatch):
+    species, par = prepared_cluster(tmp_path, monkeypatch)
+    species.reac_obj[0].association_covered = ('known product',)
+    assert hasattr(species.reac_obj[0], 'search_parent')
+    assert bimol.release_final_ts_clusters(species, par)
+    assert species.reac_ts_done == [7, 8]
 
 
 def test_cluster_updates_source_results_and_skips_unchanged_polls(tmp_path, monkeypatch):

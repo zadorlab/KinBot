@@ -82,8 +82,8 @@ class Parameters:
             'bimol_barrierless_kwargs': {},
             # Divide capture among distinct products, independently of how many poses reach each.
             'bimol_barrierless_branching': 'equal',
-            # Select reverse beta scission or a forward force search for radical addition.
-            'bimol_addition_search': 'scission',
+            # Pi additions try beta scission, then forces, then assumed PST.
+            'bimol_addition_search': 'auto',
             # Structural clustering thresholds for bimolecular networks
             'bimol_basin_rmsd': 0.15,
             'bimol_ts_rmsd': 0.10,
@@ -564,8 +564,8 @@ class Parameters:
                 for name, value in assumptions.items()):
             raise ValueError('optical_factor_assumptions requires exact state names with multiplier 1 or 2 and a one-line reason')
         if self.par['bimol']:
-            if self.par['bimol_addition_search'] not in {'scission', 'force'}:
-                err = 'bimol_addition_search must be scission or force.'
+            if self.par['bimol_addition_search'] not in {'auto', 'scission', 'force'}:
+                err = 'bimol_addition_search must be auto, scission or force.'
             from kinbot.bimol import validate_search_kwargs
             from kinbot.bimol_association import settings as barrierless_settings
             try:

@@ -226,6 +226,55 @@ def test_automatic_retry_reads_the_completed_worker_with_exhaustive_input(tmp_pa
     assert species.bimol_pose_searches[0]['outcome'] == 'pose budget exhausted'
 
 
+@pytest.mark.parametrize('sequential', [True, False])
+def test_reverse_search_fallback_runs_the_requested_worker(tmp_path, monkeypatch, sequential):
+    from kinbot.bimol_scission import advance_addition_fallbacks
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bimol.time, 'sleep', lambda _: None)
+    species, par, qc, submissions = completed_search_writer(tmp_path, sequential=sequential)
+    parent = species.reac_obj[0]
+    parent.product_search_template = True
+    qc.for_level = lambda _: qc
+    # Return an L0 saddle for all-poses mode so the actual controller must
+    # preserve the parent indices, initialize the product search and wait for L1.
+    if not sequential:
+        original_write = qc._write_bimol_job
+
+        def write(job, template, values, point):
+            original_write(job, template, values, point)
+            candidate = dict(directory='one/candidate', geometry=point.geom.tolist(),
+                             result=dict(energy=-10.))
+            qc.db.write(Atoms(point.atom, positions=point.geom), name=job,
+                data=dict(status='normal', search=dict(candidates=[candidate],
+                    sampling_complete=True, calculation_failed=False)))
+            return job
+
+        qc._write_bimol_job = write
+
+        def validate(reaction, entry):
+            qc.db.write(Atoms(species.atom, positions=species.geom),
+                name=bimol.validation_job(entry['validation_directory']),
+                data=dict(status='normal', validation=dict(valid=True,
+                    initial_reactant_connected=False, endpoints=[])))
+
+        qc.qc_bimol_irc = validate
+    originals = list(species.reac_obj)
+    assert advance_addition_fallbacks(species, par, qc)
+    if sequential:
+        bimol.advance_pose_searches(species, par, qc)
+    job, values = submissions[0]
+    assert job == bimol.search_job(parent.instance_name, sequential=sequential)
+    assert values['search_kwargs']['sequential'] is sequential
+    if not sequential:
+        assert values['pose_directory'].endswith('/all_poses')
+        assert species.reac_obj[:len(originals)] == originals
+        variant = species.reac_obj[-1]
+        assert variant.search_parent == parent.instance_name
+        assert (variant.prod_done, variant.valid_prod) == (0, [])
+        assert advance_addition_fallbacks(species, par, qc)
+        assert not getattr(species, 'bimol_associations', [])
+
+
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])
 @pytest.mark.parametrize('arrives', [True, False])
 def test_irc_waits_for_its_product_geometry(tmp_path, monkeypatch, queue, arrives):

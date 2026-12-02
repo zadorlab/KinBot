@@ -132,6 +132,10 @@ Use `examples/bimol_addition/ethene_oh.json` and supply your theory profiles
 and machine settings. Select `bimol_families: ["R_Addition_MultipleBond"]`
 for radical addition to double or triple bonds. Equivalent attachments are
 grouped; both attack faces and distinct product configurations are retained.
+The default `bimol_addition_search: "auto"` tries reverse beta scission, then
+forward forces, then warns before assigning PST to a stable intended product
+whose entrance saddle was not found. Use `"scission"` or `"force"` to select
+only that search.
 Add `"barrierless"` to that family list to try unforced approaches from
 separated reactants before searching for saddles. KinBot submits one
 optimization per distinct orientation. `queue_job_limit` limits submissions

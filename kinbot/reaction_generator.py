@@ -1280,8 +1280,11 @@ class ReactionGenerator:
                 from kinbot.bimol import release_final_ts_clusters, advance_pose_searches
                 release_final_ts_clusters(self.species, self.par)
                 pending_pose_search = advance_pose_searches(self.species, self.par, self.qc)
-                from kinbot.bimol_scission import advance_product_searches
+                from kinbot.bimol_scission import (advance_product_searches,
+                                                  advance_addition_fallbacks)
                 pending_pose_search = (advance_product_searches(
+                    self.species, self.par, self.qc) or pending_pose_search)
+                pending_pose_search = (advance_addition_fallbacks(
                     self.species, self.par, self.qc) or pending_pose_search)
 
             alldone = 1

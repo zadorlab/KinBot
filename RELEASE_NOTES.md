@@ -15,6 +15,10 @@ explicit product complex keeps its own PST exit to separated fragments.
 
 Each KinBot and PES run starts its log with the KinBot and RDKit versions.
 
+With `multi_conf_tst: 1`, KinBot now handles an isolated atom such as H
+without looking for vibrational conformers. The atom has optical weight one
+and retains its electronic spin multiplicity.
+
 ## 1,1-H2 loss from singly charged cations
 
 KinBot can remove two H atoms bonded to the same carbon, optimize the two
@@ -297,6 +301,7 @@ reports missing force-field parameters or incomplete refinement; QC can still
 use the generated coordinates. Disconnected fragments are placed apart so
 the generated coordinates do not create false bonds between them. OpenBabel
 remains in use for other helpers.
+
 
 ## Stereochemistry and symmetry
 

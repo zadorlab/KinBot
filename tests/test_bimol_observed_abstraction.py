@@ -65,3 +65,63 @@ def _transferred_product(species, abstractor, hydrogen):
     return product
 
 
+def test_equivalent_methane_h_is_accepted_by_l0_and_final_irc(tmp_path, monkeypatch):
+    species = _reactants('C', '[OH]', 1, 2)
+    reaction, = _enumerate(species, tmp_path)
+    target = list(reaction.instance)
+    data = reaction.get_bimol_search_data()
+    alternative = next(choice for choice in data['equivalent_bond_changes']
+                       if choice['instance'] != target)
+    abstractor, hydrogen, donor = alternative['instance']
+    product = _transferred_product(species, abstractor, hydrogen)
+    assert donor == target[2] and hydrogen != target[1]
+    assert reaction.site_degeneracy == 4
+    assert not bimol.matches_expected_product(species, product.geom,
+        data['formed_bonds'], data['broken_bonds'])
+    assert bimol.matches_expected_product(species, product.geom,
+        data['formed_bonds'], data['broken_bonds'],
+        alternatives=data['equivalent_bond_changes'])
+
+    endpoints = [dict(state=state, converged=True, geometry_angstrom=point.geom.tolist())
+                 for state, point in (('reactant', species), ('unexpected', product))]
+    monkeypatch.setattr(bimol, '_irc_endpoints', lambda *args: copy.deepcopy(endpoints))
+    checked = bimol.validate_candidate(species, species.geom,
+        data['formed_bonds'], data['broken_bonds'], None, tmp_path / 'l0',
+        search_kwargs={'equivalent_bond_changes': data['equivalent_bond_changes']})
+    assert checked['valid'] and checked['product_matches_expected']
+
+    reaction.qc = NS(for_level=lambda level: reaction.qc,
+        get_qc_geom=lambda name, *args, **kwargs: (
+            0, species.geom if '_IRC_F_' in name else product.geom))
+    result = IRC(reaction, {'bimol': 1}).irc2stationary_pt()
+    assert isinstance(result, BimolecularIRCResult)
+    assert result.product_matches_expected
+    reaction.irc_reactant, reaction.irc_prod = result.reactant, result.product
+    reaction.ts = copy.deepcopy(species)
+    bimol.update_ts_topology_from_irc(reaction)
+    assert reaction.instance == target
+    assert reaction.observed_site['instance'] == [abstractor, hydrogen, donor]
+    assert reaction.observed_site['site_degeneracy'] == 4
+
+
+def test_other_enumerated_transfer_uses_its_own_site_counting(tmp_path):
+    species = _reactants('CCO', '[H]', 1, 2)
+    reactions = _enumerate(species, tmp_path)
+    reaction = next(r for r in reactions if r.instance[2] == 0)
+    other = next(r for r in reactions if species.atom[r.instance[2]] == 'O')
+    target = list(reaction.instance)
+    original_class = copy.deepcopy((reaction.stereopath_id, reaction.site_degeneracy,
+                                   reaction.site_members, reaction.site_relations))
+    assert reaction.site_degeneracy == 3 and other.site_degeneracy == 1
+    abstractor, hydrogen, donor = other.instance
+    reaction.irc_reactant = species
+    reaction.irc_prod = _transferred_product(species, abstractor, hydrogen)
+    reaction.ts = copy.deepcopy(species)
+    bimol.update_ts_topology_from_irc(reaction)
+    assert reaction.instance == target
+    assert (reaction.stereopath_id, reaction.site_degeneracy,
+            reaction.site_members, reaction.site_relations) == original_class
+    assert reaction.observed_site['instance'] == [abstractor, hydrogen, donor]
+    assert reaction.observed_site['site_degeneracy'] == other.site_degeneracy
+    assert reaction.observed_site['stereopath_id'] == other.stereopath_id
+    assert reaction.observed_site['site_members'] == other.site_members

@@ -1,18 +1,24 @@
 """Exercise queued worker paths and completed endpoint records without QC jobs."""
-
 import json
 import os
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import Mock
+
 import numpy as np
 import pytest
+from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 from ase.db import connect
+
 from kinbot import kb_path, reader_qchem, utils
 from kinbot.ase_modules.calculators import qchem
+from kinbot.bimol import load_selected_species_properties
 from kinbot.parameters import Parameters
 from kinbot.qc import QuantumChemistry
+from kinbot.reaction_generator import ReactionGenerator
+from kinbot.stationary_pt import StationaryPoint
 
 
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])
@@ -50,6 +56,46 @@ def test_orca_nested_worker_starts_from_calculation_directory(
     subprocess.run(['sh', str(script.resolve())], cwd=scratch,
                    env=dict(os.environ, PBS_O_WORKDIR=str(root)), check=True)
     assert Path('worker-cwd').read_text() == str(root)
+
+
+@pytest.mark.parametrize('converged', [None, False, True])
+def test_l1_fairchem_complex_classification_checks_saved_convergence(
+        tmp_path, monkeypatch, converged):
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text(json.dumps(dict(barrier_threshold=50.,
+        high_level=0, rotor_scan=0, conformer_search=0, L3_calc=0,
+        l1_profile=dict(calculator='fairchem', model_path='test-model'))))
+    par = Parameters('input.json', show_warnings=False).par
+    par['bimol'] = 1
+    qc = QuantumChemistry(par)
+    monkeypatch.setattr(QuantumChemistry, 'submit_qc',
+                        Mock(side_effect=AssertionError('No additional jobs expected')))
+    endpoints = []
+    for direction in ('F', 'R'):
+        point = StationaryPoint('ts_IRC_' + direction + '_prod', 0, 1,
+            atom=['H', 'H'], geom=np.array([[0., 0., 0.], [.74, 0., 0.]]))
+        point.characterize()
+        data = dict(status='normal', energy=-28., zpe=.01, frequencies=[4400.])
+        if converged is not None:
+            data['endpoint_converged'] = converged
+        qc.db.write(Atoms(point.atom, positions=point.geom), name=point.name, data=data)
+        Path(point.name + '_sella.log').write_text('done\n')
+        endpoints.append(point)
+    fragment = SimpleNamespace(energy=-.5, zpe=0.)
+    reaction = SimpleNamespace(instance_name='abstraction',
+        irc_reactant=endpoints[0], irc_prod=endpoints[1],
+        prod_opt=[SimpleNamespace(species=fragment)] * 2)
+    generator = ReactionGenerator(SimpleNamespace(fragA=fragment, fragB=fragment),
+                                  par, qc, 'input.json')
+    generator._classify_bimol_complexes(reaction)
+    assert reaction.do_vdW is (converged is True)
+    assert reaction.do_reac_vdW is (converged is True)
+    if converged:
+        for opt in (reaction.irc_prod_opt, reaction.irc_reactant_opt):
+            load_selected_species_properties(opt, qc)
+    generator._finalize_bimol_complexes(reaction)
+    assert reaction.do_vdW is (converged is True)
+    assert reaction.do_reac_vdW is (converged is True)
 
 
 @pytest.mark.parametrize('bimol', [False, True])
@@ -150,3 +196,35 @@ def test_qchem_irc_startup_failure_cannot_publish_previous_geometry(tmp_path, mo
     assert db.count(name='irc_R_prod') == 0
     assert stages[-1] == ('freq' if failed == 'freq' else 'rpath')
     assert Path('irc_R.out').read_text().endswith('done\n')
+
+
+@pytest.mark.parametrize('queue', ['slurm', 'pbs'])
+@pytest.mark.parametrize('profiled', [True, False])
+def test_resubmitted_irc_waits_for_new_minimum_after_restart(tmp_path, monkeypatch, queue, profiled):
+    monkeypatch.chdir(tmp_path)
+    settings = dict(barrier_threshold=50., queuing=queue, queue_job_limit=0, qc='gauss')
+    if profiled:
+        settings['l1_profile'] = dict(calculator='gaussian', method='HF', basis='sto-3g')
+    Path('input.json').write_text(json.dumps(settings))
+    par = Parameters('input.json', show_warnings=False).par
+    par['bimol'] = 1
+    qc = QuantumChemistry(par)
+    job = 'pi_scission_example_IRC_R'
+    atoms = Atoms('OH', positions=[[0., 0., 0.], [.97, 0., 0.]])
+    for name in (job, job + '_prod'):
+        qc.db.write(atoms, name=name, data={'status': 'normal'})
+        Path(name + '.log').write_text('done\n')
+    def process(cmd, *args, **kwargs):
+        proc = Mock()
+        out = { 'sbatch': b'Submitted batch job 123\n', 'qsub': b'123.server\n' }
+        proc.communicate.return_value = (out.get(cmd[0], b''), b'')
+        return proc
+    monkeypatch.setattr('kinbot.qc.subprocess.Popen', process)
+    monkeypatch.setattr('kinbot.qc.subprocess.check_output', lambda *a, **kw: '')
+    qc.l1.submit_qc(job, 1, singlejob=0)
+    qc.db.write(atoms, name=job, data={'status': 'normal'})
+    resumed = QuantumChemistry(par)
+    assert resumed.check_qc(job) == 'running'
+    assert resumed.l1.job_ids[job] == '123'
+    resumed.db.write(atoms, name=job + '_prod', data={'status': 'normal'})
+    assert resumed.check_qc(job) == 'normal'

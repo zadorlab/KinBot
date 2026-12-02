@@ -429,6 +429,267 @@ def has_complete_irc_endpoint(qc, job, level):
             and len(data['frequencies']) > 0)
 
 
+def release_final_ts_clusters(species, par):
+    """Cluster selected L1 TSs, then release only representatives to IRC."""
+    from kinbot.bimol_network import geometry_signature, symmetry_rmsd, unique_observation_id
+
+    def record(reaction, **updates):
+        update_bimol_status(reaction, **updates)
+
+    def numerical_duplicate(member, representative):
+        return (abs(member.ts.energy + member.ts.zpe - representative.ts.energy - representative.ts.zpe)
+                * constants.AUtoKCAL <= par['bimol_energy_tolerance']
+                and symmetry_rmsd(member.ts, representative.ts,
+                    first_instance=member.instance, second_instance=representative.instance,
+                    allow_reflection=(getattr(member, 'allow_reflection', True)
+                                      and getattr(representative, 'allow_reflection', True))) <= par['bimol_ts_rmsd'])
+
+    def update_archive(members, representative):
+        state = (representative.instance_name, tuple(
+            (member.instance_name, int(species.reac_ts_done[index]))
+            for index, member in members))
+        if getattr(representative, '_final_archive_state', None) == state:
+            return
+        for _, member in members:
+            member.final_conformer_role = ('selected' if member is representative else
+                'duplicate' if numerical_duplicate(member, representative)
+                else 'archived conformer')
+        statuses = {member.instance_name: (index, member) for index, member in members}
+        for _, member in members:
+            for entry in getattr(member, 'final_conformer_archive', []):
+                index, observation = statuses[entry['observation']]
+                entry['role'] = observation.final_conformer_role
+                entry['final_irc_workflow_status'] = int(species.reac_ts_done[index])
+            record(member, final_conformer_archive=getattr(
+                member, 'final_conformer_archive', []),
+                final_conformer_role=member.final_conformer_role)
+        representative._final_archive_state = state
+
+    indices = [index for index, reaction in enumerate(species.reac_obj)
+               if getattr(reaction, 'bimol_search', False)
+               and not getattr(reaction, 'pose_search_template', False)]
+    if not indices:
+        return False
+    clustered = [index for index in indices if hasattr(
+        species.reac_obj[index], 'final_ts_cluster_id')]
+    if clustered:
+        clusters = {}
+        for index in clustered:
+            reaction = species.reac_obj[index]
+            clusters.setdefault(reaction.final_ts_cluster_id, []).append(
+                (index, reaction))
+        for cluster_id, members in clusters.items():
+            successful = [item for item in members
+                          if species.reac_ts_done[item[0]] in {2, 3, 4, 5, -1}]
+            waiting = [item for item in members
+                       if species.reac_ts_done[item[0]] == 8]
+            active = [item for item in members
+                      if species.reac_ts_done[item[0]] == 7]
+            if successful:
+                representative = min(
+                    successful, key=lambda item: item[1].final_ts_rank)[1]
+                for index, reaction in waiting:
+                    # A duplicate can already have validated endpoints from
+                    # an earlier run. Read them through the ordinary workflow
+                    # so its lower RC/PC remains a candidate for selection.
+                    # The geometry-specific names prevent reuse after a TS
+                    # change. Do not start work for uncalculated duplicates.
+                    job = final_irc_job_name(reaction)
+                    jobs = [f'{job}_IRC_{direction}{suffix}'
+                            for direction in ('F', 'R')
+                            for suffix in ('', '_prod')]
+                    qc = getattr(reaction, 'qc', None)
+                    completed = (qc is not None and all(
+                        qc.check_qc(name) == 'normal' for name in jobs))
+                    if completed and par.get('high_level'):
+                        # Poll first: FairChem's completed worker files are
+                        # copied into the result database by check_qc.
+                        completed = all(
+                            has_complete_irc_endpoint(qc, f'{job}_IRC_{direction}_prod', 'l2')
+                            or qc.check_qc(f'{job}_IRC_{direction}_prod_high') == 'normal'
+                            for direction in ('F', 'R'))
+                    if completed:
+                        reaction.final_irc_name = job
+                        reaction.final_irc_attempted = True
+                        species.reac_ts_done[index] = 7
+                        record(reaction, final_status='restoring_final_irc')
+                        logger.info('Reading completed IRC and endpoint calculations for %s.',
+                                    reaction.instance_name)
+                        continue
+                    species.reac_ts_done[index] = -998
+                    reaction.final_representative = (
+                        representative.instance_name)
+                    record(
+                        reaction, final_cluster_id=cluster_id,
+                        final_representative=representative.instance_name,
+                        final_status=('clustered_duplicate' if getattr(
+                            reaction, 'final_conformer_role', '') == 'duplicate'
+                            else 'archived_conformer'))
+                update_archive(members, representative)
+                continue
+            if active or not waiting:
+                continue
+            attempted = [reaction for index, reaction in members
+                         if species.reac_ts_done[index] == -999
+                         and getattr(reaction, 'final_irc_attempted', False)]
+            replacement = None
+            for item in sorted(waiting,
+                               key=lambda value: value[1].final_ts_rank):
+                reaction = item[1]
+                if all(same_stereopath(reaction, previous)
+                       and symmetry_rmsd(
+                        reaction.ts, previous.ts,
+                        first_instance=reaction.instance,
+                        second_instance=previous.instance,
+                        allow_reflection=(
+                            getattr(reaction, 'allow_reflection', True)
+                            and getattr(previous,
+                                        'allow_reflection', True))) > 1.e-5
+                       for previous in attempted):
+                    replacement = item
+                    break
+            if replacement is None:
+                for index, reaction in waiting:
+                    species.reac_ts_done[index] = -998
+                    record(
+                        reaction, final_cluster_id=cluster_id,
+                        final_status='untried_exact_duplicate')
+                continue
+            index, reaction = replacement
+            reaction.final_irc_name = final_irc_job_name(reaction)
+            reaction.final_irc_attempted = True
+            species.reac_ts_done[index] = 7
+            for _, member in members:
+                member.final_representative = reaction.instance_name
+            update_archive(members, reaction)
+            record(
+                reaction, final_cluster_id=cluster_id,
+                final_representative=reaction.instance_name,
+                final_status='retrying_final_irc')
+        # A failed representative can trigger another pose search. Its new
+        # selected TS must still reach IRC when other clusters already exist.
+        indices = [index for index in indices if index not in clustered]
+        if not indices:
+            return True
+
+    if any(species.reac_ts_done[index] not in {6, -999}
+           for index in indices):
+        return False
+    ready = [species.reac_obj[index] for index in indices
+             if species.reac_ts_done[index] == 6]
+    tolerance = par['bimol_energy_tolerance'] * constants.KCALtoHARTREE
+    groups = []
+    single_conformer = not par.get('multi_conf_tst', 0)
+    for reaction in sorted(ready, key=lambda item: (
+            item.ts.energy + item.ts.zpe, item.instance_name)):
+        match = None
+        for group in groups:
+            representative = group[0]
+            if reaction.family_name != representative.family_name:
+                continue
+            if not same_stereopath(reaction, representative):
+                continue
+            same_site = (tuple(reaction.instance)
+                         == tuple(representative.instance))
+            identity = _l0_endpoint_identities(reaction)
+            if identity is None or identity != _l0_endpoint_identities(representative):
+                # Unknown or incompatible configured endpoints need their own
+                # final validation. They are not yet independent rate channels.
+                continue
+            if single_conformer and same_site:
+                match = group
+                break
+            if abs((reaction.ts.energy + reaction.ts.zpe)
+                   - (representative.ts.energy + representative.ts.zpe)) \
+                    > tolerance:
+                continue
+            if symmetry_rmsd(
+                    reaction.ts, representative.ts,
+                    first_instance=reaction.instance,
+                    second_instance=representative.instance,
+                    allow_reflection=(
+                        getattr(reaction, 'allow_reflection', True)
+                        and getattr(representative,
+                                    'allow_reflection', True))) \
+                    <= par['bimol_ts_rmsd']:
+                match = group
+                break
+        if match is None:
+            groups.append([reaction])
+        else:
+            match.append(reaction)
+
+    used_ids = set()
+    for group in groups:
+        ranked = sorted(group, key=lambda item: (
+            item.ts.energy + item.ts.zpe, item.instance_name))
+        representative = ranked[0]
+        archive = []
+        for member in ranked:
+            duplicate = member is not representative and numerical_duplicate(member, representative)
+            member.final_conformer_role = ('selected' if member is representative else
+                                           'duplicate' if duplicate else 'archived conformer')
+            archive.append({
+                'observation': member.instance_name,
+                'role': member.final_conformer_role,
+                'geometry_angstrom': np.asarray(member.ts.geom).tolist(),
+                'atoms': list(map(str, member.ts.atom)),
+                'raw_frequencies_cm-1': list(map(float, getattr(member.ts, 'freq', []))),
+                'electronic_energy_hartree': float(member.ts.energy),
+                'zpe_hartree': float(member.ts.zpe),
+                'source_job': getattr(member.ts, 'source_job', None),
+                'conformer_inventory': [dict(record.as_dict(),
+                    observation_member_id=f'{member.instance_name}:{record.member_id}')
+                    for record in getattr(member.ts, 'conformer_inventory', ())],
+                'inventory_atom_mapping': 'same order as this observation atoms',
+                'optical_population_scope': getattr(member.ts, 'optical_counting_scope', None),
+                'contains_graph_cycle': bool(np.any(getattr(member.ts, 'cycle', []))),
+                'equilibration_established': None,
+                'independent_rate_contribution': False,
+            })
+        names = sorted(item.instance_name for item in group)
+        identity = '|'.join([
+            representative.family_name,
+            getattr(representative, 'stereopath_id', ''),
+            min(geometry_signature(item.ts) for item in group),
+            repr(_l0_endpoint_identities(representative)),
+            repr(sorted(tuple(map(int, item.instance)) for item in group)),
+            # This is a selection-observation ID, not a chemical channel ID.
+            # Coarse geometric hashes cannot distinguish every retained group.
+            repr(names),
+        ])
+        cluster_id = unique_observation_id(f'final_{hashlib.sha1(identity.encode()).hexdigest()[:10]}', used_ids)
+        instances = sorted({tuple(instance) for item in group
+                            for instance in getattr(
+                                item, 'search_instances', [item.instance])})
+        for rank, member in enumerate(ranked):
+            member.final_ts_cluster_id = cluster_id
+            member.final_ts_members = names
+            member.final_ts_rank = rank
+            member.final_representative = representative.instance_name
+            member.final_conformer_archive = archive
+            member.final_conformer_policy = ('MC-RRHO members; numerical duplicates removed'
+                if not single_conformer else 'lowest selected conformer; other geometries archived')
+            member.search_instances = [list(item) for item in instances]
+            member_index = species.reac_obj.index(member)
+            if member is representative:
+                member.final_irc_name = final_irc_job_name(member)
+                member.final_irc_attempted = True
+                species.reac_ts_done[member_index] = 7
+                final_status = 'awaiting_final_irc'
+            else:
+                species.reac_ts_done[member_index] = 8
+                final_status = 'final_irc_fallback'
+            record(
+                member, final_cluster_id=cluster_id,
+                final_representative=representative.instance_name,
+                final_ts_rank=rank, final_status=final_status,
+                final_conformer_role=member.final_conformer_role,
+                final_conformer_archive=archive,
+                final_conformer_policy=member.final_conformer_policy)
+    return True
+
+
 def unit_vector(vector):
     vector = np.asarray(vector, dtype=float)
     norm = np.linalg.norm(vector)
@@ -1396,3 +1657,405 @@ def _job_data(qc, job):
 
 _REACTION_FIELDS = ('reac_type', 'reac_inst', 'reac_step', 'reac_scan_energy',
                     'reac_ts_done', 'reac_ts_geom', 'reac_ts_freq', 'reac_name', 'reac_obj')
+
+
+def _initialize_pose_searches(species, par, qc=None):
+    """Keep one independent continuation for each enumerated reaction site."""
+    species.bimol_pose_searches = []
+    for index, reaction in enumerate(species.reac_obj):
+        if not getattr(reaction, 'bimol_search', False):
+            continue
+        _check_force_search_reactants(species, reaction.instance_name, qc)
+        values = {field: getattr(species, field)[index] for field in _REACTION_FIELDS}
+        species.bimol_pose_searches.append(dict(reaction=reaction, values=values,
+            attempt=0, cursor=None, active=None, done=False))
+        reaction.pose_search_template = True
+        species.reac_ts_done[index] = -998
+    if species.bimol_pose_searches:
+        logger.info('Bimolecular poses will be tried sequentially for each reaction site. '
+                    'One L0 IRC-validated TS starts each TS conformer search; '
+                    'remaining poses are kept for failed refinement or final IRC.')
+        if not par.get('conformer_search'):
+            logger.warning('Sequential poses with conformer_search=0 select one TS structure '
+                           'per pathway; other conformers and ring basins are not exhaustively sampled.')
+
+
+def _promote_pose(species, par, qc, state, candidate):
+    parent = state['reaction']
+    representative = dict(reaction=parent, candidate=candidate,
+        validation=candidate['validation'], validation_source=candidate['validation_source'])
+    export_unique_candidates(species, [[representative]], append=True)
+    export_validated_l0(species, [representative], append=True)
+    name = f'{parent.instance_name}_{representative["unique_id"]}'
+    variant = type(parent)(species, qc, par, parent.instance, name)
+    variant.guess_geom = np.asarray(candidate['geometry'])
+    variant.search_candidate = candidate
+    variant.initial_reactant_connected = candidate['validation'].get(
+        'initial_reactant_connected', any(p.get('state') == 'reactant'
+                                          for p in candidate['validation']['endpoints']))
+    variant.l0_validation = candidate['validation']
+    variant.search_parent = parent.instance_name
+    variant.l0_ts_id = representative['unique_id']
+    variant.l0_candidate_id = f'candidate_{representative["cluster_id"]}'
+    variant.search_members = representative['members']
+    variant.search_instances = [list(parent.instance)]
+    variant.sequential_pose_search = True
+    variant.pose_search_attempt = state['attempt']
+    variant.pose_search_cursor = candidate['cursor']
+    variant.pose_search_policy = {
+        'mode': 'sequential distinct-endpoint IRC gate',
+        'attempt': state['attempt'], 'accepted_cursor': candidate['cursor'],
+        'remaining_poses': 'available for failed refinement or final IRC',
+        'ts_conformer_search': bool(par.get('conformer_search')),
+        'conformer_and_ring_basin_completeness': 'not established',
+    }
+    variant.prod_done, variant.valid_prod = 0, []
+    for attribute in ('stereopath_id', 'site_degeneracy', 'site_relations',
+                      'site_members', 'site_tuples', 'allow_reflection', 'addition_face'):
+        if hasattr(parent, attribute):
+            setattr(variant, attribute, getattr(parent, attribute))
+    values = dict(state['values'], reac_step=0, reac_ts_done=0, reac_scan_energy=[],
+                  reac_ts_geom=0, reac_ts_freq=0, reac_name=name, reac_obj=variant)
+    index = len(species.reac_obj)
+    for field in _REACTION_FIELDS:
+        getattr(species, field).append(values[field])
+    update_bimol_status(variant, search_policy='sequential validated poses',
+                       pose_search_attempt=state['attempt'], pose_search_cursor=candidate['cursor'])
+    return index
+
+
+def advance_pose_searches(species, par, qc):
+    """Poll L0 workers; reopen only the pathway whose TS or IRC failed."""
+    pending = False
+    ready = []
+    for state in getattr(species, 'bimol_pose_searches', []):
+        if state['done']:
+            continue
+        if state['active'] is not None:
+            index = state['active']
+            status = species.reac_ts_done[index]
+            previous = species.reac_obj[index]
+            if status == -998 and hasattr(previous, 'final_representative'):
+                # Archived saddles have no final IRC outcome of their own.
+                # Consult the selected saddle without replacing this site's
+                # cursor: another product still leaves its own poses to try.
+                index = species.reac_name.index(previous.final_representative)
+                previous = species.reac_obj[index]
+                status = species.reac_ts_done[index]
+                if status >= 0:
+                    pending = True
+                    continue
+            if status >= 0:
+                continue
+            ts_rejected = getattr(previous, 'bimol_final_status', None) in {
+                'final_barrier_rejected', 'ts_frequency_failed'}
+            unexpected = (getattr(previous, 'final_irc_processed', False)
+                          and not getattr(previous, 'product_matches_expected', True))
+            if not unexpected and (status != -999 or (
+                    getattr(previous, 'final_irc_processed', False) and not ts_rejected)):
+                # A later fragment/HIR failure does not justify another TS search.
+                state['done'] = True
+                continue
+            state['attempt'] += 1
+            state['active'] = None
+            logger.info('Trying remaining poses for %s after %s %s.',
+                        state['reaction'].instance_name, previous.instance_name,
+                        'found another product' if unexpected else 'failed')
+        reaction = state['reaction']
+        job = search_job(reaction.instance_name, state['attempt'], sequential=True)
+        status = qc.check_qc(job)
+        if status == 0:
+            qc.qc_bimol_search(reaction, attempt=state['attempt'],
+                               start_after=state['cursor'], sequential=True)
+            pending = True
+            continue
+        if status == 'running':
+            pending = True
+            continue
+        search = _job_data(qc, job).get('search', {})
+        candidates = search.get('candidates', [])
+        if status != 'normal' or not candidates:
+            state['done'] = True
+            logger.warning('No further distinct-endpoint TS found for %s (%s).', reaction.instance_name,
+                           'poses exhausted' if search.get('exhausted') else 'search worker failed')
+            continue
+        candidate = candidates[0]
+        validation = candidate.get('validation', {})
+        if not validation.get('valid'):
+            logger.warning('Saved pose search %s lacks distinct-endpoint IRC validation; '
+                           'this pathway is not promoted. Use a fresh directory for the new policy.', job)
+            state['done'] = True
+            continue
+        state['cursor'] = candidate['cursor']
+        entry = dict(reaction=reaction, candidate=candidate)
+        digest = _candidate_digest(species, [entry], entry, append=True)
+        job = f'{reaction.instance_name}_l0_ts_{digest}'
+        ready.append((state, entry, qc.check_qc(job)))
+
+    # A later-listed site may have finished first in the previous run. Restore
+    # its L1 job before an equivalent earlier-listed site can start another one.
+    for state, entry, existing in sorted(ready, key=lambda item: item[2] == 0):
+        reaction, candidate = entry['reaction'], entry['candidate']
+        validation = candidate['validation']
+        # Compare with previous promotions, including equivalent reacting sites.
+        # Different configured products still need their own L1 calculation.
+        identity = _l0_endpoint_identities(reaction, validation)
+        tried = [dict(reaction=previous, candidate=previous.search_candidate)
+                 for previous in species.reac_obj
+                 if hasattr(previous, 'search_candidate')
+                 and (getattr(previous, 'search_parent', None) == reaction.instance_name
+                      or (identity is not None
+                          and identity == _l0_endpoint_identities(previous)))]
+        groups = cluster_candidates(species, tried + [entry],
+            par.get('bimol_ts_rmsd', .1), par.get('bimol_energy_tolerance', .25))
+        group = next(group for group in groups if any(member is entry for member in group))
+        previous = next((member['reaction'] for member in group if member is not entry), None)
+        if previous is not None and previous.search_parent != reaction.instance_name:
+            if existing != 0:
+                # Restore existing L1 work on restart. It may have a lower TS
+                # or complex; ordinary final selection must still see it.
+                previous = None
+            else:
+                members = previous.search_members
+                for member in _group_members([entry]):
+                    if member not in members:
+                        members.append(member)
+                previous.search_instances = [list(instance) for instance in sorted({
+                    tuple(member['instance']) for member in members})]
+                update_bimol_status(previous, members=members,
+                                    search_instances=previous.search_instances)
+                state['active'] = species.reac_obj.index(previous)
+                pending = True
+                logger.info('Using %s for equivalent L0 saddle at %s. Both reaction '
+                            'sites retain their remaining poses if refinement or IRC fails.',
+                            previous.instance_name, candidate['directory'])
+                continue
+        if previous is not None:
+            logger.info('Skipping L0 saddle at %s: equivalent to %s, already promoted '
+                        'to L1. Continuing with the remaining poses.',
+                        candidate['directory'], previous.instance_name)
+            state['attempt'] += 1
+            pending = True
+            continue
+        state['active'] = _promote_pose(species, par, qc, state, candidate)
+    return pending
+
+
+def _check_force_worker_state(call, point, name):
+    if not isinstance(call.func, ast.Name) or call.func.id != 'StationaryPoint':
+        raise ValueError(f'The saved input lacks the {name} electronic state.')
+    charge, mult = [ast.literal_eval(arg) for arg in call.args[1:3]]
+    if (charge, mult) != (point.charge, point.mult):
+        raise ValueError(f'{name} had charge {charge} and multiplicity {mult}. '
+                         f'The current input specifies charge {point.charge} and multiplicity {point.mult}.')
+    elements = next((kw.value for kw in call.keywords if kw.arg == 'atom'), None)
+    if not isinstance(elements, ast.List):
+        raise ValueError(f'The saved input lacks the {name} atom order.')
+    symbols = []
+    for element in elements.elts:
+        # NumPy 2 wrote np.str_('C') in older generated workers.
+        if (isinstance(element, ast.Call) and isinstance(element.func, ast.Attribute)
+                and element.func.attr == 'str_' and isinstance(element.func.value, ast.Name)
+                and element.func.value.id == 'np' and len(element.args) == 1):
+            element = element.args[0]
+        symbols.append(ast.literal_eval(element))
+    if symbols != list(point.atom):
+        raise ValueError(f'The {name} atom order differs from the saved input.')
+
+
+def _check_force_search_reactants(species, reaction_name, qc):
+    """Force paths and subsequent saddles belong to a specific pair and spin."""
+    directory = Path('bimol', reaction_name)
+    workers = list(directory.glob('*_bimol_guess*.py'))
+    if not workers:
+        # A saved calculation can outlive its worker input.
+        jobs = (search_job(reaction_name), search_job(reaction_name, sequential=True))
+        db = getattr(qc, 'db', None)
+        has_rows = db is not None and any(next(iter(db.select(name=job)), None) is not None
+                                          for job in jobs)
+        reports = (directory / 'search.json', directory / 'all_poses' / 'search.json')
+        if (has_rows or any(path.is_file() for path in reports)
+                or any(directory.glob('*_bimol_guess*.pkl'))
+                or any(directory.glob('*_bimol_guess*.done'))):
+            raise ValueError(f'{directory}: the saved force search has no worker input '
+                             'to verify its reactant geometries and spin. Use a fresh calculation directory.')
+        return
+    for worker in workers:
+        expected = {'conformers_a': [species.fragA.geom], 'conformers_b': [species.fragB.geom]}
+        points = {'frag_a': (species.fragA, 'First fragment'), 'frag_b': (species.fragB, 'Second fragment'),
+                  'species': (species, 'Reactant pair')}
+        # The worker records the actual ordered fragments and the spin used
+        # for the pair, even when the user has edited the original JSON.
+        try:
+            for node in ast.parse(worker.read_text()).body:
+                if not isinstance(node, ast.Assign) or not isinstance(node.targets[0], ast.Name):
+                    continue
+                name = node.targets[0].id
+                if name in points:
+                    _check_force_worker_state(node.value, *points.pop(name))
+                elif name in expected:
+                    saved = np.asarray(ast.literal_eval(node.value.args[0]), dtype=float)
+                    current = expected.pop(name)
+                    if saved.shape != np.shape(current) or not np.allclose(
+                            saved, current, rtol=0., atol=1.e-7):
+                        raise ValueError(f'Saved starting geometries for reactant {name[-1].upper()} '
+                                         'differ from the selected geometry.')
+            if expected:
+                raise ValueError('The saved input lacks reactant coordinates.')
+            if points:
+                raise ValueError('The saved input lacks the fragment or pair electronic state.')
+        except (AttributeError, IndexError, TypeError, ValueError, SyntaxError) as exc:
+            raise ValueError(f'{worker}: cannot reuse the force search. {exc} '
+                             'Use a fresh calculation directory.') from exc
+
+
+def prepare_bimolecular_reactions(species, par, qc):
+    """Run generic L0 search, clustering, validation, and L1 promotion."""
+    if par.get('bimol_search_kwargs', {}).get('sequential', True):
+        _initialize_pose_searches(species, par, qc)
+        advance_pose_searches(species, par, qc)
+        return
+    indices = [index for index, reaction in enumerate(species.reac_obj)
+               if getattr(reaction, 'bimol_search', False)]
+    if not indices:
+        return
+
+    for index in indices:
+        _check_force_search_reactants(species, species.reac_obj[index].instance_name, qc)
+    while True:
+        pending = False
+        for index in indices:
+            reaction = species.reac_obj[index]
+            status = qc.check_qc(search_job(reaction.instance_name))
+            if status == 0:
+                qc.qc_bimol_search(reaction)
+                pending = True
+            elif status == 'running':
+                pending = True
+        if not pending:
+            break
+        time.sleep(1)
+
+    entries = []
+    channels_with_candidates = set()
+    for index in indices:
+        reaction = species.reac_obj[index]
+        job = search_job(reaction.instance_name)
+        if qc.check_qc(job) != 'normal':
+            continue
+        candidates = _job_data(qc, job).get('search', {}).get(
+            'candidates', [])
+        if candidates:
+            channels_with_candidates.add(index)
+        entries.extend({'index': index, 'reaction': reaction,
+                        'candidate': candidate}
+                       for candidate in candidates)
+
+    groups = cluster_candidates(
+        species, entries, par.get('bimol_ts_rmsd', .1),
+        par.get('bimol_energy_tolerance', .25))
+    export_unique_candidates(species, groups)
+    representatives = [next(entry for entry in group
+                            if 'cluster_id' in entry)
+                       for group in groups]
+
+    while True:
+        pending = False
+        for representative in representatives:
+            job = validation_job(representative['validation_directory'])
+            status = qc.check_qc(job)
+            if status == 0:
+                qc.qc_bimol_irc(representative['reaction'], representative)
+                pending = True
+            elif status == 'running':
+                pending = True
+        if not pending:
+            break
+        time.sleep(1)
+
+    validated = []
+    candidate_index_file = Path('bimol/unique_candidates/index.json')
+    candidate_index = json.loads(candidate_index_file.read_text())
+    for representative in representatives:
+        job = validation_job(representative['validation_directory'])
+        validation = _job_data(qc, job).get(
+            'validation', {'valid': False})
+        representative['validation'] = validation
+        metadata_file = Path(
+            representative['validation_directory'], 'metadata.json')
+        metadata = json.loads(metadata_file.read_text())
+        metadata['validation'] = validation
+        _json(metadata_file, metadata)
+        candidate_id = f'candidate_{representative["cluster_id"]}'
+        for item in candidate_index['unique_candidates']:
+            if item['id'] == candidate_id:
+                item['validation'] = validation
+                break
+        if validation.get('valid'):
+            validated.append(representative)
+    _json(candidate_index_file, candidate_index)
+    export_validated_l0(species, validated)
+
+    promoted = {index: [] for index in indices}
+    representative_indices = set()
+    for representative in representatives:
+        representative_indices.add(representative['index'])
+    for representative in validated:
+        promoted[representative['index']].append(representative)
+
+    fields = ('reac_type', 'reac_inst', 'reac_step', 'reac_scan_energy',
+              'reac_ts_done', 'reac_ts_geom', 'reac_ts_freq', 'reac_name',
+              'reac_obj')
+    expanded = {field: [] for field in fields}
+    for index, reaction in enumerate(species.reac_obj):
+        values = {field: getattr(species, field)[index] for field in fields}
+        if index not in indices:
+            for field in fields:
+                expanded[field].append(values[field])
+            continue
+        if promoted[index]:
+            for representative in promoted[index]:
+                candidate = representative['candidate']
+                name = f'{reaction.instance_name}_{representative["unique_id"]}'
+                variant = type(reaction)(species, qc, par,
+                                         reaction.instance, name)
+                variant.guess_geom = np.asarray(candidate['geometry'])
+                variant.search_candidate = candidate
+                variant.l0_validation = representative['validation']
+                variant.initial_reactant_connected = variant.l0_validation.get(
+                    'initial_reactant_connected', any(p.get('state') == 'reactant'
+                        for p in variant.l0_validation.get('endpoints', [])))
+                variant.search_parent = reaction.instance_name
+                variant.l0_ts_id = representative['unique_id']
+                variant.l0_candidate_id = (
+                    f'candidate_{representative["cluster_id"]}')
+                variant.search_members = representative['members']
+                variant.search_instances = sorted({
+                    tuple(member['instance'])
+                    for member in representative['members']})
+                for attribute in ('stereopath_id', 'site_degeneracy',
+                                  'site_relations', 'site_members', 'site_tuples',
+                                  'allow_reflection', 'addition_face'):
+                    if hasattr(reaction, attribute):
+                        setattr(variant, attribute,
+                                getattr(reaction, attribute))
+                candidate_values = values.copy()
+                candidate_values.update({
+                    'reac_step': 0,
+                    'reac_ts_done': 0,
+                    'reac_scan_energy': [],
+                    'reac_ts_geom': 0,
+                    'reac_ts_freq': 0,
+                    'reac_name': name,
+                    'reac_obj': variant,
+                })
+                for field in fields:
+                    expanded[field].append(candidate_values[field])
+        elif (index not in channels_with_candidates
+              or index in representative_indices):
+            values['reac_ts_done'] = -999
+            for field in fields:
+                expanded[field].append(values[field])
+
+    for field in fields:
+        setattr(species, field, expanded[field])

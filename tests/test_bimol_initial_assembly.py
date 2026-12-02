@@ -109,3 +109,35 @@ def test_ordinary_input_geometry_is_unchanged():
     assert routing_name(point) == routing_name(original)
 
 
+@pytest.mark.parametrize('gap', [1., 4.])
+def test_controller_passes_configured_clearance_before_starting_qc(tmp_path, monkeypatch, gap):
+    monkeypatch.chdir(tmp_path)
+    methane = fragment(molecule('CH4'), 1)
+    chlorine = fragment(Atoms('Cl', positions=[[0., 0., 0.]]), 2)
+    input_file = tmp_path/'input.json'
+    input_file.write_text(json.dumps(dict(barrier_threshold=100., bimol=1,
+        structure=[structure(methane), structure(chlorine)],
+        mult=[1, 2, 2], charge=[0, 0], me=0,
+        bimol_search_kwargs={'encounter_extra_distance': gap})))
+    assembled = []
+
+    def capture(*args, **kwargs):
+        point = StationaryPoint(*args, **kwargs)
+        if 'fragA' in kwargs:
+            assert kwargs['bimol_extra_distance'] == gap
+            assembled.append(point)
+        return point
+
+    class BeforeQC(Exception):
+        pass
+
+    def stop_before_qc(par):
+        raise BeforeQC
+
+    monkeypatch.setattr(kb, 'StationaryPoint', capture)
+    monkeypatch.setattr(kb, 'QuantumChemistry', stop_before_qc)
+    monkeypatch.setattr('sys.argv', ['kinbot', str(input_file)])
+    with pytest.raises(BeforeQC):
+        kb._main()
+    assert len(assembled) == 1
+    assert not np.any(assembled[0].bond01[:5, 5:])

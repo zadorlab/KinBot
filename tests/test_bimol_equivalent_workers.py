@@ -84,3 +84,47 @@ def write_force_input(worker, species, conformers_a=None):
     worker.write_text('\n'.join(lines))
 
 
+@pytest.mark.parametrize('old_pool', ['selected', 'multiple', 'different'])
+def test_saved_force_worker_must_have_used_the_selected_pair(tmp_path, monkeypatch, old_pool):
+    monkeypatch.chdir(tmp_path)
+    species = _reactants('CCO', '[OH]', 1, 2)
+    reaction = _enumerate(species, tmp_path)[0]
+    directory = Path('bimol', reaction.instance_name)
+    directory.mkdir(parents=True)
+    a = species.fragA.geom.tolist()
+    other = (species.fragA.geom + .1).tolist()
+    coords = {'selected': [a], 'multiple': [a, other], 'different': [other]}[old_pool]
+    worker = directory / 'ethanol_bimol_guess_sequential.py'
+    write_force_input(worker, species, coords)
+    if old_pool == 'selected':
+        bimol._check_force_search_reactants(species, reaction.instance_name, None)
+    else:
+        with pytest.raises(ValueError, match='fresh calculation directory'):
+            bimol._check_force_search_reactants(species, reaction.instance_name, None)
+
+
+@pytest.mark.parametrize('sequential', [True, False])
+def test_triplet_restart_refuses_saved_singlet_force_worker(tmp_path, monkeypatch, sequential):
+    monkeypatch.chdir(tmp_path)
+    species = _reactants('C[CH2]', 'C[CH2]', 2, 2)
+    species.mult = 1
+    reaction = _enumerate(species, tmp_path)[0]
+    par = reaction.par
+    par['bimol_search_kwargs']['sequential'] = sequential
+    monkeypatch.setattr(QuantumChemistry, 'submit_qc', Mock(return_value=0))
+    qc = QuantumChemistry(par)
+    qc.qc_bimol_search(reaction, sequential=sequential)
+    bimol._check_force_search_reactants(species, reaction.instance_name, qc)
+
+    # Both search modes must check the existing worker before polling the
+    # singlet results and promoting its saddle and reaction path.
+    qc.check_qc = Mock(side_effect=AssertionError('looked up an old calculation'))
+    species.mult = 3
+    with pytest.raises(ValueError, match='Reactant pair had charge 0 and multiplicity 1.*multiplicity 3'):
+        bimol.prepare_bimolecular_reactions(species, par, qc)
+    qc.check_qc.assert_not_called()
+
+    species.mult = 1
+    species.fragB.charge = 1
+    with pytest.raises(ValueError, match='Second fragment had charge 0'):
+        bimol._check_force_search_reactants(species, reaction.instance_name, qc)

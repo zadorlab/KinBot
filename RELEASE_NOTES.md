@@ -29,6 +29,12 @@ KinBot checks its bonds, specified stereochemistry, and number of
 vibrational modes. It rejects a recorded optimization failure or an
 imaginary frequency whose magnitude exceeds `imagfreq_threshold` (cm⁻¹).
 
+A completed addition IRC can reuse the previously optimized L1 minimum for
+the same product if repeating that optimization fails the frequency check.
+For reactants equivalent to their mirror images, a measured entrance to a
+product also covers its mirror when deciding whether to add a PST estimate.
+A failed force calculation leaves the corresponding search incomplete.
+
 FairChem now loads the L1 model once for the twelve constrained beta-scission
 steps of a reverse radical-addition search. KinBot applies the same constraints
 and still optimizes the final saddle and follows its IRC separately. If Sella raises an error during a constrained reverse search,
@@ -173,6 +179,23 @@ include the energy difference between the reacting molecule and that starting
 molecule. This affected reaction filtering and path selection; retained MESS
 PST energies were calculated separately. Summaries and PES also use the
 corresponding reactant and product energies when L3 results are available.
+
+## Addition search sequence and assumed capture
+
+With `bimol_addition_search: "auto"`, optimize enumerated products and try
+ordinary L1 beta scission first. For missing configured products, run the
+bounded forward force search. Keep unexpected saddles and continue looking
+for missing products. If neither search establishes an entrance saddle,
+assign PST only when the exact intended product remains a stable minimum
+through ordinary conformer, rotor and optional L2 preparation.
+
+Warn in the log, summary, saved network and MESS input that this final capture
+connection is assumed. A failed saddle search does not establish a barrierless
+surface. An actual entrance saddle or independently found association takes
+precedence; a saddle rejected later by energy or product processing is not
+replaced by this assumption. `"scission"` and `"force"` retain their individual
+search behavior. No GSM package or GSM execution path is included.
+
 ## Barrierless reactions from separated reactants
 
 New unforced approach optimizations use Sella in minimum mode, as do KinBot's

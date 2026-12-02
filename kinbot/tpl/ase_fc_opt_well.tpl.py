@@ -73,6 +73,8 @@ if len(mol) == 1:
         data={{'status': 'error', 'reason': str(error)}}
         with open('{label}_sella.log', 'a') as f:
             f.write('Atomic energy evaluation failed: ' + str(error) + '\n')
+    if {bimol}:
+        data.update(backend='fc', method='{fc_model_path}', basis=None)
     mol_pkl = {{'sym': mol.symbols,
                 'pos': mol.positions,
                 'calc': 'fairchemcalculator',
@@ -158,6 +160,13 @@ if mol.get_chemical_symbols() == ['H', 'H']:
     data.update(charge=kwargs['charge'], multiplicity=kwargs['mult'],
                 uma_model=uma_model('{fc_model_path}', mol.calc))
 
+if {bimol}:
+    data.update(backend='fc', method='{fc_model_path}', basis=None)
+    data.update(converged=bool(converged),
+                frequencies=[] if freqs is None else freqs)
+    if data['status'] != 'normal':
+        data['error'] = ('Frequency check failed (order={order}).' if converged
+                         else 'Optimization did not converge (order={order}).')
 mol_pkl = {{'sym': mol.symbols,
             'pos': mol.positions,
             'calc': 'fairchemcalculator',

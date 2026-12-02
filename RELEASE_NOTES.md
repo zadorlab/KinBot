@@ -79,7 +79,10 @@ proton energy and stops if it cannot distinguish H+ from H−.
 If a submitted PBS or Slurm refinement leaves the queue without writing a
 result, KinBot allows 60 seconds for the worker's files to appear. After a
 successful queue check confirms the job is gone, KinBot reports the failed
-refinement and can finish the other reactions.
+refinement and can finish the other reactions. Bimolecular search workers
+also require a successful queue listing before their 60-second wait starts
+and again before KinBot reports a missing result. If PBS or Slurm cannot
+list its jobs, KinBot keeps waiting and can still read a completed result.
 
 ## C-H-C bridges in positive ions
 
@@ -165,8 +168,13 @@ results remain usable if this option changes on restart.
   extend the same interface to `l0_profile`. Each level can select its own
   calculator, method, basis, command or FairChem model/task/device.
 - Use assigned profile settings in TS and IRC workers as well as well workers.
-  Read results and Hessians through their recorded level. Global submission
-  resources and L3 remain unchanged.
+  Read results and Hessians through their recorded level; final bimolecular
+  IRCs use the selected TS surface. Global submission resources and L3 remain
+  unchanged.
+- Include the selected L1/L2 level in final bimolecular IRC job names. An L2
+  refinement with unchanged TS coordinates must not reuse an L1 IRC. Earlier
+  geometry-only IRC files are kept, but restarting requests new IRC jobs with
+  the level in their names, even when the requested level has not changed.
 - Standardize preliminary conformer controls on lowercase `l0_*`, retaining
   all previous input aliases, including `semi_emp_confomer_threshold`.
   Ordinary inputs without profiles keep their existing calculator and command.

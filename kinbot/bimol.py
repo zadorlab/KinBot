@@ -142,6 +142,293 @@ def _json(path, data):
     temporary.replace(path)
 
 
+def _merge_status(record, updates):
+    """Update the result itself, reading older nested status fields if present."""
+    had_nested_status = 'lifecycle' in record
+    previous = record.pop('lifecycle', {})
+    for key, value in previous.items():
+        record.setdefault(key, value)
+    changed = had_nested_status or any(
+        key not in record or record[key] != value for key, value in updates.items())
+    record.update(updates)
+    return changed
+
+
+def update_bimol_status(reaction, **updates):
+    """Save a promoted candidate's progress in its original result file."""
+    if not hasattr(reaction, 'search_parent'):
+        return
+    if 'final_status' in updates:
+        reaction.bimol_final_status = updates['final_status']
+    product_record = getattr(reaction, 'product_search_result', None)
+    result_file = (Path(product_record) if product_record is not None
+                   else Path(reaction.search_candidate['directory'], 'result.json'))
+    if result_file.is_file():
+        result = json.loads(result_file.read_text())
+        if _merge_status(result, updates):
+            _json(result_file, result)
+
+
+def load_selected_species_properties(optimization, qc):
+    """Synchronize an optimized species to its selected calculation."""
+    job = selected_calculation_job(optimization)
+    species = optimization.species
+    rows = list(qc.db.select(name=job))
+    row = rows[-1] if rows else None
+    # Optimize has already prepared the selected Hessian and thermal modes.
+    # Loading the same row again discards a native-backend Hessian and restores
+    # the unprojected frequencies. Keep that completed model when its complete
+    # calculation record is unchanged; a newer row must still be loaded.
+    unchanged = (row is not None
+                 and getattr(species, 'source_job', None) == row.name
+                 and getattr(species, 'source_row_id', None) == row.id
+                 and np.array_equal(species.geom, row.positions)
+                 and row.data.get('energy') is not None
+                 and species.energy == row.data['energy'] * constants.EVtoHARTREE
+                 and species.zpe == row.data.get('zpe')
+                 and np.array_equal(species.freq, row.data.get('frequencies')))
+    if unchanged:
+        optimization.selected_job = job
+        return job
+
+    load_calculation_record(species, qc, job)
+    optimization._projection_source = None
+    if (optimization.par['multi_conf_tst'] == 0
+            and optimization.par['rotor_scan']
+            and not optimization.just_high
+            and not optimization.defer_hir):
+        from kinbot.conformer_records import hessian_record
+        from kinbot.hindered_rotors import recover_hir_model, use_harmonic_model
+        if not len(species.hess):
+            # Read existing native Gaussian/Q-Chem output, without submitting
+            # an unpolled frequency job from this completed-result loader.
+            record = hessian_record(qc, job, species.geom, species.atom)
+            if record.get('hessian') is not None:
+                species.hess = np.asarray(record['hessian']).tolist()
+                species.hessian_source_job = job
+                species.optical_hessian_reference = record['hessian_reference']
+        if getattr(species, 'hir', None) is not None:
+            recover_hir_model(species, qc, optimization.par)
+        else:
+            use_harmonic_model(species, optimization.par,
+                               'The selected calculation has no HIR scans')
+    for attr in ('kinbot_freqs', 'reduced_freqs'):
+        setattr(species, attr, frequencies.thermochemical_frequencies(
+            getattr(species, attr), species.wellorts,
+            optimization.par.get('imagfreq_threshold', 50.)))
+    optimization.selected_job = job
+    return job
+
+
+def build_bimolecular_ts(reaction, qc):
+    """Build the L1 TS topology before final conformer selection and IRC."""
+    species = reaction.species
+    err, geom = qc.get_qc_geom(reaction.instance_name, species.natom)
+    if err:
+        raise ValueError(f'Cannot read L1 TS geometry for {reaction.instance_name}.')
+    ts = StationaryPoint(
+        reaction.instance_name, species.charge, species.mult,
+        atom=species.atom, geom=geom, wellorts=1)
+    from kinbot.stereo_identity import canonical_identity
+    ts.optical_reference = canonical_identity(species)
+    load_calculation_record(ts, qc, reaction.instance_name)
+    endpoints = _l0_endpoint_species(reaction)
+    if not endpoints:
+        raise ValueError(f'Missing configured L0 endpoints for {reaction.instance_name}.')
+    left, right = endpoints
+    ts.optical_reference = canonical_identity(left)
+    ts.bond = np.maximum(left.bond, right.bond)
+    ts.bonds = []
+    for left_matrix in left.bonds or [left.bond]:
+        for right_matrix in right.bonds or [right.bond]:
+            matrix = np.maximum(left_matrix, right_matrix)
+            if not any(np.array_equal(matrix, existing) for existing in ts.bonds):
+                ts.bonds.append(matrix)
+    ts.bond01 = (ts.bond > 0).astype(int)
+    ts.reac_bond = np.asarray(right.bond01) - np.asarray(left.bond01)
+    ts.rads = [np.asarray(radical).copy() for radical in left.rads]
+    from kinbot.hydrogen_bridges import spectator_bridges, find_bridges
+    ts.hydrogen_bridges = spectator_bridges(left, right)
+    ts.distance_mx()
+    ts.hydrogen_bridges = find_bridges(ts, ts.bond)
+    ts.find_cycle()
+    ts.characterize(bond_mx=ts.bond)
+    from kinbot.reaction_path import prepare_stereopath
+    prepare_stereopath(ts, *endpoints)
+    # The final IRC, including after a rotor refinement, determines products.
+    ts.bimol_reactant_only = True
+    reaction.ts = ts
+    return ts
+
+
+def check_l1_ts_refinement(reaction, par):
+    """Check the L0-to-L1 change before starting TS conformer calculations."""
+    from kinbot.optimize import same_ts_geometry, valid_ts_frequencies
+    from kinbot.reaction_path import prepare_stereopath
+    from kinbot.stereo_identity import configured_geometry_allowed
+
+    ts = reaction.ts
+    reference = copy.copy(ts)
+    reference.geom = np.asarray(reaction.search_candidate['geometry'])
+    prepare_stereopath(reference, *ts.ts_endpoint_graphs)
+    refined = StationaryPoint('refined', ts.charge, ts.mult,
+                              atom=ts.atom, geom=ts.geom)
+    refined.bond_mx()
+    # Keep the TS union topology, including forming and breaking bonds, on
+    # the L0 reference. Saved L0 candidates have no comparable normal mode,
+    # so use the ordinary close-geometry arm without another Hessian job.
+    if not same_ts_geometry(reference, refined):
+        raise ValueError(f'L1 TS refinement changed L0 bond lengths or formed '
+                         f'extra bonds for {reaction.instance_name}.')
+    if not valid_ts_frequencies(ts.freq, par['imagfreq_threshold']):
+        raise ValueError(f'L1 TS refinement has invalid imaginary frequencies '
+                         f'for {reaction.instance_name}.')
+    if not configured_geometry_allowed(reference, ts.geom, par.get('optical_population', 'specified')):
+        raise ValueError(f'L1 TS refinement changed the configured stereochemistry '
+                         f'for {reaction.instance_name}.')
+
+
+def update_ts_topology_from_irc(reaction):
+    """Set TS topology to the union of its observed final IRC endpoints."""
+    reactant = reaction.irc_reactant
+    product = reaction.irc_prod
+    ts = reaction.ts
+    reactant_matrices = reactant.bonds or [reactant.bond]
+    product_matrices = product.bonds or [product.bond]
+    ts.bonds = []
+    for reactant_matrix in reactant_matrices:
+        for product_matrix in product_matrices:
+            matrix = np.maximum(reactant_matrix, product_matrix)
+            if not any(np.array_equal(matrix, existing)
+                       for existing in ts.bonds):
+                ts.bonds.append(matrix)
+    ts.bond = np.maximum(reactant.bond, product.bond)
+    ts.bond01 = (ts.bond > 0).astype(int)
+    ts.reac_bond = (np.asarray(product.bond01)
+                    - np.asarray(reactant.bond01))
+    from kinbot.hydrogen_bridges import spectator_bridges, find_bridges
+    ts.hydrogen_bridges = spectator_bridges(reactant, product)
+    ts.distance_mx()
+    ts.hydrogen_bridges = find_bridges(ts, ts.bond)
+    ts.find_cycle()
+    ts.characterize(bond_mx=ts.bond)
+    from kinbot.reaction_path import prepare_stereopath
+    prepare_stereopath(ts, reactant, product)
+    reaction.actual_bond_changes = {
+        'formed': [[first, second] for first in range(ts.natom)
+                   for second in range(first + 1, ts.natom)
+                   if ts.reac_bond[first][second] > 0],
+        'broken': [[first, second] for first in range(ts.natom)
+                   for second in range(first + 1, ts.natom)
+                   if ts.reac_bond[first][second] < 0],
+    }
+    assign_observed_site(reaction)
+
+
+def assign_observed_site(reaction):
+    """Use observed reacting atoms for grouping, retaining the search target."""
+    if not hasattr(reaction, 'get_bimol_search_data'):
+        return
+    def edges(pairs):
+        return {tuple(sorted(pair)) for pair in pairs}
+    actual = reaction.actual_bond_changes
+    templates = reaction.species.reac_obj or [reaction]
+    for template in templates:
+        if not getattr(template, 'bimol_search', False):
+            continue
+        data = template.get_bimol_search_data()
+        choices = [dict(instance=list(template.instance), **{
+            key: data[key] for key in ('formed_bonds', 'broken_bonds')})]
+        choices.extend(data.get('equivalent_bond_changes', []))
+        for choice in choices:
+            if (edges(actual['formed']) != edges(choice['formed_bonds'])
+                    or edges(actual['broken']) != edges(choice['broken_bonds'])):
+                continue
+            if not matches_expected_product(reaction.species, reaction.irc_prod.geom,
+                    choice['formed_bonds'], choice['broken_bonds'],
+                    product_check=getattr(import_module(data['family_module']), 'product_matches', None)):
+                continue
+            observed = dict(instance=list(choice['instance']), family_name=template.family_name)
+            for name in ('stereopath_id', 'site_degeneracy', 'site_members',
+                         'site_relations', 'site_tuples'):
+                if hasattr(template, name) or name == 'site_tuples':
+                    observed[name] = copy.deepcopy(getattr(template, name, None))
+            reaction.observed_site = observed
+            return
+    # A different reaction has no demonstrated multiplicity of equivalent
+    # sites. Count its observed route once, rather than borrowing the target's.
+    atoms = sorted({atom for kind in actual.values() for pair in kind for atom in pair})
+    if not atoms:
+        atoms = list(range(reaction.ts.natom))  # A stereo-only reaction changes no bonds.
+    members = {f'atom_{i}': [atom] for i, atom in enumerate(atoms)}
+    reaction.observed_site = dict(instance=atoms, family_name='bimolecular',
+        stereopath_id='observed:' + reaction.ts.stereopath_id,
+        site_degeneracy=1, site_members=members,
+        site_relations={role: 'singleton' for role in members},
+        site_tuples=[{role: group[0] for role, group in members.items()}])
+
+
+def _l0_endpoint_identities(reaction, validation=None):
+    """Configured evidence gates early selection, not final reaction identity."""
+    if validation is None:
+        validation = getattr(reaction, 'l0_validation', {})
+    endpoints = validation.get('endpoints', [])
+    if len(endpoints) != 2:
+        return None
+    identities = [p.get('configured_identity', {}) for p in endpoints]
+    if any(p.get('status') != 'assigned' for p in identities):
+        return None
+    return tuple(sorted(identity['id'] for identity in identities))
+
+
+def _l0_endpoint_species(reaction):
+    """Rebuild the saved L0 endpoints in the common TS atom order."""
+    endpoints = getattr(reaction, 'l0_validation', {}).get('endpoints', [])
+    result = []
+    for endpoint in sorted(endpoints, key=lambda p: (
+            p.get('state') != 'reactant', p.get('configured_identity', {}).get('id', ''),
+            tuple(tuple(pair) for pair in p.get('bonds', [])))):
+        identity = endpoint.get('configured_identity', {})
+        if identity.get('status') != 'assigned' or 'geometry_angstrom' not in endpoint:
+            return []
+        point = StationaryPoint('l0_endpoint', identity['charge'], identity['multiplicity'],
+                                atom=reaction.species.atom,
+                                geom=np.asarray(endpoint['geometry_angstrom'], dtype=float))
+        point.characterize()
+        result.append(point)
+    return result if len(result) == 2 else []
+
+
+def final_irc_job_name(reaction):
+    """Keep final IRC results specific to the selected TS geometry and level."""
+    level = 'l2' if getattr(reaction, 'par', {}).get('high_level') else 'l1'
+    source = getattr(reaction.ts, 'source_job', None)
+    qc = getattr(reaction, 'qc', None)
+    if source and qc is not None:
+        level = qc.for_job(source).theory_level
+    origin_hash = hashlib.sha1(np.round(
+        reaction.ts.geom, 6).tobytes()).hexdigest()[:10]
+    # An L2 refinement can keep the starting coordinates. Its IRC must still
+    # be calculated at L2, rather than reusing an L1 path with the same hash.
+    return f'{reaction.instance_name}_final_{level}_{origin_hash}'
+
+
+def has_complete_irc_endpoint(qc, job, level):
+    """Reuse endpoint properties only when the saved result has the final theory."""
+    backend = qc.for_job(job)
+    if backend.theory_level != level:
+        return False
+    rows = list(qc.db.select(name=job))
+    if not rows:
+        return False
+    data = rows[-1].data
+    return (data.get('status') == 'normal'
+            and (backend.qc != 'fc' or data.get('endpoint_converged') is True)
+            and all(data.get(key) is not None
+                    for key in ('energy', 'zpe', 'frequencies'))
+            and len(data['frequencies']) > 0)
+
+
 def unit_vector(vector):
     vector = np.asarray(vector, dtype=float)
     norm = np.linalg.norm(vector)
@@ -1100,6 +1387,11 @@ def export_validated_l0(species, representatives,
         index.append(metadata)
         representative['unique_id'] = ts_id
     _write_candidate_index(directory / 'index.json', 'validated_l0', index, append)
+
+
+def _job_data(qc, job):
+    rows = list(qc.db.select(name=job))
+    return rows[-1].data if rows else {}
 
 
 _REACTION_FIELDS = ('reac_type', 'reac_inst', 'reac_step', 'reac_scan_energy',

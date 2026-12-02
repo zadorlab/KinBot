@@ -158,6 +158,8 @@ def _species_data(species):
         if value is not None and value != -1:
             data[attribute] = (int(value) if attribute in {
                 'nopt', 'optical_isomers'} else float(value))
+    if hasattr(species, 'isotopes'):
+        data['isotopes'] = list(species.isotopes)
     data['stereochemical_identity'] = canonical_identity(species)
     if hasattr(species, 'conformer_symmetry'):
         data['conformer_symmetry'] = species.conformer_symmetry
@@ -258,6 +260,12 @@ class BimolecularNetwork:
                 'energy': self._relative_energy(species),
                 'species': species,
             }
+        elif (self.par.get('rotor_scan') and not self.par.get('multi_conf_tst')
+              and getattr(species, 'hir', None) is not None):
+            from kinbot.well_rotors import scanned_well
+            previous = self.nodes[node_id]['species']
+            if previous is not species and scanned_well(previous, [species]) is species:
+                self.nodes[node_id].update(species=species, energy=self._relative_energy(species))
         return node_id
 
     def _cluster_complexes(self, candidates, role):
@@ -624,6 +632,11 @@ class BimolecularNetwork:
             energy = sum(point.energy + point.zpe for point in products)
             node = self.nodes[product_id]
             if (energy - self.reference) * constants.AUtoKCAL < node['energy']:
+                if (len(products) == 1 and self.par.get('rotor_scan') and not self.par.get('multi_conf_tst')
+                        and getattr(node['species'], 'hir', None) is not None):
+                    from kinbot.well_rotors import scanned_well
+                    products = [scanned_well(products[0], [node['species']])]
+                    energy = products[0].energy + products[0].zpe
                 node['energy'] = (energy - self.reference) * constants.AUtoKCAL
                 if len(products) == 1:
                     node['species'] = products[0]

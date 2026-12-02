@@ -658,9 +658,10 @@ def postprocess(par, jobs, task, names, mass, *, bimol_continuation=False):
 
     well_energies = {}
     well_l3energies = {}
+    rotor_references = {}
     for index, well in enumerate(wells):
         energy, zpe, (status, l3energy) = get_energy(wells, well, do_vdW[index], par['high_level'],
-                            conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par, with_l3=True)
+                            conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par, with_l3=True, rotor_references=rotor_references)
         well_energies[well] = ((energy + zpe) - (base_energy + base_zpe)) * constants.AUtoKCAL
         if not status:
             l3done = 0  # not all L3 calculations are done
@@ -798,7 +799,8 @@ def postprocess(par, jobs, task, names, mass, *, bimol_continuation=False):
                           prod_energies,
                           parent,
                           mass,
-                          l3done, warnings=network_warnings)
+                          l3done, warnings=network_warnings, rotor_references=rotor_references,
+                          well_directories=jobs)
 
     if par['single_point_qc'].lower() == 'molpro':
         if l3done:
@@ -1230,7 +1232,8 @@ def read_phase_space_block(file, well):
 
 
 def create_mess_input(par, wells, products, reactions, barrierless, vdW,
-                      well_energies, prod_energies, parent, mass, l3done, warnings=()):
+                      well_energies, prod_energies, parent, mass, l3done, warnings=(), *,
+                      rotor_references=None, well_directories=()):
     """When calculating a full pes, the files from the separate wells
     are read and concatenated into one file
     Two things per file need to be updated
@@ -1330,8 +1333,16 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                 continue
             name = well_short[well] + ' ! ' + well
             # if 'IRC' not in well:
-            with open(parent[well] + '/' + well + '_' + mess_iter + '.mess', 'r') as f:
-                s.append(f.read().format(name=name, zeroenergy=round(energy, 2)))
+            filename = well + '_' + mess_iter + '.mess'
+            with open(os.path.join(parent[well], filename)) as f:
+                block = f.read()
+            if rotor_references and well in rotor_references:
+                from kinbot.well_rotors import select_pes_rotor
+                block, correction = select_pes_rotor(block, filename, well_directories,
+                    rotor_references[well], use_l3=l3done and par['L3_calc'])
+                energy += correction * constants.AUtoKCAL
+                well_energies_current[well] = energy
+            s.append(block.format(name=name, zeroenergy=round(energy, 2)))
             s.append(divider)
             # else:
                 # with open(parent[well] + '/' + parent[well] + '_' + mess_iter + '.mess', 'r') as f:
@@ -1803,7 +1814,7 @@ def create_pesviewer_input(par, wells, products, reactions, barrierless, vdW,
 
 
 def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
-               rotor_scan=None, optical_population=None, par=None, with_l3=False):
+               rotor_scan=None, optical_population=None, par=None, with_l3=False, rotor_references=None):
     """Read the selected energy and ZPE, optionally with its L3 electronic energy."""
     if ts:
         j = job
@@ -1900,6 +1911,19 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
                 energy = new_energy
                 zpe = new_zpe
                 proton = row_proton
+                if rotor_references is not None and rotor_scan and not ts and not par['multi_conf_tst']:
+                    from kinbot.calculation import calculation_details
+                    from kinbot.theory import resolve_profiles
+                    from kinbot.profiled_qc import _profile_payload
+                    from kinbot.well_rotors import theory_key
+                    details = calculation_details(row)
+                    level = 'l2' if high_level else 'l1'
+                    profile = resolve_profiles(par).get(level)
+                    if profile:
+                        details.update(level=level, theory_profile=_profile_payload(profile, par))
+                    masses = getattr(st_pt, 'isotopes', [0] * len(row.symbols))
+                    rotor_references[job] = (list(zip(row.symbols, map(str, masses))), row.positions,
+                                             energy, zpe, theory_key(details))
             break
     if np.isinf(energy) or np.isinf(zpe):
         raise PESInputError(f'Unable to find an energy for {j}.')

@@ -5,7 +5,7 @@ import shlex
 import logging
 import numpy as np
 import logging
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import product
 
 from kinbot import kb_path
@@ -440,6 +440,18 @@ class MESS:
                 if id(state) not in checked and getattr(state, 'hir', None) is not None:
                     checked.add(id(state))
                     recover_hir_model(state, qc, self.par, allow_qc=False)
+        scanned_products = {}
+        if self.par.get('rotor_scan') and not self.par['multi_conf_tst']:
+            from kinbot.well_rotors import scanned_well
+            candidates = defaultdict(list)
+            for reaction in self.species.reac_obj:
+                if reaction.instance_name in ts_all and len(getattr(reaction, 'prod_opt', ())) == 1:
+                    point = reaction.prod_opt[0].species
+                    candidates[routing_key(point)].append(point)
+            for points in candidates.values():
+                if any(getattr(p, 'hir', None) is not None for p in points):
+                    for point in points:
+                        scanned_products[id(point)] = scanned_well(point, points)
         self._check_optical_models(ts_all, ts_unique)
         # write the mess input for the different blocks
         for uq_iter in range(self.par['uq_n']):
@@ -504,7 +516,8 @@ class MESS:
                                 prod_zeroenergy += complex_factors[complex_species.name][0]
                         else:
                             for opt in reaction.prod_opt:
-                                prod_zeroenergy += (opt.species.energy + opt.species.zpe) * constants.AUtoKCAL
+                                point = scanned_products.get(id(opt.species), opt.species)
+                                prod_zeroenergy += (point.energy + point.zpe) * constants.AUtoKCAL
                         right_zeroenergy = ts_zeroenergy - prod_zeroenergy
                         reaction.mess_left_endpoint_source = left_reference_job
 
@@ -551,6 +564,7 @@ class MESS:
                         written_complex_names.add(st_pt.name)
                     elif len(reaction.products) == 1:
                         st_pt = reaction.prod_opt[0].species
+                        st_pt = scanned_products.get(id(st_pt), st_pt)
                         energy_add = uq.calc_factor('energy', uq_iter)
                         freq_factor = uq.calc_factor('freq', uq_iter)
                         well_blocks[routing_key(st_pt)] = self.write_well(st_pt,
@@ -1041,6 +1055,14 @@ class MESS:
                                                  rrho=rrho)
         mess_well = annotate_population(mess_well, [species], self.par.get('optical_population', 'specified'),
             energy_reference=zeroenergy if self.par['multi_conf_tst'] else None)
+        if self.par.get('rotor_scan') and not self.par['multi_conf_tst']:
+            from kinbot.well_rotors import theory_key
+            theory = theory_key(getattr(species, 'calculation_provenance', None))
+            if theory:
+                masses = ','.join(map(str, getattr(species, 'isotopes', [0] * species.natom)))
+                mess_well = mess_well.replace('! kinbot_population ',
+                    f'! kinbot_well_theory {theory} {masses}\n'
+                    f'! kinbot_well_hartree {species.energy!s} {species.zpe!s}\n! kinbot_population ', 1)
         mess_well = self._population_comment(species) + mess_well
         if 'prod' not in species.name:
             with open('{}_{:04d}.mess'.format(routing_key(species), uq_iter), 'w') as f:

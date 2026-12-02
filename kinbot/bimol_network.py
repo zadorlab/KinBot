@@ -174,6 +174,7 @@ class BimolecularNetwork:
         self.nodes = {}
         self.transitions = []
         self.connections = []
+        self.associations = []
         self._build()
 
     @staticmethod
@@ -587,6 +588,61 @@ class BimolecularNetwork:
                                      reaction.product_asymptote_id, 'exit')
         self._cluster_transitions(reactions)
         self._select_hir_models()
+        self._add_associations()
+
+    def _add_associations(self):
+        """Keep validated association products without constructing a TS.
+
+        Different orientations can produce the same complete product set.
+        Keep one capture connection and use the lowest summed E + ZPE;
+        retain every source calculation in the exported record.
+        """
+        from kinbot.bimol_association import association_products
+        from kinbot.product_states import check_product_spins
+        groups = {}
+        for record in getattr(self.species, 'bimol_associations', []):
+            if not record.get('validated'):
+                continue
+            products = association_products(record)
+            fragments = record.get('reactants', [self.species.fragA, self.species.fragB])
+            check_product_spins(products, self.species)
+            if (not products or len(fragments) != 2
+                    or sum(p.charge for p in products) != sum(p.charge for p in fragments)
+                    or sorted(str(atom) for point in products for atom in point.atom) != sorted(
+                        str(atom) for point in fragments for atom in point.atom)):
+                raise ValueError('Association product atoms, charge or total multiplicity differ from its reactants.')
+            reactant_id = self._add_bimolecular(fragments)
+            product_id = self._add_products(products)
+            if record.get('declared') and any(
+                    {reaction.reactant_asymptote_id, reaction.product_asymptote_id}
+                    == {reactant_id, product_id}
+                    for index, reaction in enumerate(self.species.reac_obj)
+                    if self.species.reac_ts_done[index] == -1):
+                continue
+            groups.setdefault((reactant_id, product_id, self.species.mult), []).append(record)
+        for (reactant_id, product_id, mult), records in sorted(groups.items()):
+            selected = min(records, key=lambda item: sum(
+                point.energy + point.zpe for point in association_products(item)))
+            products = association_products(selected)
+            energy = sum(point.energy + point.zpe for point in products)
+            node = self.nodes[product_id]
+            if (energy - self.reference) * constants.AUtoKCAL < node['energy']:
+                node['energy'] = (energy - self.reference) * constants.AUtoKCAL
+                if len(products) == 1:
+                    node['species'] = products[0]
+                else:
+                    node['fragment_species'] = products
+            identifier = f'association_{_digest(f"{reactant_id}_{product_id}_m{mult}")}'
+            self.associations.append(dict(id=identifier, reactant=reactant_id,
+                product=product_id, multiplicity=int(mult),
+                source_job=selected.get('source_job'),
+                declared=all(record.get('declared', False) for record in records),
+                warning='; '.join(dict.fromkeys(record['warning'] for record in records
+                    if record.get('warning'))) if all(record.get('declared', False)
+                    for record in records) else None,
+                observations=[{key: value for key, value in record.items()
+                               if key not in {'product', 'products', 'reactants'}} for record in records]))
+            self._add_connection(reactant_id, product_id, 'association')
 
     def _select_hir_models(self):
         """Select one HIR model per chemical pathway, retaining every observation.
@@ -702,12 +758,15 @@ class BimolecularNetwork:
             for connection in sorted(self.connections,
                                      key=lambda item: item['id'])]
         from kinbot.bimol_rate_models import prepare_models
-        return json_record({'schema_version': constants.BIMOL_NETWORK_SCHEMA, 'energy_unit': 'kcal/mol',
+        records = {'schema_version': constants.BIMOL_NETWORK_SCHEMA, 'energy_unit': 'kcal/mol',
                 'rate_model_ready': False,
                 'rate_models': prepare_models(self),
                 'hir_selection': getattr(self, 'hir_selection', None),
                 'reference_node': self.reference_node, 'nodes': nodes,
-                'transitions': transitions, 'connections': connections})
+                'transitions': transitions, 'connections': connections}
+        if getattr(self, 'associations', []):
+            records['associations'] = self.associations
+        return json_record(records)
 
     def write_json(self, filename='bimol_network.json'):
         _atomic_text(filename, json.dumps(self.as_dict(), indent=2, allow_nan=False) + '\n')

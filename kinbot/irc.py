@@ -114,13 +114,32 @@ class IRC:
                     return 1
         return 0
 
+    def _job_name(self):
+        if self.par['bimol']:
+            return getattr(self.rxn, 'final_irc_name', self.rxn.instance_name)
+        return self.rxn.instance_name
+
     def check_irc(self):
-        instance_name = self.rxn.instance_name
+        instance_name = self._job_name()
         directions = ['Forward', 'Reverse']
         status = [-1, -1]
         for i, direction in enumerate(directions):
             irc_name = '{}_IRC_{}'.format(instance_name, direction[0])
             status[i] = self.qc.check_qc(irc_name)
+            if (self.par['bimol'] and status[i] == 'normal'
+                    and getattr(self.qc, 'qc', None) == 'gauss'
+                    and not getattr(self.qc, 'use_sella', False)):
+                # Old workers could mark failed corrector trials as normal.
+                # Require the same native path evidence on saved jobs too.
+                from kinbot import reader_gauss
+                try:
+                    _, accepted, _, _ = reader_gauss.read_all_irc_geoms(irc_name + '.log')
+                except OSError:
+                    accepted = None
+                if accepted is None:
+                    logger.warning('%s: no accepted Gaussian IRC points; saved endpoint '
+                                   'does not validate this path.', irc_name)
+                    status[i] = 'error'
         return status
 
     def do_irc_calculations(self):
@@ -186,6 +205,7 @@ class IRC:
                                        frequency_mode=self.qc.frequency_mode,
                                        optimizer=self.qc.optimizer,
                                        profiled=self.qc.theory_level is not None,
+                                       bimol=bool(self.par['bimol']),
                                        kwargs=kwargs,
                                        prod_kwargs=prod_kwargs,
                                        atom=plain_symbols(self.rxn.species.atom),

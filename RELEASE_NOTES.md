@@ -302,6 +302,14 @@ use the generated coordinates. Disconnected fragments are placed apart so
 the generated coordinates do not create false bonds between them. OpenBabel
 remains in use for other helpers.
 
+## Bimolecular Gaussian IRC calculations
+
+- Use only accepted Gaussian IRC points to start endpoint optimization.
+  Corrector trial geometries do not establish a reaction path. If no point
+  was accepted, retry from the original TS with a smaller step and a fresh
+  Hessian. Keep a second failure as a failed path. A usable partial IRC can
+  still supply its last accepted point. An old endpoint calculation cannot
+  override a failed IRC; the bimolecular search can try another pose.
 
 ## Stereochemistry and symmetry
 

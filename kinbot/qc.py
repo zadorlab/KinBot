@@ -616,9 +616,10 @@ class QuantumChemistry:
         if self.qc == 'gauss':
             code = 'gaussian'
             Code = 'Gaussian'
-            # Native MC conformers need their own existing Hessian for the
-            # optical check. Sella already stores it in the database.
-            if not ((getattr(self, 'theory_level', None) is not None and self.use_sella)
+            # Gaussian MC conformers need their own existing Hessian for the
+            # optical check; bimolecular saddles also retain their IRC source.
+            if not ((self.par['bimol'] and species.wellorts)
+                    or (getattr(self, 'theory_level', None) is not None and self.use_sella)
                     or (self.par.get('multi_conf_tst') and not self.use_sella and not semi_emp)):
                 kwargs.pop('chk', None)
         elif self.qc == 'qchem':

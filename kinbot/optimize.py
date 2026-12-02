@@ -591,7 +591,8 @@ class Optimize:
                         orca = Orca(self.species, self.par)
                         key = self.par['single_point_key']
                         orca.create_orca_input()
-                        orca.create_orca_submit()
+                        if self.par['queuing'] != 'local':
+                            orca.create_orca_submit()
                         status, orca_energy = orca.get_orca_energy(key)
                         if status:
                             self.species.l3energy = orca_energy

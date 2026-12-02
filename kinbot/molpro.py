@@ -180,6 +180,8 @@ class Molpro:
             molpro_head = self.par['q_temp_l3']
         with open(molpro_head) as f:
             tpl_head = f.read()
+        if self.par['queuing'] == 'pbs' and not self.par['q_temp_l3'] and not VTS:
+            tpl_head += '\ncd "$PBS_O_WORKDIR" || exit 1\n'
         molpro_tpl = f'{kb_path}/tpl/{self.par["queuing"]}_molpro.tpl'
         with open(molpro_tpl) as f:
             tpl = f.read()

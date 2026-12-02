@@ -13,6 +13,12 @@ population. If KinBot finds a saddle for the same cleavage in either
 enantiomer, that saddle replaces the direct PST estimate for both. An
 explicit product complex keeps its own PST exit to separated fragments.
 
+Bimolecular MESS export rounds each bound-well energy to two decimals in
+kcal/mol before applying `correct_submerged`. Corrected transition states
+therefore cannot fall below their connected wells because of different
+rounding. Saved calculation energies and ordinary unimolecular output are
+unchanged.
+
 Each KinBot and PES run starts its log with the KinBot and RDKit versions.
 
 With `multi_conf_tst: 1`, KinBot now handles an isolated atom such as H
@@ -56,6 +62,11 @@ partition function, including each conformer in a multi-conformer calculation.
 For two identical fragments, exchanging their positions counts the same pair
 twice. KinBot divides the capture state count by two in that case. These changes
 also affect homolytic scission and dissociation of van der Waals complexes.
+Bimolecular PST capture uses the same divisor for identical reactants.
+For A + A, the association-event rate is k[A]² and the loss of A is
+2k[A]². A localized saddle uses its own symmetry number. With complexes
+omitted, the exchange divisor applies to the selected outer PST surface.
+KinBot also exports saddle pathways with identical separated fragments.
 For ethane dissociating to two methyl radicals the divisor is now 72
 (6 × 6 × 2), compared with 1 previously.
 
@@ -351,9 +362,62 @@ ZPE at each optimized endpoint before publishing a complete result. Failed
 endpoint optimizations or frequency calculations remain errors. Ordinary
 unimolecular Q-Chem workers retain their existing behavior.
 
-Start new calculation directories after this rebase: master uses calculation
-format v4. Existing energy-only Q-Chem endpoint records are not supplemented
-automatically; rerun them in a fresh directory to obtain complex properties.
+For earlier Q-Chem runs that saved only the energy of a van der Waals
+complex, rerun the calculation in a fresh directory to obtain the frequencies
+and zero-point energy.
+
+## MESS rate model for H abstraction
+
+For an abstraction such as CH₄ + OH → CH₃ + H₂O, KinBot uses the H-transfer
+saddle whose IRC connects the reactants and products. It compares each optimized reactant or product
+complex with its own separated fragments. A complex qualifies as a bound well
+when its binding energy, including harmonic zero-point energy (ZPE), exceeds
+`vdW_detection`. All energies below include harmonic ZPE.
+
+| Bound complexes and setting | Rate calculation |
+| --- | --- |
+| At least one bound complex, `me_skip_vdW: 0` (default) | Include each accepted complex as a well. Connect it to its separated fragments with a phase-space theory (PST) capture barrier. Place the H-transfer saddle between the two wells, or between the single well and the fragments on the other side. MESS can then describe collisional stabilization. |
+| At least one bound complex, `me_skip_vdW: 1` | Omit both complex wells. Choose the outer PST surface on the side with the higher **separated-fragment energy**. Combine that surface and the inner H-transfer saddle using MESS’s statistical two-transition-state model. This approximation omits collisional stabilization. |
+| Neither side has a bound complex | Use direct transition-state theory if the saddle lies above both separated fragment pairs. If it lies at or below either pair, KinBot records the reason in `me/bimol_models.json` and gives no direct rate for that path. |
+
+In the explicit-well model, a saddle at or below the separated reactants
+requires a bound entrance complex.
+
+The two-transition-state model uses the chosen fragment pair as its energy
+zero. MESS combines the sum of the inner saddle states with the outer PST
+states at each energy. Competing product channels that use the same outer
+surface divide this flux in proportion to their inner state counts. Forward
+and reverse rates use the same surfaces. For Eckart tunneling, KinBot uses
+the complex energy on each side where a complex was retained and the
+separated fragments elsewhere.
+
+For each reactant or product pair with a specified stereochemistry, use the
+complex with the lowest electronic energy plus ZPE. Represent that complex
+as one harmonic minimum, including when multi-conformer TST is enabled.
+KinBot keeps the other optimized geometries on disk. On restart, completed
+IRCs of duplicate saddles can still supply a lower complex. KinBot can
+reuse a converged L2 minimum with energy, ZPE and frequencies at the selected
+level, and requests a minimum calculation when these are missing.
+
+For the inner saddle, sum distinct retained TS conformers in a MESS Union.
+Preserve distinct stereochemical pathways with either hindered rotors or
+multi-conformer TST. Remove duplicate saddles before summing, apply each
+optical weight once and keep the relative configurations of racemic paths.
+The rotational and vibrational data come from the selected calculations.
+Harmonic ZPE sets the energy reference even when a vibration is replaced by
+a hindered rotor.
+
+The neutral PST attraction is −0.6/R⁶ in atomic units, where R is the
+fragment separation. A cation or anion and neutral H₂ use the ion-induced-dipole
+attraction −C₄/R⁴ already used for H₂ loss. Both MESS writers apply the
+identical-pair divisor only when the two fragments also match in isotope
+labels and stereochemistry.
+
+`mess_command` runs MESS for the explicit wells and for the two-surface
+state counts. `mess_abstraction_command` selects the Argonne abstraction
+program for direct and two-transition-state thermal rates. KinBot writes a
+separate MESS job for each connected set of wells and lists the accepted
+jobs and omitted channels in `me/bimol_models.json`.
 
 ## Bimolecular Gaussian IRC calculations
 
@@ -568,7 +632,7 @@ otherwise disconnected well networks. Each requested disconnected network gets
 its own MESS input and output. For example, this prevents specified R-butanol from acquiring
 an unrelated S-butanol network through a common product.
 
-**New feature: choose whether MESS includes product complexes.**
+**Product complexes in unimolecular MESS calculations**
 `me_skip_vdW: 0` is the default. It includes accepted product complexes and
 their barrierless exits in both single-well and PES MESS output.
 `me_skip_vdW: 1` omits these wells and exits and connects each inner TS to the

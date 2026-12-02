@@ -1,5 +1,14 @@
 # Unreleased
 
+Unimolecular `r32_cycloaddition` opens neutral singlet five-membered
+rings containing a candidate N, O or divalent S centre. KinBot stretches
+the two single bonds separating a three-atom 1,3-dipole from a two-atom
+pi system and follows the saddle in both directions. Symmetry-equivalent
+cuts use one search. Different cuts of the same ring can produce different
+molecules, for example ozone + ethene or formaldehyde + carbonyl oxide
+from ethene primary ozonide. Isotope-resolved rates and loss of bare
+O₂, S₂ or SO are outside this family.
+
 Bimolecular cycloadditions enumerate mapped cyclic products and use L1
 reverse-reaction searches. Diels–Alder enumeration includes heteroatoms and
 alkyne dienophiles; reverse four- and three-membered-ring searches reuse the

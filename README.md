@@ -171,6 +171,10 @@ calculate rates, set `me` and `run_me` to 1 and supply the Lennard-Jones
 collision diameter `sigma` (Å) and well depth `epsilon` (K by default)
 for the reacting complex.
 
+For an ordinary unimolecular run starting from a five-membered ring, select
+`"families": ["r32_cycloaddition"]` to search for retro-1,3-dipolar
+cycloaddition. The default `"all"` family selection includes this search.
+
 ### Product complexes in MESS
 
 `me_skip_vdW` controls the final MESS network in both a single-well search and

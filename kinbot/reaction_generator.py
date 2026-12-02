@@ -901,6 +901,8 @@ class ReactionGenerator:
                                     self.species.reac_ts_done[index] = -999
                                     continue
                                 obj.products = list(np.array(obj.products)[low_e_comb.astype(bool)])
+                            if not self.par['bimol'] and self.species.reac_type[index] == 'r32_cycloaddition':
+                                obj.check_fragment_spins(obj.products)
                             obj.irc_fragments = [copy.copy(this_frag) for this_frag in obj.products]
                             prods_energy = sum([p.energy + p.zpe for p in obj.products])
 

@@ -157,12 +157,15 @@ def log_input_stereochemistry(species, parameters, logger):
         smiles, '; '.join(graphs), population, included)
 
 
-def endpoint_configuration_allowed(endpoint, reference_geom, observed_geom, *, definite_only=False):
+def endpoint_configuration_allowed(endpoint, reference_geom, observed_geom, *,
+                                   definite_only=False, require_assigned=False):
     """Compare configurations present in an endpoint and the discovery TS.
 
     Atom order and graph are fixed here. A centre becoming planar may lose its
     tag; it is not required to retain a fictitious R/S assignment. A definite
     opposite assignment still belongs to another configured endpoint channel.
+    For a proposed product minimum, require_assigned also rejects loss of a
+    configuration that was assigned in the starting product.
     """
     from rdkit import Chem
     actual = _molecules(endpoint, endpoint.geom)
@@ -172,13 +175,13 @@ def endpoint_configuration_allowed(endpoint, reference_geom, observed_geom, *, d
         for a, b, c in zip(stable.GetAtoms(), before.GetAtoms(), after.GetAtoms()):
             for tags in (tuple(int(atom.GetChiralTag()) for atom in (a, b, c)),
                          tuple(atom.GetAtomMapNum() for atom in (a, b, c))):
-                if all(tags) and tags[1] != tags[2]:
+                if all(tags[:2] if require_assigned else tags) and tags[1] != tags[2]:
                     return False
         for a, b, c in zip(stable.GetBonds(), before.GetBonds(), after.GetBonds()):
             tags = tuple(int(bond.GetStereo()) for bond in (a, b, c))
-            if definite_only and Chem.BondStereo.STEREOANY in tags:
-                continue
-            if all(tags) and tags[1] != tags[2]:
+            if definite_only:
+                tags = tuple(0 if tag == Chem.BondStereo.STEREOANY else tag for tag in tags)
+            if all(tags[:2] if require_assigned else tags) and tags[1] != tags[2]:
                 return False
     return True
 

@@ -133,6 +133,11 @@ and machine settings. Select `bimol_families: ["R_Addition_MultipleBond"]`
 for radical addition to double or triple bonds. Equivalent attachments are
 grouped; both attack faces and distinct product configurations are retained.
 
+With `conformer_search: 0`, one geometry per distinct addition product starts
+the L1 optimization and reverse beta scission. With `conformer_search: 1`,
+KinBot samples the product conformers and starts each mapped reverse search
+from the one L1 structure selected by KinBot's ordinary conformer search.
+
 ### Product complexes in MESS
 
 `me_skip_vdW` controls the final MESS network in both a single-well search and

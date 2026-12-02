@@ -22,7 +22,8 @@ WORKERS = [SEARCH, bimol.search_job('ethyl_pair'),
            bimol.validation_job('bimol/unique_candidates/candidate_1'),
            'product_spin/ethylidene_m1', 'pi_scission_0123456789abcdef0123',
            '12345_pi_adduct_0123456789abcdef0123', 'cyclo_scission_cyclohexene',
-           '12345_cyclo_adduct_cyclohexene']
+           '12345_cyclo_adduct_cyclohexene', 'insertion_scission_ethane',
+           '12345_insertion_adduct_ethane']
 
 
 def stopped_worker(tmp_path, monkeypatch, job=SEARCH, queue='slurm', bimolecular=True):

@@ -28,3 +28,8 @@ def test_barrierless_report_requires_current_version(tmp_path):
     path.write_text(json.dumps({'status': 'finished'}))
     with pytest.raises(ValueError, match='fresh directory'):
         read_report(path)
+
+
+def test_can_skip_barrierless_even_when_insertion_is_enabled(tmp_path):
+    par = read_input(tmp_path, bimol_families=['carbene_insertion'], skip_families=['barrierless'])
+    assert not enabled(par)

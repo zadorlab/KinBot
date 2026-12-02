@@ -175,6 +175,16 @@ For an ordinary unimolecular run starting from a five-membered ring, select
 `"families": ["r32_cycloaddition"]` to search for retro-1,3-dipolar
 cycloaddition. The default `"all"` family selection includes this search.
 
+### Carbene insertion into X–H bonds
+
+Select `carbene_insertion` in `bimol_families` for a neutral singlet carbene
+with two single-bonded substituents on carbon. KinBot runs `barrierless` first.
+For each distinct product still missing, it replaces X–H with X–C and C–H,
+optimizes the product at L1, and opens those bonds from the selected product
+conformer. For H₂ it uses the existing 1,1-H₂ elimination
+search. The IRC identifies the reactants and products of each saddle. An
+unsuccessful insertion search receives no assumed capture rate.
+
 ### Product complexes in MESS
 
 `me_skip_vdW` controls the final MESS network in both a single-well search and

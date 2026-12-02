@@ -1,5 +1,12 @@
 # Unreleased
 
+## Carbene reactions
+
+The new bimolecular `carbene_insertion` family searches neutral singlet
+carbene insertion into distinct X–H bonds, including H–H. Unforced association
+runs first. Remaining product configurations use an L1 reverse search and
+IRC assignment.
+
 ## Cycloaddition searches
 
 Unimolecular `r32_cycloaddition` opens neutral singlet five-membered

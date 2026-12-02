@@ -371,7 +371,11 @@ class BimolecularMESS(RecordRenderer):
 
         def eligible_energy(path):
             point = path['stationary_point']
-            return self.ground(point) if self._usable_model(point, self._depths(path)) else float('inf')
+            try:
+                self.rrho(point, self.reference, depths=self._depths(path))
+            except ValueError:
+                return float('inf')
+            return self.ground(point)
 
         for path in list(self.models['pathways']):
             reactant = self.nodes[path['reactant']]

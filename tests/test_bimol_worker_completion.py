@@ -21,7 +21,8 @@ SEARCH = bimol.search_job('ethyl_pair', sequential=True)
 WORKERS = [SEARCH, bimol.search_job('ethyl_pair'),
            bimol.validation_job('bimol/unique_candidates/candidate_1'),
            'product_spin/ethylidene_m1', 'pi_scission_0123456789abcdef0123',
-           '12345_pi_adduct_0123456789abcdef0123']
+           '12345_pi_adduct_0123456789abcdef0123', 'cyclo_scission_cyclohexene',
+           '12345_cyclo_adduct_cyclohexene']
 
 
 def stopped_worker(tmp_path, monkeypatch, job=SEARCH, queue='slurm', bimolecular=True):
@@ -129,6 +130,7 @@ def test_grace_starts_after_scheduler_recovers(tmp_path, monkeypatch, queue):
 @pytest.mark.parametrize('job,bimolecular', [(SEARCH, False),
     ('pi_scission_0123456789abcdef0123', False),
     ('12345_pi_adduct_0123456789abcdef0123', False),
+    ('cyclo_scission_cyclohexene', False), ('12345_cyclo_adduct_cyclohexene', False),
     ('ethyl_pair_l0_ts_1', True), ('ethyl_well', False), ('hir/ethyl_hir_0_0', True)])
 def test_existing_non_bimol_worker_status_is_unchanged(tmp_path, monkeypatch, job, bimolecular):
     qc, clock = stopped_worker(tmp_path, monkeypatch, job, bimolecular=bimolecular)

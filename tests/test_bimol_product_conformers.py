@@ -14,10 +14,14 @@ from kinbot import bimol_scission, optimize, reac_family
 from kinbot.conformers import Conformers
 from kinbot.species_routing import conformer_name, routing_name
 from tests.test_bimol_scission import setup_search
+from tests.test_bimol_cycloaddition import setup_search as cyclo_search
 
 
-def sampling_setup(tmp_path, monkeypatch, sampled_wins):
-    species, par, qc = setup_search(tmp_path, monkeypatch)
+def sampling_setup(tmp_path, monkeypatch, family, sampled_wins):
+    if family == 'pi':
+        species, par, qc = setup_search(tmp_path, monkeypatch)
+    else:
+        species, par, qc = cyclo_search(tmp_path, monkeypatch)
     par.update(conformer_search=1, multi_conf_tst=1, optical_population='racemic')
     bimol_scission.initialize_product_searches(species, par, qc)
 
@@ -58,10 +62,11 @@ def sampling_setup(tmp_path, monkeypatch, sampled_wins):
     return species, par, qc, created
 
 
+@pytest.mark.parametrize('family', ['pi', 'DA'])
 @pytest.mark.parametrize('sampled_wins', [False, True])
 def test_only_selected_product_conformer_starts_each_reverse_search(
-        tmp_path, monkeypatch, sampled_wins):
-    species, par, qc, sampling = sampling_setup(tmp_path, monkeypatch, sampled_wins)
+        tmp_path, monkeypatch, family, sampled_wins):
+    species, par, qc, sampling = sampling_setup(tmp_path, monkeypatch, family, sampled_wins)
     states = list(species.bimol_product_searches)
     starts = []
 
@@ -154,3 +159,38 @@ def test_conformers_only_stops_before_l2_and_rotors(tmp_path, monkeypatch):
     assert search.sconf == 1
     assert search.shigh == -1 and search.shir == -1
     assert not qc.qc_opt.called
+
+
+@pytest.mark.parametrize('calculator', ['gauss', 'qchem', 'orca', 'fc'])
+def test_product_ring_and_torsion_jobs_use_one_atom_order_namespace(
+        tmp_path, monkeypatch, calculator):
+    from kinbot.qc import QuantumChemistry
+
+    species, par, _ = cyclo_search(tmp_path, monkeypatch)
+    par.update(qc=calculator, fc_model_path='test-model',
+               use_sella=int(calculator == 'qchem'))
+    qc = QuantumChemistry(par, profile_backend=True)
+    qc.submit_qc = Mock(return_value=1)
+    point = species.bimol_product_searches[0]['point']
+    point.bimol_product_job = 'cyclo_product_atom_order'
+    Path('conf').mkdir(exist_ok=True)
+    confs = Conformers(point, par, qc)
+    qc.qc_conf(point, point.geom, 0)
+    assert Path(confs.get_job_name(0) + '.py').exists()
+    confs.cyc_conf_index = [0]
+    ring = point.cycle_chain[0]
+    qc.qc_ring_conf(point, point.geom,
+        [[ring[0] + 1, ring[1] + 1]], [], 0, 0)
+    assert Path(confs.get_job_name(0, cyc=1) + '.py').exists()
+    assert {call.args[0] for call in qc.submit_qc.call_args_list} == {
+        confs.get_job_name(0), confs.get_job_name(0, cyc=1)}
+
+
+def test_removed_product_limit_is_not_an_input_option(tmp_path, monkeypatch):
+    from kinbot.parameters import Parameters
+
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text(json.dumps(dict(barrier_threshold=100.,
+        bimol_adduct_conformers=1)))
+    with pytest.raises(IOError, match='does not recognize option'):
+        Parameters('input.json', show_warnings=False)

@@ -77,6 +77,8 @@ class Parameters:
             # and resume remaining poses if refinement fails or finds another product.
             # Set sequential=False to explore all poses before L1 selection.
             'bimol_search_kwargs': {},
+            # Pi additions start from optimized adducts and use ordinary beta scission.
+            'bimol_addition_search': 'scission',
             # Structural clustering thresholds for bimolecular networks
             'bimol_basin_rmsd': 0.15,
             'bimol_ts_rmsd': 0.10,
@@ -557,6 +559,8 @@ class Parameters:
                 for name, value in assumptions.items()):
             raise ValueError('optical_factor_assumptions requires exact state names with multiplier 1 or 2 and a one-line reason')
         if self.par['bimol']:
+            if self.par['bimol_addition_search'] not in {'scission', 'force'}:
+                err = 'bimol_addition_search must be scission or force.'
             from kinbot.bimol import validate_search_kwargs
             try:
                 validate_search_kwargs(self.par['bimol_search_kwargs'])

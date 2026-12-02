@@ -1270,6 +1270,9 @@ class ReactionGenerator:
                 from kinbot.bimol import release_final_ts_clusters, advance_pose_searches
                 release_final_ts_clusters(self.species, self.par)
                 pending_pose_search = advance_pose_searches(self.species, self.par, self.qc)
+                from kinbot.bimol_scission import advance_product_searches
+                pending_pose_search = (advance_product_searches(
+                    self.species, self.par, self.qc) or pending_pose_search)
 
             alldone = 1
             for index, instance in enumerate(self.species.reac_inst):

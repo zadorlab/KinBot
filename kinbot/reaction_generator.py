@@ -1172,37 +1172,12 @@ class ReactionGenerator:
                                     obj, final_status='l2_barrier_rejected',
                                     l2_barrier_excess=float(valid))
                                 continue
-                        if self.par['pes']:
-                            # verify if product is monomolecular, and if it is new
-                            if len(obj.products) == 1:
-                                st_pt = obj.prod_opt[0].species
-                                chemid = routing_key(st_pt)
-                                # if high level was requested, it is L2, otherwise L1
-                                rel_en = (st_pt.energy + st_pt.zpe - self.species.energy - self.species.zpe) * constants.AUtoKCAL
-                                logger.info(f'\tProduct {obj.instance_name} energy is {np.round(rel_en, 2)} kcal/mol.')
-                                if self.par['barrier_threshold_L2'] and self.par['high_level']:
-                                    new_barrier_threshold = None
-                                    new_barrier_threshold_L2 = self.par['barrier_threshold_L2'] - rel_en
-                                else:
-                                    new_barrier_threshold = self.par['barrier_threshold'] - rel_en
-                                    new_barrier_threshold_L2 = None
-                                dirwell = os.path.dirname(os.getcwd())
-                                jobs = open(dirwell + '/chemids', 'r').read().split('\n')
-                                jobs = [ji for ji in jobs]
-                                if not str(chemid) in jobs:
-                                    # this well is new, add it to the jobs
-                                    while 1:
-                                        try:
-                                            # try to open the file and write to it
-                                            logger.info(f'\tLaunching new KinBot as {chemid}')
-                                            pes.write_input(self.inp, obj.products[0], new_barrier_threshold, new_barrier_threshold_L2, dirwell, self.par['me'])
-                                            with open(dirwell + '/chemids', 'a') as f:
-                                                f.write('{}\n'.format(chemid))
-                                            break
-                                        except IOError:
-                                            # wait a second and try again
-                                            time.sleep(1)
-                                            pass
+                        # Continue from an optimized molecular product using
+                        # the same queue as association products without a TS.
+                        if self.par['pes'] and len(obj.products) == 1:
+                            pes.add_well(self.inp, self.species,
+                                         obj.prod_opt[0].species, self.par,
+                                         input_product=obj.products[0])
 
                         # check for wrong number of negative frequencies
                         neg_freq = 0
@@ -1337,6 +1312,13 @@ class ReactionGenerator:
             network.write_json()
             network.write_pesviewer()
             network.write_unique_ts()
+            if self.par.get('pes'):
+                from kinbot.bimol_association import association_products
+                for association in getattr(self.species, 'bimol_associations', []):
+                    products = association_products(association)
+                    if association.get('validated') and len(products) == 1:
+                        pes.add_well(self.inp, self.species,
+                                     products[0], self.par)
             for index, reaction in enumerate(self.species.reac_obj):
                 if self.species.reac_ts_done[index] == -1:
                     update_bimol_status(reaction, final_status='final_exported')

@@ -147,6 +147,9 @@ including H transfer. Once KinBot validates a barrierless channel, it skips
 new saddle searches for those same products and still tries other product
 configurations and spins.
 See `RELEASE_NOTES.md` for the search procedure and rate approximations.
+Use `pes input.json` to continue reaction searches from associated molecules.
+The initial worker keeps both reactants; each optimized adduct receives an
+ordinary molecular search with the same theory profiles.
 
 With `conformer_search: 0`, one geometry per distinct addition product starts
 the L1 optimization and reverse beta scission. With `conformer_search: 1`,

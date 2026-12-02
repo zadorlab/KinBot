@@ -3,7 +3,7 @@ import sys
 import logging
 
 from kinbot.reactions.reac_abstraction import Abstraction
-from kinbot.reactions.reac_carbene_insertion import CarbeneInsertion
+from kinbot.reactions.reac_carbene_insertion import CarbeneInsertion, addition_sites
 from kinbot.reactions.reac_bimol_addition import BimolecularAddition
 from kinbot.reactions.reac_bimol_cycloaddition import BimolecularCycloaddition
 from kinbot.species_routing import routing_name
@@ -222,7 +222,8 @@ class ReactionFinderBimol:
         name = 'R_Addition_MultipleBond'
         reactions = self.reactions.setdefault(name, [])
         identity = require_supported_identity(self.species)
-        for radical in np.flatnonzero(np.asarray(radA) == 1):
+        fragment = self.species.fragA if shiftA == 0 else self.species.fragB
+        for radical in addition_sites(fragment, bondA, radA):
             for attacked in range(natomB):
                 partners = np.flatnonzero(np.asarray(bondB)[attacked] > 1)
                 if not len(partners):

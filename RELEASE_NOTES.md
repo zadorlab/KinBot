@@ -3,7 +3,8 @@
 The new bimolecular `carbene_insertion` family searches neutral singlet
 carbene insertion into distinct X–H bonds, including H–H. Unforced association
 runs first. Remaining product configurations use an L1 reverse search and
-IRC assignment.
+IRC assignment. The radical π-addition family also accepts triplet carbene
+centres, allowing open-chain triplet products.
 
 Unimolecular `r32_cycloaddition` opens neutral singlet five-membered
 rings containing a candidate N, O or divalent S centre. KinBot stretches

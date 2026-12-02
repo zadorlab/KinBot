@@ -69,6 +69,29 @@ def test_two_faces_and_two_hydrogens_keep_four_configurations(tmp_path, monkeypa
     assert len({canonical_identity(s['point'])['id'] for s in methylene}) == 4
 
 
+def test_triplet_uses_abstraction_and_open_addition(tmp_path):
+    from kinbot.bimol_adducts import _product_bonds
+    input_file = tmp_path / 'input.json'
+    input_file.write_text('{"barrier_threshold": 100}')
+    par = Parameters(input_file, show_warnings=False).par
+    par.update(bimol=1, bimol_families=['carbene_insertion', 'abstraction', 'R_Addition_MultipleBond'])
+    for substrate in ('C', 'C=C'):
+        species = radical_pair(substrate, '[CH2]', 3)
+        ReactionFinderBimol(species, par, None).find_reactions()
+        assert 'carbene_insertion' not in species.reac_type
+        assert 'abstraction' in species.reac_type
+        if substrate == 'C=C':
+            addition = [r for r in species.reac_obj if r.family_name == 'R_Addition_MultipleBond']
+            assert addition
+            for reaction in addition:
+                bonds = list(_product_bonds(species, reaction.instance))
+                assert bonds
+                for bond, partner in bonds:
+                    c, target = reaction.instance[:2]
+                    assert bond[c, target] == bond[target, partner] == 1
+                    assert sum(bond[c]) == sum(bond[partner]) == 3
+
+
 def test_selecting_only_insertion_for_noncarbenes_does_no_qc():
     from kinbot.bimol_association import prepare
     species = pair('C', 'O')

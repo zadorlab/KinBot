@@ -21,7 +21,8 @@ class StationaryPoint:
     """
 
     def __init__(self, name, charge, mult, smiles='', structure=None, natom=0, 
-                 atom=None, geom=None, wellorts=0, fragA=None, fragB=None):
+                 atom=None, geom=None, wellorts=0, fragA=None, fragB=None,
+                 bimol_extra_distance=constants.BIMOL_EXTRA_DISTANCE):
         self.name = name
         self.mult = mult
         self.charge = charge
@@ -93,7 +94,7 @@ class StationaryPoint:
         self.reduced_freqs = []
 
         if len(self.geom) == 0:
-            self.get_geom()
+            self.get_geom(bimol_extra_distance=bimol_extra_distance)
         if self.natom == 0:
             self.natom = len(atom)
 
@@ -140,7 +141,7 @@ class StationaryPoint:
 
         return cls(name, charge, mult, geom=geom, atom=symbols)
 
-    def get_geom(self):
+    def get_geom(self, bimol_extra_distance=constants.BIMOL_EXTRA_DISTANCE):
         """
         Method reads the structure and converts it to a geometry
         or converts the SMILES to reproducible coordinates using RDKit
@@ -155,9 +156,9 @@ class StationaryPoint:
                 center = np.array([0., 0., 0.])
                 natom = len(self.structure[fr]) // 4
                 self.natom += natom
-                self.structure[fr] = np.reshape(self.structure[fr], (natom, 4))
-                self.atom = np.append(self.atom, self.structure[fr][:, 0])
-                geom = self.structure[fr][:, 1:4].astype(float)
+                structure = np.reshape(self.structure[fr], (natom, 4))
+                self.atom = np.append(self.atom, structure[:, 0])
+                geom = structure[:, 1:4].astype(float)
                 for g in geom:
                     center += g
                 center /= len(geom)
@@ -165,8 +166,22 @@ class StationaryPoint:
                 if fr == 0:
                     self.geom = geom
                 else:
-                    #geom[:, 0] += 1.1 * (self.fragA.maxdist + self.fragB.maxdist)  # push away 
-                    geom += 0.55 * (self.fragA.maxdist + self.fragB.maxdist)  # push away 
+                    # This structure identifies the disconnected reactants;
+                    # site-specific cones and rotations are generated later.
+                    # A size-only shift can put atomic O or Cl inside methane.
+                    size_a = len(self.geom)
+                    radii = covalent_radii[[atomic_numbers[atom] for atom in self.atom]]
+                    limits = radii[:size_a, None] + radii[None, size_a:]
+                    distances = limits + bimol_extra_distance
+                    for i, first in enumerate(self.atom[:size_a]):
+                        for j, second in enumerate(self.atom[size_a:]):
+                            cutoff = constants.st_bond.get(
+                                ''.join(sorted((first, second))), 1.2 * limits[i, j])
+                            # Even an explicitly short search gap must not
+                            # turn the startup representation into an adduct.
+                            distances[i, j] = max(distances[i, j], cutoff + .01)
+                    shift = np.max(self.geom[:, 0, None] - geom[None, :, 0] + distances)
+                    geom[:, 0] += shift
                     self.geom = np.concatenate((self.geom, geom))
         else:
             self.natom = len(self.structure) // 4

@@ -5,6 +5,7 @@ import logging
 from kinbot import kb_path
 from kinbot import modify_geom
 from kinbot import geometry
+from kinbot.reactions.reac_Diels_alder_addition import DielsAlder
 from kinbot.profiled_qc import MissingL1Result
 from kinbot.utils import get_unique_list_of_lists, plain_symbols, plain_geometry
 
@@ -227,6 +228,8 @@ def carry_out_reaction(rxn, step, command, bimol=0, *, use_last_scan_point=False
 
 def prepare_constraints(rxn, step, geom):
     """Apply the family's coordinate changes before each constrained optimization."""
+    if step == 0 and isinstance(rxn, DielsAlder) and getattr(rxn, 'product_minimum_valid', True):
+        geom = rxn.prepare_opening(geom)
     step, fix, change, release = rxn.get_constraints(step, geom)
     logger.debug(f'status of constraints step {step} fix {fix} chage {change} release {release}')
 

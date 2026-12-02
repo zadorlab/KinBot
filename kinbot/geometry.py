@@ -1,10 +1,26 @@
 import copy
 import numpy as np
+from ase.data import atomic_numbers, covalent_radii
 from numpy.typing import NDArray
 from typing import Any
 import math
 
 from kinbot import constants
+
+
+def _bond_limit(first, second):
+    for key in (first + second, second + first):
+        if key in constants.st_bond:
+            return float(constants.st_bond[key])
+    return float(1.2 * (covalent_radii[atomic_numbers[first]]
+                        + covalent_radii[atomic_numbers[second]]))
+
+
+def covalent_bonds(atoms):
+    """Return atom pairs within KinBot's covalent distance thresholds."""
+    return {(i, j) for i in range(len(atoms)) for j in range(i + 1, len(atoms))
+            if atoms.get_distance(i, j) < _bond_limit(atoms[i].symbol,
+                                                       atoms[j].symbol)}
 
 
 def perturb_geometry(geom):

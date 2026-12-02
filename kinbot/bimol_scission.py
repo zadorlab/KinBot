@@ -446,6 +446,7 @@ def advance_product_searches(species, par, qc):
                 from kinbot.reactions.reac_bimol_cycloaddition import reverse_reaction
                 state['scission'] = reverse_reaction(copy.copy(point), qc, par,
                     state['seed'], reverse_name)
+                state['scission'].product_minimum_valid = state.get('product_minimum_valid', True)
             else:
                 state['scission'] = RAdditionMultipleBond(point, qc, par,
                     state['seed']['instance'], reverse_name)

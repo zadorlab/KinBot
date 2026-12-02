@@ -22,12 +22,13 @@ import numpy as np
 import rmsd
 from ase import Atoms
 from ase.constraints import ExternalForce
-from ase.data import atomic_numbers, covalent_radii, vdw_radii
+from ase.data import covalent_radii, vdw_radii
 from ase.io import read, write
 from ase.optimize import BFGS
 from sella import IRC as SellaIRC
 from sella import Sella
 
+from kinbot.geometry import covalent_bonds as _bond_graph
 from kinbot.calculation import load_calculation_record, selected_calculation_job
 from kinbot import constants, frequencies, geometry
 from kinbot.stationary_pt import StationaryPoint
@@ -766,20 +767,6 @@ def approach_directions(axis, settings):
             yield unit_vector(math.cos(theta) * axis + math.sin(theta)
                               * (math.cos(phi) * first
                                  + math.sin(phi) * second))
-
-
-def _bond_limit(first, second):
-    for key in (first + second, second + first):
-        if key in constants.st_bond:
-            return float(constants.st_bond[key])
-    return float(1.2 * (covalent_radii[atomic_numbers[first]]
-                        + covalent_radii[atomic_numbers[second]]))
-
-
-def _bond_graph(atoms):
-    return {(i, j) for i in range(len(atoms)) for j in range(i + 1, len(atoms))
-            if atoms.get_distance(i, j) < _bond_limit(atoms[i].symbol,
-                                                       atoms[j].symbol)}
 
 
 def _expected_graphs(species, formed_bonds, broken_bonds):

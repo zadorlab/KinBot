@@ -14,7 +14,15 @@ torsional conformer searches also run on each product. Each mapped reverse
 reaction starts from the single L1 structure selected by KinBot's ordinary
 conformer search, which can retain the original optimized product.
 This also applies to reverse beta scission for radical pi-bond additions.
-Reverse searches start from the optimized product coordinates.
+For a retro-Diels–Alder search from a flexible cyclohexene, KinBot folds a
+copy of the selected ring toward a boat before stretching the two breaking
+bonds. KinBot tries up to three MMFF94 folds and keeps those that preserve
+all bonds and stereochemistry. The fold with the smallest heavy-atom RMS
+displacement supplies one L1 opening search. If none passes, the search
+uses the original geometry.
+This applies both when the input is the ring and when KinBot builds the
+ring from the diene and dienophile. The optimized well supplies its energy
+and frequencies.
 Equivalent minima use one reverse search for
 the same bond cut, while different product configurations remain distinct.
 If a bimolecular reverse scan reaches its last point without selecting a

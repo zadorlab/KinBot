@@ -18,6 +18,7 @@ from rdkit.Chem import AllChem
 from kinbot import geometry
 from kinbot.bimol import open_directions, rotate_between, unit_vector
 from kinbot.reactions.reac_bimol_addition import _normals, _roles
+from kinbot.reactions.reac_carbene_insertion import addition_sites
 from kinbot.stationary_pt import StationaryPoint
 from kinbot.stereo_identity import (_molecules, _strings, canonical_identity,
                                    endpoint_configuration_allowed)
@@ -32,7 +33,11 @@ def _product_bonds(species, instance):
     seen = set()
     for bond_a, rad_a in zip(species.fragA.bonds, species.fragA.rads):
         for bond_b, rad_b in zip(species.fragB.bonds, species.fragB.rads):
-            if np.concatenate((rad_a, rad_b))[radical] != 1:
+            if radical < size:
+                eligible = radical in addition_sites(species.fragA, bond_a, rad_a)
+            else:
+                eligible = radical - size in addition_sites(species.fragB, bond_b, rad_b)
+            if not eligible:
                 continue
             bond = np.zeros((species.natom, species.natom), dtype=int)
             bond[:size, :size], bond[size:, size:] = bond_a, bond_b

@@ -185,6 +185,12 @@ conformer. For H₂ it uses the existing 1,1-H₂ elimination
 search. The IRC identifies the reactants and products of each saddle. An
 unsuccessful insertion search receives no assumed capture rate.
 
+For triplet methylene, use `abstraction` for H transfer and
+`R_Addition_MultipleBond` for radical addition to a multiple bond. Set the
+fragment and total multiplicities for the surface of interest. For example,
+triplet CH₂ + ethene can give the open triplet •CH₂–CH₂–CH₂•.
+These searches follow one spin surface.
+
 ### Product complexes in MESS
 
 `me_skip_vdW` controls the final MESS network in both a single-well search and

@@ -13,6 +13,14 @@ def carbene_centers(fragment, bond, rad):
             and sum(bond[i]) == 2 and (bond[i] == 1).sum() == 2]
 
 
+def addition_sites(fragment, bond, rad):
+    """Triplet carbenes can use one unpaired electron for a pi addition."""
+    sites = list(np.flatnonzero(np.asarray(rad) == 1))
+    if fragment.mult == 3 and fragment.charge == 0:
+        sites.extend(carbene_centers(fragment, bond, rad))
+    return sites
+
+
 class CarbeneInsertion(BimolecularReaction):
     family_name = 'carbene_insertion'
 

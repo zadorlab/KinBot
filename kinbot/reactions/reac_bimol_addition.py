@@ -211,25 +211,13 @@ def generate_encounters_opposite(species, geom_a, geom_b, instance, settings):
 
 def product_matches(species, geom, formed_bonds):
     """Require addition bond orders, allowing every reactant resonance form."""
-    radical, attacked = formed_bonds[0]
-    size = species.fragA.natom
+    from kinbot.bimol_adducts import _product_bonds
     product = StationaryPoint('addition_product', species.charge, species.mult,
                               atom=species.atom, geom=np.asarray(geom))
     product.characterize()
-    for bond_a, rad_a in zip(species.fragA.bonds, species.fragA.rads):
-        for bond_b, rad_b in zip(species.fragB.bonds, species.fragB.rads):
-            if np.concatenate((rad_a, rad_b))[radical] != 1:
-                continue
-            bond = np.zeros((species.natom, species.natom), dtype=int)
-            bond[:size, :size], bond[size:, size:] = bond_a, bond_b
-            for partner in np.flatnonzero(bond[attacked] > 1):
-                expected = bond.copy()
-                expected[radical, attacked] = expected[attacked, radical] = 1
-                expected[attacked, partner] -= 1
-                expected[partner, attacked] -= 1
-                if any(np.array_equal(expected, matrix) for matrix in product.bonds):
-                    return True
-    return False
+    return any(np.array_equal(expected, matrix)
+               for expected, _ in _product_bonds(species, formed_bonds[0])
+               for matrix in product.bonds)
 
 
 class BimolecularAddition(BimolecularReaction):

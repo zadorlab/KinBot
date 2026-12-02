@@ -3,6 +3,7 @@ import sys
 import logging
 
 from kinbot.reactions.reac_abstraction import Abstraction
+from kinbot.reactions.reac_carbene_insertion import CarbeneInsertion
 from kinbot.reactions.reac_bimol_addition import BimolecularAddition
 from kinbot.reactions.reac_bimol_cycloaddition import BimolecularCycloaddition
 from kinbot.species_routing import routing_name
@@ -99,6 +100,13 @@ class ReactionFinderBimol:
             name, instance = recipe['family'], list(recipe['instance'])
             self._cycloadditions[name, tuple(instance)] = recipe
             self.reactions.setdefault(name, []).append(instance)
+
+        from kinbot.bimol_insertion import find_insertions
+        self._insertions = {}
+        for recipe in find_insertions(self.species, self.par):
+            instance = recipe['instance']
+            self._insertions[tuple(instance)] = recipe['metadata']
+            self.reactions.setdefault('carbene_insertion', []).append(instance)
 
         for name in self.reactions:
             self.reaction_matrix(self.reactions[name], name) 
@@ -266,7 +274,7 @@ class ReactionFinderBimol:
         reac_name: the base name of the file to run - created for each reaction later
         """
         
-        classes = {'abstraction': Abstraction,
+        classes = {'abstraction': Abstraction, 'carbene_insertion': CarbeneInsertion,
                    'R_Addition_MultipleBond': BimolecularAddition}
         for instance in reac_list:
             # Each face needs its own sequential search: finding a saddle on
@@ -287,6 +295,8 @@ class ReactionFinderBimol:
                     reaction.addition_face = face
                 metadata = (recipe.get('metadata', {}) if recipe is not None else
                             self.site_metadata.get(tuple(instance), {}))
+                if reac_id == 'carbene_insertion':
+                    metadata = self._insertions[tuple(instance)]
                 for key, value in metadata.items():
                     setattr(reaction, key, value)
                 if recipe is not None and not hasattr(reaction, 'site_degeneracy'):

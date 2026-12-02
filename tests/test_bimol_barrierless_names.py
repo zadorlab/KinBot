@@ -26,6 +26,12 @@ def test_barrierless_family_and_options(tmp_path, name):
     assert par['fc_compile'] is False
 
 
+@pytest.mark.parametrize('skip', ['association', 'barrierless'])
+def test_can_skip_barrierless_even_when_insertion_is_enabled(tmp_path, skip):
+    par = read_input(tmp_path, bimol_families=['carbene_insertion'], skip_families=[skip])
+    assert not enabled(par)
+
+
 def test_conflicting_pose_budgets_are_rejected(tmp_path):
     with pytest.raises(OSError, match='specify different values'):
         read_input(tmp_path, bimol_association_kwargs={'max_poses': 8},

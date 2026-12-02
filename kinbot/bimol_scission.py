@@ -43,6 +43,14 @@ def _read_product_search(path):
     return saved
 
 
+def _product_kind(reaction):
+    if hasattr(reaction, 'cycloaddition'):
+        return 'cyclo'
+    if getattr(reaction, 'family_name', None) == 'carbene_insertion':
+        return 'insertion'
+    return 'pi'
+
+
 def initialize_product_searches(species, par, qc):
     """Prepare one geometry per product configuration and reverse bond cut."""
     species.bimol_product_searches = []
@@ -53,7 +61,7 @@ def initialize_product_searches(species, par, qc):
     covered = covered_product_keys(species)
     additions = [(index, reaction) for index, reaction in enumerate(species.reac_obj)
                  if getattr(reaction, 'bimol_search', False)
-                 and (hasattr(reaction, 'cycloaddition') or (
+                 and (_product_kind(reaction) != 'pi' or (
                      getattr(reaction, 'family_name', None) == 'R_Addition_MultipleBond'
                      and par.get('bimol_addition_search', 'auto') in {'auto', 'scission'}))
                  and (not getattr(reaction, 'association_covered', None)
@@ -61,8 +69,10 @@ def initialize_product_searches(species, par, qc):
     if not additions:
         return
     for index, reaction in additions:
-        cycloaddition = hasattr(reaction, 'cycloaddition')
-        if cycloaddition:
+        kind = _product_kind(reaction)
+        if kind == 'insertion':
+            from kinbot.bimol_insertion import enumerate_adducts
+        elif kind == 'cyclo':
             from kinbot.bimol_cycloaddition import enumerate_adducts
         else:
             from kinbot.bimol_adducts import enumerate_adducts
@@ -90,8 +100,9 @@ def initialize_product_searches(species, par, qc):
                 # Older search names identify openings from every sampled conformer.
                 requested['reverse_start_conformer'] = 'lowest'
             requested['atom_labels'] = _fragment_labels(species)
-            if cycloaddition:
+            if kind != 'pi':
                 requested['reverse_family'] = seed['reverse_family']
+            if kind == 'cyclo':
                 requested['product_formal_charges'] = list(map(int, seed['formal_charges']))
                 # Different input records give new job names, so an old
                 # unoptimized opening cannot replace this minimum's search.
@@ -111,12 +122,12 @@ def initialize_product_searches(species, par, qc):
                     raise ValueError(f'{directory}: product search input changed.')
             else:
                 _json(result_file, dict(input=requested, search_level='L1',
-                    search_method=('cycloadduct followed by its mapped reverse reaction'
-                                   if cycloaddition else
-                                   'optimized adduct followed by ordinary beta scission'),
+                    search_method={'cyclo': 'cycloadduct followed by its mapped reverse reaction',
+                                   'insertion': 'optimized product followed by reverse X-H insertion',
+                                   'pi': 'optimized adduct followed by ordinary beta scission'}[kind],
                     phase='adduct', scission_step=0))
                 write(directory / 'input.xyz', Atoms(species.atom, positions=seed['geom']))
-            job = routing_name(point) + f'_{"cyclo" if cycloaddition else "pi"}_adduct_{digest}'
+            job = routing_name(point) + f'_{kind}_adduct_{digest}'
             # One initial optimization is sufficient for a product in this
             # atom order. Different mapped cuts can reuse its conformers.
             for previous in species.bimol_product_searches:
@@ -133,7 +144,7 @@ def initialize_product_searches(species, par, qc):
             state['scan_energies'] = saved.get('scission_scan_energies', [])
             state['scan_recorded_step'] = saved.get('scission_scan_recorded_step', -1)
             if saved.get('phase') in {'product_failed', 'duplicate_minimum', 'scission_failed'}:
-                reverse_name = ('cyclo_scission_' if cycloaddition else 'pi_scission_') + digest
+                reverse_name = f'{kind}_scission_{digest}'
                 state['done'] = not (saved.get('phase') == 'duplicate_minimum'
                     and qc.for_level('l1').check_qc(reverse_name) != 0)
             species.bimol_product_searches.append(state)
@@ -208,7 +219,7 @@ def _minimum(state, species, qc, job=None, *, imagfreq_threshold=50.):
             and not endpoint_configuration_allowed(reference, reference.geom, point.geom,
                                                    definite_only=True, require_assigned=True)):
         raise ValueError('Product optimization changed a specified stereochemical configuration.')
-    if not hasattr(state['reaction'], 'cycloaddition'):
+    if _product_kind(state['reaction']) == 'pi':
         first, second, third = state['seed']['instance']
         if not any(rad[first] > 0 and matrix[first, second] > 0
                    and matrix[second, third] > 0
@@ -270,7 +281,11 @@ def _duplicate_minimum(state, states, point, par):
 def _promote(species, par, qc, state):
     parent = state['reaction']
     name = state['scission'].instance_name
-    variant = type(parent)(species, qc, par, parent.instance, name)
+    insertion = _product_kind(parent) == 'insertion'
+    instance = state['seed']['instance'] if insertion else parent.instance
+    variant = type(parent)(species, qc, par, instance, name)
+    if insertion:
+        variant.expected_insertion_product = canonical_identity(state['point'])
     if hasattr(parent, 'cycloaddition'):
         variant.cycloaddition = copy.deepcopy(parent.cycloaddition)
         variant.expected_cycloadduct = canonical_identity(state['point'], state['seed']['geom'])
@@ -280,7 +295,7 @@ def _promote(species, par, qc, state):
     variant.product_search_endpoints = [species, state['minimum']]
     variant.pose_search_policy = dict(mode=(
         'L1 reverse cycloaddition' if hasattr(parent, 'cycloaddition') else
-        'L1 beta scission of optimized adduct'),
+        'L1 reverse X-H insertion' if insertion else 'L1 beta scission of optimized adduct'),
         product_job=state['job'], scission_job=name,
         scission_instance=list(map(int, state['seed']['instance'])),
         product_sampling_complete=parent.product_enumeration.get('complete', False))
@@ -292,6 +307,8 @@ def _promote(species, par, qc, state):
     values = dict(state['values'], reac_step=variant.max_step + 1,
         reac_ts_done=1, reac_scan_energy=[], reac_ts_geom=0, reac_ts_freq=0,
         reac_name=name, reac_obj=variant)
+    if insertion:
+        values['reac_inst'] = instance
     for field in _REACTION_FIELDS:
         getattr(species, field).append(values[field])
     _record(state, phase='promoted', scission_job=name, final_status='l1_saddle_ready')
@@ -339,7 +356,7 @@ def _reverse_scan_step(state, backend):
 
 
 def advance_product_searches(species, par, qc):
-    """Advance ordinary queued L1 minima and beta-scission calculations."""
+    """Advance L1 product optimizations and the reverse saddle searches."""
     states = getattr(species, 'bimol_product_searches', [])
     if not states:
         return False
@@ -423,8 +440,8 @@ def advance_product_searches(species, par, qc):
                 selected = state['initial_job']
             state.update(job=selected, selected_product_job=selected)
             _record(state, selected_product_job=selected)
-        reverse_name = ('cyclo_scission_' if hasattr(state['reaction'], 'cycloaddition')
-                        else 'pi_scission_') + state['digest']
+        kind = _product_kind(state['reaction'])
+        reverse_name = f'{kind}_scission_' + state['digest']
         if 'scission' not in state and state['step'] > 0:
             # A queued continuation reuses the same job name. Wait for its own
             # database row even when an earlier step already has a done stamp.
@@ -442,7 +459,10 @@ def advance_product_searches(species, par, qc):
                 continue
         if 'scission' not in state:
             point = state['minimum']
-            if hasattr(state['reaction'], 'cycloaddition'):
+            if kind == 'insertion':
+                from kinbot.bimol_insertion import reverse_reaction
+                state['scission'] = reverse_reaction(point, qc, par, state['seed'], reverse_name, species)
+            elif kind == 'cyclo':
                 from kinbot.reactions.reac_bimol_cycloaddition import reverse_reaction
                 state['scission'] = reverse_reaction(copy.copy(point), qc, par,
                     state['seed'], reverse_name)
@@ -726,7 +746,7 @@ def advance_addition_fallbacks(species, par, qc):
         return True
     for status, reaction in zip(species.reac_ts_done, species.reac_obj):
         if (not hasattr(reaction, 'product_search_result')
-                or hasattr(reaction, 'cycloaddition')):
+                or _product_kind(reaction) != 'pi'):
             continue
         if status == -998 and hasattr(reaction, 'final_representative'):
             index = species.reac_name.index(reaction.final_representative)

@@ -4,7 +4,7 @@ import pickle
 from ase import Atoms
 
 from fairchem.core import FAIRChemCalculator
-from kinbot.fairchem_utils import load_predictor, constrained_ts_step, remaining_beta_steps
+from kinbot.fairchem_utils import load_predictor, constrained_ts_step, remaining_reverse_steps
 
 if os.path.isfile('{label}_sella.log'):
     os.remove('{label}_sella.log')
@@ -22,7 +22,7 @@ try:
     mol.calc = FAIRChemCalculator(load_predictor('{fc_model_path}', '{fc_device}', compile_model={fc_compile}), task_name='{fc_task_name}')
     energy = constrained_ts_step(mol, {fix}, '{label}', {sella_kwargs}, propagate_errors=search_from_product)
     if reverse:
-        energy = remaining_beta_steps(mol, reverse, '{label}', {sella_kwargs})
+        energy = remaining_reverse_steps(mol, reverse, '{label}', {sella_kwargs})
     data = {{'energy': energy, 'status': 'normal'}}
 except Exception as error:
     if not search_from_product:

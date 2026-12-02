@@ -251,7 +251,7 @@ def constrained_ts_step(mol, fixed, label, sella_kwargs, *, propagate_errors=Fal
     return energy
 
 
-def remaining_beta_steps(mol, reverse, label, sella_kwargs):
+def remaining_reverse_steps(mol, reverse, label, sella_kwargs):
     """Use the same fixed-composition calculator for the rest of this bond cut."""
     import numpy as np
     from kinbot.reac_family import prepare_constraints
@@ -263,7 +263,13 @@ def remaining_beta_steps(mol, reverse, label, sella_kwargs):
         atom=mol.get_chemical_symbols(), geom=np.asarray(reverse['product_geom']))
     product.characterize()
     product.bond = np.asarray(reverse['bond'])
-    reaction = RAdditionMultipleBond(product, None, {}, reverse['instance'], label)
+    if reverse.get('family') == 'r12insertion':
+        from kinbot.reactions.reac_r12_insertion_R import R12Insertion
+        reaction = R12Insertion(product, None, {}, reverse['instance'], label)
+        if 'insertion_distances' in reverse:
+            reaction.insertion_distances = reverse['insertion_distances']
+    else:
+        reaction = RAdditionMultipleBond(product, None, {}, reverse['instance'], label)
     reaction.reactant_bond = np.asarray(reverse['fixed_bonds'])
     for step in range(1, reaction.max_step):
         _, geom, fix, _, _ = prepare_constraints(reaction, step, mol.positions.copy())
@@ -272,3 +278,7 @@ def remaining_beta_steps(mol, reverse, label, sella_kwargs):
         energy = constrained_ts_step(mol, get_unique_list_of_lists(fix),
             label, sella_kwargs, propagate_errors=True)
     return energy
+
+
+# Previously generated FairChem workers import the original function name.
+remaining_beta_steps = remaining_reverse_steps

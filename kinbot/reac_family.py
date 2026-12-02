@@ -41,8 +41,9 @@ def carry_out_reaction(rxn, step, command, bimol=0, *, use_last_scan_point=False
                       if worker_par.get('bimol') and getattr(rxn, 'search_from_product', False)
                       else {})
     from kinbot.reactions.reac_R_Addition_MultipleBond import RAdditionMultipleBond
+    from kinbot.reactions.reac_r12_insertion_R import R12Insertion
     together = (bool(search_options) and qc.qc == 'fc' and not qc.use_sella
-                and type(rxn) is RAdditionMultipleBond and not reuse_only)
+                and type(rxn) in (RAdditionMultipleBond, R12Insertion) and not reuse_only)
     if step > 0:
         status = qc.check_qc(rxn.instance_name)
         if search_options and status in (0, 'error'):
@@ -158,6 +159,10 @@ def carry_out_reaction(rxn, step, command, bimol=0, *, use_last_scan_point=False
                            product_geom=plain_geometry(rxn.species.geom),
                            bond=rxn.species.bond.tolist(),
                            fixed_bonds=rxn.species.bonds[0].tolist())
+            if type(rxn) is R12Insertion:
+                reverse['family'] = rxn.family_name
+                if hasattr(rxn, 'insertion_distances'):
+                    reverse['insertion_distances'] = [float(d) for d in rxn.insertion_distances]
         template = template.format(reverse=reverse, label=rxn.instance_name, bimol=template_bimol,
                                 frequency_mode=qc.frequency_mode, optimizer=qc.optimizer,
                                 profiled=qc.theory_level is not None,

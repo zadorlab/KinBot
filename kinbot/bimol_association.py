@@ -625,13 +625,17 @@ def run_search(species, conformers_a, conformers_b, calculator, directory,
 def enabled(par):
     families = set(par.get('bimol_families', ()))
     skipped = set(par.get('skip_families', ()))
-    return bool(par.get('bimol') and families & {'barrierless', 'association', 'all'}
+    insertion = 'carbene_insertion' in families and 'carbene_insertion' not in skipped
+    return bool(par.get('bimol') and (families & {'barrierless', 'association', 'all'} or insertion)
                 and not skipped & {'barrierless', 'association'})
 
 
 def prepare(species, par, qc):
     """Run the barrierless search before the saddle searches."""
     if not enabled(par):
+        return
+    if (not {'barrierless', 'association', 'all'}.intersection(par.get('bimol_families', ()))
+            and 'carbene_insertion' not in species.reac_type):
         return
     options = settings(par.get('bimol_barrierless_kwargs', {}))
     if par.get('bimol_barrierless_branching', 'equal') != 'equal':

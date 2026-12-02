@@ -1,3 +1,5 @@
+import copy
+
 import numpy as np
 import os
 import logging
@@ -65,7 +67,14 @@ class IRC:
         prod_hit = None
         product_matches_expected = False
         st_pts = [None, None]
-        reference_identity = require_supported_identity(self.rxn.species)
+        reference = self.rxn.species
+        insertion = self.par['bimol'] and getattr(self.rxn, 'family_name', '') == 'carbene_insertion'
+        if insertion:
+            from kinbot.bimol_scission import _fragment_labels
+            # Input fragment labels may exist only on the two isolated molecules.
+            reference = copy.copy(reference)
+            _fragment_labels(self.rxn.species, reference)
+        reference_identity = require_supported_identity(reference)
         for i, direction in enumerate(directions):
             irc_name = '{}_IRC_{}_prod'.format(instance_name, direction[0])
             err, geom = self.qc.get_qc_geom(irc_name,
@@ -84,8 +93,8 @@ class IRC:
                                    self.rxn.species.mult,
                                    atom=self.rxn.species.atom,
                                    geom=geom)
-            if hasattr(self.rxn.species, 'isotopes'):
-                temp.isotopes = list(self.rxn.species.isotopes)
+            if hasattr(reference, 'isotopes'):
+                temp.isotopes = list(reference.isotopes)
             temp.characterize()
             if self.par['bimol'] and hasattr(self.rxn, 'cycloaddition'):
                 # Dipole charges can change during ring closure. Copy the
@@ -106,6 +115,14 @@ class IRC:
                     for second in range(first + 1, temp.natom)
                     if temp.bond01[first][second]
                 }
+                if insertion and hasattr(reference, 'formal_charges'):
+                    # On inserting a neutral carbene the atom charges are conserved.
+                    # A different reaction can move charge to a different atom.
+                    if graph in (reactant_graph, product_graph) or any(
+                            graph == _expected_graphs(reference, change['formed_bonds'],
+                                                     change['broken_bonds'])[1]
+                            for change in search.get('equivalent_bond_changes', ())):
+                        temp.formal_charges = list(reference.formal_charges)
                 if graph == reactant_graph and identity_matches(
                         reference_identity, require_supported_identity(temp),
                         self.par.get('optical_population', 'specified')):
@@ -139,10 +156,10 @@ class IRC:
             left = ini_well_hit if connected else min(
                 range(2), key=lambda i: (identities[i]['id'], tuple(st_pts[i].bond01.ravel())))
             right = 1 - left
-            target = getattr(self.rxn, 'expected_cycloadduct', None)
+            target = (getattr(self.rxn, 'expected_cycloadduct', None)
+                      or getattr(self.rxn, 'expected_insertion_product', None))
             if connected and product_matches_expected and target is not None:
-                # Opening an endo ring can reach its exo diastereomer. Keep
-                # that pathway under the configuration its IRC actually found.
+                # An IRC can reach another stereoisomer with the same bonds.
                 reflected = (self.par.get('optical_population') == 'racemic'
                              and identities[left]['id'] != reference_identity['id'])
                 key = 'mirror_id' if reflected else 'id'

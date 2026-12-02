@@ -1,5 +1,10 @@
 # Unreleased
 
+The new bimolecular `carbene_insertion` family searches neutral singlet
+carbene insertion into distinct X–H bonds, including H–H. Unforced association
+runs first. Remaining product configurations use an L1 reverse search and
+IRC assignment.
+
 Unimolecular `r32_cycloaddition` opens neutral singlet five-membered
 rings containing a candidate N, O or divalent S centre. KinBot stretches
 the two single bonds separating a three-atom 1,3-dipole from a two-atom

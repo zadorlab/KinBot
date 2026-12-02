@@ -79,3 +79,64 @@ def distance(atom, aa, cc):
         else: return 3.
     else: 
         return 3.
+
+
+import math
+
+import numpy as np
+from ase import Atoms
+from ase.data import atomic_numbers, covalent_radii
+
+from kinbot import geometry
+from kinbot.bimol import (GOLDEN_ANGLE, approach_directions, open_directions,
+                          rotate_between, unit_vector)
+
+
+def _roles(species, instance):
+    """Map combined abstraction indices onto donor and abstractor fragments."""
+    size_a = species.fragA.natom
+
+    def locate(index):
+        return (0, index) if index < size_a else (1, index - size_a)
+
+    abstractor = locate(instance[0])
+    hydrogen = locate(instance[1])
+    donor = locate(instance[2])
+    if hydrogen[0] != donor[0] or abstractor[0] == donor[0]:
+        raise ValueError('Invalid bimolecular abstraction atom assignment.')
+    return abstractor, hydrogen, donor
+
+
+def generate_encounters(species, geom_a, geom_b, instance, settings):
+    """Place the abstractor around the donor-H approach axis."""
+    fragments = [species.fragA, species.fragB]
+    geometries = [np.asarray(geom_a), np.asarray(geom_b)]
+    abstractor, hydrogen, donor = _roles(species, instance)
+    donor_geom = geometries[donor[0]]
+    abstractor_geom = geometries[abstractor[0]]
+    dh_axis = unit_vector(
+        donor_geom[hydrogen[1]] - donor_geom[donor[1]])
+    element = fragments[abstractor[0]].atom[abstractor[1]]
+    distance = (covalent_radii[atomic_numbers[element]]
+                + covalent_radii[atomic_numbers['H']]
+                + settings['encounter_extra_distance'])
+    pose = 0
+    for open_direction in open_directions(
+            fragments[abstractor[0]], abstractor_geom, abstractor[1]):
+        for approach in approach_directions(dh_axis, settings):
+            radical_position = donor_geom[hydrogen[1]] + distance * approach
+            incoming = -approach
+            centered = abstractor_geom - abstractor_geom[abstractor[1]]
+            centered = centered @ rotate_between(open_direction, incoming).T
+            centered = centered @ geometry.rotation_matrix(
+                incoming, pose * GOLDEN_ANGLE).T
+            combined = [None, None]
+            combined[donor[0]] = donor_geom
+            combined[abstractor[0]] = centered + radical_position
+            yield Atoms(species.atom, positions=np.vstack(combined)), {
+                'pose': pose,
+                'angle': math.degrees(math.acos(np.clip(
+                    np.dot(-dh_axis, approach), -1., 1.))),
+                'distance': float(distance),
+            }
+            pose += 1

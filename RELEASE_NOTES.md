@@ -129,6 +129,31 @@ molecule. This affected reaction filtering and path selection; retained MESS
 PST energies were calculated separately. Summaries and PES also use the
 corresponding reactant and product energies when L3 results are available.
 
+## H-abstraction encounter and product handling
+
+Keep the two input fragments separated during initial assembly, including
+methane with atomic O or Cl. Force searches start farther apart, continue
+past the first connectivity change, and try that change geometry first.
+Keep remaining poses available after an archived saddle or failed refinement.
+Use ordinary fragment optimizations to compare allowed charge/spin states
+by final energy plus ZPE, replacing redundant spin single-point workers.
+Keep actual IRC connections, including unexpected products, in the network.
+
+With `correct_submerged: 0`, preserve below-well pathways for MESS to diagnose.
+Bimolecular TS copies retain only C-H-C bridges confirmed at both endpoints
+and still present in the current geometry. Relaxed L0 cation endpoints use
+the same validated bridge connectivity as their input fragments; force-path
+connectivity thresholds are unchanged. Both MESS writers use the same
+ion-H2 capture potential; their existing rotational and optical divisors
+remain consistent with the separated fragments.
+
+## Bimolecular calculation diagnostics
+
+Bimolecular FairChem TS failures now retain the optimization convergence flag
+and checked frequencies. The log distinguishes failed optimization from rejected
+frequencies instead of reporting both as an invalid geometry; acceptance checks
+and retries are unchanged.
+
 ## Conformer restart shortcut for every QC code
 
 A finished conformer search is recognised on restart by the output file
@@ -309,6 +334,26 @@ reports missing force-field parameters or incomplete refinement; QC can still
 use the generated coordinates. Disconnected fragments are placed apart so
 the generated coordinates do not create false bonds between them. OpenBabel
 remains in use for other helpers.
+
+## Bimolecular worker startup and endpoint properties
+
+ORCA L0 search and validation scripts now launch the complete worker path
+from the calculation directory, including with a queue header that changes
+directory. Product-spin workers use the same directory treatment.
+
+At L1, FairChem endpoints must have a successful endpoint optimization before
+KinBot can retain them as bound complexes. Missing or false convergence records
+omit the optional complex; they do not change the allowance for early IRC
+termination.
+
+Q-Chem's own bimolecular IRC worker now calculates harmonic frequencies and
+ZPE at each optimized endpoint before publishing a complete result. Failed
+endpoint optimizations or frequency calculations remain errors. Ordinary
+unimolecular Q-Chem workers retain their existing behavior.
+
+Start new calculation directories after this rebase: master uses calculation
+format v4. Existing energy-only Q-Chem endpoint records are not supplemented
+automatically; rerun them in a fresh directory to obtain complex properties.
 
 ## Bimolecular Gaussian IRC calculations
 

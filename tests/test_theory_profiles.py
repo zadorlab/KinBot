@@ -936,6 +936,36 @@ def test_l3_arguments_keep_ordinary_global_settings(workspace):
     assert qc.legacy.qc_command == '/global/g09'
 
 
+@pytest.mark.parametrize('enabled', [False, True])
+def test_bimolecular_search_and_validation_workers_keep_l0_model(workspace, enabled):
+    from kinbot.bimol import search_job, validation_job
+
+    par = profile_parameters(fc_compile=enabled)
+    par['bimol'] = 1
+    qc = QuantumChemistry(par)
+    first = StationaryPoint('H', 0, 2, atom=['H'], geom=np.zeros((1, 3)))
+    first.characterize()
+    second = methanol()
+    point = StationaryPoint('bimol', 0, 2, fragA=first, fragB=second,
+        atom=list(first.atom) + list(second.atom),
+        geom=np.vstack((first.geom, second.geom + [6., 0., 0.])))
+    point.characterize()
+    hydrogen = next(i for i, atom in enumerate(second.atom)
+                    if atom == 'H' and second.bond01[0, i])
+    rxn = Abstraction(point, qc, par, [0, hydrogen + 1, 1], 'methanol_abstraction')
+    qc.qc_bimol_search(rxn)
+    candidate = {'validation_directory': 'bimol/candidate/validation',
+                 'candidate': {'geometry': point.geom.tolist()}}
+    qc.qc_bimol_irc(rxn, candidate)
+    jobs = [search_job(rxn.instance_name, sequential=True),
+            validation_job(candidate['validation_directory'])]
+    for job in jobs:
+        assert_model(script(job), '/models/small.pt', 'cpu')
+        assert f'compile_model={enabled}' in script(job)
+        assert '/models/medium.pt' not in script(job)
+        assert qc.for_job(job) is qc.l0
+
+
 def test_sella_gaussian_workers_receive_profile_frequency_policy(workspace):
     profile = gaussian()
     profile['optimizer'] = 'sella'

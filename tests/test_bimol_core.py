@@ -1,6 +1,7 @@
 """Unit tests for bimolecular geometry and force helpers."""
 
 import copy
+import ast
 import unittest
 import os
 import json
@@ -8,16 +9,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+
 import numpy as np
 from ase import Atoms
 from ase.build import molecule
 from ase.calculators.calculator import Calculator, all_changes
-from kinbot import bimol, symmetry
+
+from kinbot import bimol, constants, frequencies, symmetry, zmatrix
 from kinbot.bimol_network import BimolecularNetwork, symmetry_rmsd
+from kinbot.irc import BimolecularIRCResult, IRC
 from kinbot.optimize import Optimize
 from kinbot.parameters import Parameters
 from kinbot.qc import QuantumChemistry
 from kinbot.reaction_finder_bimol import ReactionFinderBimol
+from kinbot.reaction_generator import ReactionGenerator
 from kinbot.reactions.reac_abstraction import (
     Abstraction, _roles, generate_encounters)
 from kinbot.stationary_pt import StationaryPoint
@@ -26,6 +31,13 @@ from kinbot.stereochemistry import (assign_optical_metadata,
                                      conformer_symmetry, optical_isomers,
                                      refine_equivalence_group,
                                      stereotopic_hydrogen_equivalence)
+
+
+def compatible_l0_validation():
+    # Fixed known endpoint evidence for tests isolating selection policy.
+    return {'endpoints': [
+        {'state': state, 'configured_identity': {'status': 'assigned', 'id': state}}
+        for state in ('reactant', 'product')]}
 
 
 class ZeroCalculator(Calculator):
@@ -368,6 +380,24 @@ class TestBimol(unittest.TestCase):
         self.assertEqual(metadata['attempts'][0]['status'], 'error')
         self.assertEqual(metadata['attempts'][1]['conformers'], [0, 0])
 
+    def test_l0_validation_retains_an_unexpected_product(self):
+        species = combined(self.hydroxyl, self.methane)
+        product = species.geom.copy()
+        product[4] = product[0] + [.97, 0., 0.]
+        endpoints = [
+            {'direction': 'forward', 'state': 'reactant',
+             'converged': True, 'bonds': [], 'geometry_angstrom': species.geom.tolist()},
+            {'direction': 'reverse', 'state': 'unexpected',
+             'converged': True, 'bonds': [[0, 2]], 'geometry_angstrom': product.tolist()},
+        ]
+        with TemporaryDirectory() as directory, patch.object(
+                bimol, '_irc_endpoints', return_value=endpoints):
+            result = bimol.validate_candidate(
+                species, species.geom, [[0, 3]], [[3, 2]],
+                ZeroCalculator(), directory)
+        self.assertTrue(result['valid'])
+        self.assertFalse(result['product_matches_expected'])
+
     @patch('kinbot.qc.connect')
     def test_l0_command_is_independent_from_l1(self, _):
         parameters = default_parameters()
@@ -477,6 +507,124 @@ class TestBimol(unittest.TestCase):
             copy.deepcopy(self.methane), parameters, qc)
         self.assertEqual(optimization.ssemi_empconf, -1)
 
+    def test_bimolecular_ts_can_defer_hir_until_after_irc(self):
+        parameters = default_parameters()
+        parameters['rotor_scan'] = 1
+        reactant = combined(self.hydroxyl, self.methane)
+        product = copy.deepcopy(reactant)
+        product.bond[2, 3] = product.bond[3, 2] = 0
+        product.bond[0, 3] = product.bond[3, 0] = 1
+        product.bond01 = (product.bond > 0).astype(int)
+        product.bonds = [product.bond.copy()]
+        product.characterize(bond_mx=product.bond)
+        transition_state = copy.deepcopy(reactant)
+        transition_state.wellorts = 1
+        reaction = SimpleNamespace(ts=transition_state,
+                                   irc_reactant=reactant, irc_prod=product)
+        bimol.update_ts_topology_from_irc(reaction)
+        transition_state.freq = [-300., 100.]
+        row = SimpleNamespace(
+            id=1, name=transition_state.name, positions=transition_state.geom.copy(),
+            data={'energy': -100. / constants.EVtoHARTREE, 'zpe': .1,
+                  'frequencies': [-400., 200.], 'status': 'normal'})
+        qc = SimpleNamespace(db=SimpleNamespace(select=lambda **kwargs: [row]))
+        optimization = Optimize(
+            transition_state, parameters, qc, defer_hir=True)
+        with patch('kinbot.optimize.HIR', side_effect=AssertionError):
+            optimization.do_optimization()
+        self.assertEqual(optimization.shir, 1)
+        self.assertIsNone(transition_state.hir)
+        self.assertEqual(transition_state.source_job, row.name)
+        self.assertAlmostEqual(transition_state.energy, -100.)
+        self.assertEqual(transition_state.freq, [-400., 200.])
+        self.assertEqual(transition_state.reduced_freqs, [-400., 200.])
+
+    @patch('kinbot.qc.connect')
+    def test_final_gaussian_irc_uses_selected_geometry_and_fresh_hessian(self, _):
+        parameters = default_parameters()
+        parameters.update(bimol=1, qc='gauss', use_sella=0)
+        qc = QuantumChemistry(parameters)
+        species = combined(self.hydroxyl, self.methane)
+        reaction = Abstraction(species, qc, parameters, [0, 3, 2], 'candidate')
+        reaction.ts = copy.deepcopy(species)
+        reaction.ts.geom = species.geom + .123
+        reaction.final_irc_name = 'candidate_final_0123456789'
+        with TemporaryDirectory() as directory:
+            old = Path.cwd()
+            try:
+                os.chdir(directory)
+                Path('candidate.chk').write_text('discovery checkpoint')
+                with patch.object(qc.for_level('l1'), 'submit_qc', return_value=0):
+                    IRC(reaction, parameters).do_irc_calculations()
+                for direction in ('F', 'R'):
+                    job = f'{reaction.final_irc_name}_IRC_{direction}'
+                    tree = ast.parse(Path(job + '.py').read_text())
+                    assignments = {node.targets[0].id: node.value for node in tree.body
+                                   if isinstance(node, ast.Assign)
+                                   and isinstance(node.targets[0], ast.Name)}
+                    kwargs = ast.literal_eval(assignments['kwargs'])
+                    options = kwargs['irc'].split(',')
+                    self.assertIn('CalcFC', options)
+                    self.assertNotIn('RCFC', options)
+                    self.assertNotIn('geom', kwargs)
+                    self.assertNotIn('guess', kwargs)
+                    positions = next(key.value for key in assignments['mol'].keywords
+                                     if key.arg == 'positions')
+                    np.testing.assert_allclose(ast.literal_eval(positions), reaction.ts.geom)
+                    self.assertFalse(Path(job + '.chk').exists())
+            finally:
+                os.chdir(old)
+
+    @patch('kinbot.qc.connect')
+    def test_qc_opt_ts_honors_requested_theory_level(self, _):
+        parameters = default_parameters()
+        qc = QuantumChemistry(parameters)
+        species = combined(self.hydroxyl, self.methane)
+        species.name = 'selected_ts'
+        with TemporaryDirectory() as directory:
+            old = Path.cwd()
+            try:
+                os.chdir(directory)
+                with patch.object(qc, 'get_qc_arguments', return_value={}) \
+                        as arguments, patch.object(
+                            qc, 'submit_qc', return_value=0):
+                    qc.qc_opt_ts(species, species.geom, high_level=0)
+                    self.assertFalse(arguments.call_args.kwargs['high_level'])
+                    qc.qc_opt_ts(species, species.geom, high_level=1)
+                    self.assertTrue(arguments.call_args.kwargs['high_level'])
+            finally:
+                os.chdir(old)
+
+    @patch('kinbot.qc.connect')
+    def test_final_sella_irc_script_uses_selected_geometry(self, _):
+        parameters = default_parameters()
+        parameters['bimol'] = 1
+        parameters['use_sella'] = 1
+        parameters['sella_kwargs']['internal'] = False
+        qc = QuantumChemistry(parameters)
+        qc.use_sella = True
+        species = combined(self.hydroxyl, self.methane)
+        reaction = Abstraction(
+            species, qc, parameters, [0, 3, 2], 'candidate')
+        reaction.ts = copy.deepcopy(species)
+        reaction.ts.geom = species.geom + .123
+        reaction.final_irc_name = 'candidate_final_0123456789'
+        with TemporaryDirectory() as directory:
+            old = Path.cwd()
+            try:
+                os.chdir(directory)
+                with patch.object(qc.for_level('l1'), 'submit_qc', return_value=0):
+                    IRC(reaction, parameters).do_irc_calculations()
+                for direction in ('F', 'R'):
+                    script = Path(
+                        f'{reaction.final_irc_name}_IRC_{direction}.py')
+                    compile(script.read_text(), str(script), 'exec')
+                    self.assertIn('calc_vibrations', script.read_text())
+                self.assertIn('.123', Path(
+                    f'{reaction.final_irc_name}_IRC_F.py').read_text())
+            finally:
+                os.chdir(old)
+
     @patch('kinbot.qc.connect')
     def test_l0_search_job_files_are_nested_under_bimol(self, _):
         parameters = default_parameters()
@@ -552,6 +700,48 @@ class TestBimol(unittest.TestCase):
                 os.chdir(old)
             result = json.loads(Path(path, 'result.json').read_text())
             self.assertTrue(result['l1_valid'])
+
+    def test_irc_returns_both_bimolecular_endpoints(self):
+        species = combined(self.hydroxyl, self.methane)
+        reactant = species.geom.copy()
+        product = reactant.copy()
+        product[3] = product[0] + np.array([0., 0., 0.96])
+        product[2:] += np.array([2., 0., 0.])
+        product[3] = product[0] + np.array([0., 0., 0.96])
+
+        class QC:
+            def for_level(self, level):
+                return self
+
+            def get_qc_geom(self, name, natom, allow_error=1):
+                return 0, reactant if '_F_' in name else product
+
+        reaction = Abstraction(
+            species, QC(), {'scan_step': 20}, [0, 3, 2], 'test')
+        result = IRC(reaction, {'bimol': 1}).irc2stationary_pt()
+        self.assertIsInstance(result, BimolecularIRCResult)
+        self.assertEqual(result.reactant_direction, 'F')
+        self.assertEqual(result.product_direction, 'R')
+
+    def test_irc_retains_an_unexpected_bimolecular_product(self):
+        species = combined(self.hydroxyl, self.methane)
+        reactant = species.geom.copy()
+        unexpected = reactant.copy()
+        unexpected[3] = unexpected[0] + np.array([0., .96, 0.])
+        unexpected[2] = unexpected[0] + np.array([0., 0., 1.35])
+
+        class QC:
+            def for_level(self, level):
+                return self
+
+            def get_qc_geom(self, name, natom, allow_error=1):
+                return 0, reactant if '_F_' in name else unexpected
+
+        reaction = Abstraction(
+            species, QC(), {'scan_step': 20}, [0, 3, 2], 'test')
+        result = IRC(reaction, {'bimol': 1}).irc2stationary_pt()
+        self.assertIsInstance(result, BimolecularIRCResult)
+        self.assertFalse(result.product_matches_expected)
 
     def test_stereotopic_hydrogen_classes_are_refined_selectively(self):
         ethanol = StationaryPoint('ethanol', 0, 1, smiles='CCO')
@@ -746,6 +936,42 @@ class TestBimol(unittest.TestCase):
         self.assertTrue(species.hess)
         self.assertEqual(species.source_job, 'selected')
 
+    def test_ts_seed_topology_uses_l0_endpoints_not_encounter_contacts(self):
+        species = combined(self.hydroxyl, self.methane)
+        geometry = species.geom.copy()
+        geometry[0] = geometry[2] + np.array([0., 0., 1.])
+        _, product_graph = bimol._expected_graphs(
+            species, [[0, 3]], [[3, 2]])
+        row = SimpleNamespace(
+            name='test', id=1,
+            positions=geometry,
+            data={'energy': -27.211386245988, 'zpe': .01,
+                  'frequencies': [-300., 50.],
+                  'hess': np.eye(3 * species.natom)})
+        qc = SimpleNamespace(
+            db=SimpleNamespace(select=lambda name: iter([row])),
+            get_qc_geom=lambda name, natom: (0, geometry))
+        reaction = Abstraction(
+            species, qc, {'scan_step': 20}, [0, 3, 2], 'test')
+        from kinbot.stereo_identity import canonical_identity
+        product_geometry = species.geom.copy()
+        product_geometry[3] = product_geometry[0] + np.array([1., 0., 0.])
+        product_endpoint = StationaryPoint(
+            'product', 0, 2, atom=species.atom, geom=product_geometry)
+        product_endpoint.characterize()
+        reaction.l0_validation = {'endpoints': [
+            {'state': 'reactant',
+             'configured_identity': canonical_identity(species),
+             'geometry_angstrom': species.geom.tolist()},
+            {'state': 'product',
+             'configured_identity': canonical_identity(product_endpoint),
+             'geometry_angstrom': product_geometry.tolist(),
+             'bonds': [list(bond) for bond in sorted(product_graph)]},
+        ]}
+        ts = bimol.build_bimolecular_ts(reaction, qc)
+        self.assertEqual(ts.bond01[0][2], 0)
+        self.assertEqual(ts.bond01[0][3], 1)
+
     def test_symmetry_rmsd_handles_equivalent_atom_permutations(self):
         first = stationary(molecule('CH4'), 1)
         order = [0, 2, 1, 3, 4]
@@ -753,6 +979,57 @@ class TestBimol(unittest.TestCase):
             [first.atom[index] for index in order],
             positions=first.geom[order]), 1)
         self.assertLess(symmetry_rmsd(first, second), 1.e-5)
+
+    def test_bimolecular_projection_respects_hessian_weighting(self):
+        from kinbot.calculation import geometry_reference
+        from kinbot.hindered_rotors import HIR
+        species = stationary(molecule('H2O'), 1)
+        hessian = np.diag(np.arange(1., 10.))
+        masses = np.repeat([constants.exact_mass[atom] for atom in species.atom], 3)
+        expected, _ = frequencies.get_frequencies(species, hessian, species.geom)
+        par = default_parameters()
+        par['rotor_scan'] = 1
+        for use_sella in (False, True):
+            for stage in ('selected_properties', 'final_hir'):
+                with self.subTest(use_sella=use_sella, stage=stage):
+                    species = stationary(molecule('H2O'), 1)
+                    qc = QuantumChemistry.__new__(QuantumChemistry)
+                    qc.par = par
+                    qc.qc = 'qchem'
+                    qc.use_sella = use_sella
+                    native_hessian = (hessian if use_sella else
+                                      hessian / np.sqrt(np.outer(masses, masses)))
+                    row = SimpleNamespace(name='selected', id=1,
+                        symbols=list(species.atom), positions=species.geom, data={
+                            'energy': -10., 'zpe': .02, 'frequencies': expected})
+                    if use_sella:
+                        row.data['hess'] = hessian
+                    qc.db = SimpleNamespace(select=lambda **kwargs: [row])
+                    qc.read_qc_hess = lambda *args: native_hessian
+                    optimization = Optimize.__new__(Optimize)
+                    optimization.species = species
+                    optimization.par = par
+                    optimization.qc = qc
+                    optimization.name = species.name
+                    optimization.selected_job = 'selected'
+                    optimization.just_high = optimization.defer_hir = False
+                    optimization.shigh = optimization.shir = 1
+                    optimization.restart = optimization.wait = 0
+                    qc.publish_result = lambda *args: None
+                    species.hir = HIR(species, qc, par)
+                    species.hir.scan_reference = geometry_reference(species)
+                    species.hir.scan_reference['dihedrals'] = []
+                    if stage == 'selected_properties':
+                        bimol.load_selected_species_properties(optimization, qc)
+                    else:
+                        from kinbot.calculation import load_calculation_record
+                        load_calculation_record(species, qc, 'selected')
+                        species.hir.check_hir = lambda: 1
+                        generator = ReactionGenerator(species, par, qc, None)
+                        reaction = SimpleNamespace(
+                            ts=species, ts_opt=optimization)
+                        self.assertTrue(generator._advance_bimol_hir(reaction))
+                    np.testing.assert_allclose(species.reduced_freqs, expected, rtol=1.e-8)
 
     def test_symmetry_rmsd_handles_reflections(self):
         species = combined(self.hydroxyl, self.methane)
@@ -865,6 +1142,78 @@ class TestBimol(unittest.TestCase):
         self.assertNotEqual(BimolecularNetwork._fragment_key([point]),
                             BimolecularNetwork._fragment_key([mirror]))
 
+    def test_network_preserves_conflicting_endpoints_without_assigning_extra_flux(self):
+        network = object.__new__(BimolecularNetwork)
+        network.reference = 0.
+        network.par = {'bimol_energy_tolerance': .25, 'bimol_ts_rmsd': .1}
+        network.transitions = []
+        network.nodes = {}
+        ts = copy.deepcopy(self.methane)
+        ts.energy, ts.zpe = -3., .01
+        reactions = [SimpleNamespace(ts=ts, instance_name=f'candidate_{i}',
+            family_name='abstraction', stereopath_id='same-site', instance=[0, 1, 2],
+            rc_basin_id=f'rc_{i}', pc_basin_id='products', site_degeneracy=3,
+            reactant_asymptote_id=f'reactants_{i}', product_asymptote_id='products')
+            for i in range(2)]
+        network._cluster_transitions(reactions)
+        self.assertEqual(len(network.transitions), 2)
+        for transition in network.transitions:
+            self.assertEqual(len(transition['endpoint_conflicts']), 1)
+            self.assertIn('unresolved', transition['flux_assignment'])
+            self.assertEqual(transition['degeneracy'], 3)
+
+    def test_final_ts_clustering_precedes_final_basin_identity(self):
+        species = combined(self.hydroxyl, self.methane)
+        first_ts = copy.deepcopy(species)
+        second_ts = copy.deepcopy(species)
+        second_ts.geom *= [-1., 1., 1.]
+        for point in (first_ts, second_ts):
+            point.energy = -3.
+            point.zpe = .01
+        reactions = [SimpleNamespace(
+            bimol_search=True, family_name='abstraction',
+            instance_name=f'candidate_{index}', instance=[0, 3, 2],
+            l0_validation=compatible_l0_validation(),
+            ts=point) for index, point in enumerate((first_ts, second_ts))]
+        species.reac_obj = reactions
+        species.reac_ts_done = [6, 6]
+        parameters = {'bimol_energy_tolerance': .25,
+                      'bimol_ts_rmsd': .1}
+        self.assertTrue(bimol.release_final_ts_clusters(
+            species, parameters))
+        self.assertEqual(sorted(species.reac_ts_done), [7, 8])
+        representative = reactions[species.reac_ts_done.index(7)]
+        self.assertTrue(representative.final_irc_name.startswith(
+            f'{representative.instance_name}_final_'))
+        self.assertFalse(hasattr(representative, 'rc_basin_id'))
+
+    def test_single_conf_tst_keeps_only_lowest_channel_conformer(self):
+        species = combined(self.hydroxyl, self.methane)
+        points = [copy.deepcopy(species), copy.deepcopy(species)]
+        for index, point in enumerate(points):
+            point.energy = -3. - index * 1.e-4
+            point.zpe = .01
+        validation = compatible_l0_validation()
+        reactions = [SimpleNamespace(
+            bimol_search=True, family_name='abstraction',
+            instance_name=f'candidate_{index}', instance=[0, 3, 2],
+            l0_validation=validation, ts=point)
+            for index, point in enumerate(points)]
+        species.reac_obj = reactions
+        species.reac_ts_done = [6, 6]
+        parameters = {'bimol_energy_tolerance': .25,
+                      'bimol_ts_rmsd': .1,
+                      'multi_conf_tst': 0}
+        with patch('kinbot.bimol_network.symmetry_rmsd', return_value=1.):
+            bimol.release_final_ts_clusters(species, parameters)
+        self.assertEqual(species.reac_ts_done, [8, 7])
+        self.assertEqual(reactions[1].final_ts_rank, 0)
+        archive = reactions[1].final_conformer_archive
+        self.assertEqual(len(archive), 2)
+        self.assertEqual(reactions[0].final_conformer_role, 'archived conformer')
+        self.assertEqual(archive[1]['geometry_angstrom'], points[0].geom.tolist())
+        self.assertFalse(archive[1]['independent_rate_contribution'])
+
     def test_l0_endpoint_records_its_geometry_and_configured_identity(self):
         atoms = molecule('CH4')
         atoms.info.update(charge=0, spin=1)
@@ -881,3 +1230,354 @@ class TestBimol(unittest.TestCase):
         np.testing.assert_array_equal(record['geometry_angstrom'], final.positions)
         atoms.info.clear()
         self.assertEqual(bimol._endpoint_configuration(atoms)['status'], 'unavailable')
+
+    def test_unknown_or_opposite_configured_l0_products_survive_to_final_irc(self):
+        species = combined(self.hydroxyl, self.methane)
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+        mol = Chem.AddHs(Chem.MolFromSmiles('CC[C@H](C)CCC'))
+        AllChem.EmbedMolecule(mol, randomSeed=2)
+        atoms = Atoms([a.GetSymbol() for a in mol.GetAtoms()],
+                      positions=mol.GetConformer().GetPositions())
+        atoms.info.update(charge=0, spin=1)
+        identity = bimol._endpoint_configuration(atoms)
+        reflected = atoms.copy(); reflected.positions *= [-1., 1., 1.]
+        mirror = bimol._endpoint_configuration(reflected)
+        self.assertEqual(identity['status'], 'assigned')
+        self.assertNotEqual(identity['id'], mirror['id'])
+        for observations in ((identity, mirror), ({}, {})):
+            with self.subTest(observations=observations):
+                reactions = []
+                for index, product in enumerate(observations):
+                    ts = copy.deepcopy(species); ts.energy, ts.zpe = -3., .01
+                    validation = compatible_l0_validation()
+                    validation['endpoints'][1]['configured_identity'] = product
+                    reactions.append(SimpleNamespace(bimol_search=True, family_name='abstraction',
+                        instance_name=f'configured_{index}', instance=[0, 3, 2],
+                        ts=ts, l0_validation=validation))
+                species.reac_obj, species.reac_ts_done = reactions, [6, 6]
+                # Even indistinguishable TS coordinates cannot overrule endpoints.
+                with patch('kinbot.bimol_network.symmetry_rmsd', return_value=0.):
+                    bimol.release_final_ts_clusters(species, {'multi_conf_tst': 0,
+                        'bimol_energy_tolerance': .25, 'bimol_ts_rmsd': .1})
+                self.assertEqual(species.reac_ts_done, [7, 7])
+                self.assertFalse(any(hasattr(r, 'rc_basin_id') for r in reactions))
+
+    def test_multi_conf_tst_keeps_distinct_channel_conformers(self):
+        species = combined(self.hydroxyl, self.methane)
+        points = [copy.deepcopy(species), copy.deepcopy(species)]
+        for index, point in enumerate(points):
+            point.energy = -3. - index * 1.e-4
+            point.zpe = .01
+        reactions = [SimpleNamespace(
+            bimol_search=True, family_name='abstraction',
+            instance_name=f'candidate_{index}', instance=[0, 3, 2],
+            ts=point) for index, point in enumerate(points)]
+        species.reac_obj = reactions
+        species.reac_ts_done = [6, 6]
+        parameters = {'bimol_energy_tolerance': .25,
+                      'bimol_ts_rmsd': .1,
+                      'multi_conf_tst': 1}
+        with patch('kinbot.bimol_network.symmetry_rmsd', return_value=1.):
+            bimol.release_final_ts_clusters(species, parameters)
+        self.assertEqual(species.reac_ts_done, [7, 7])
+
+    def test_distinct_ring_geometry_survives_single_conformer_selection(self):
+        point = StationaryPoint('ring', 0, 1, smiles='C1CCCCC1')
+        point.characterize()
+        other = copy.copy(point)
+        other.geom = point.geom.copy()
+        other.geom[0, 2] += 1.
+        for item in (point, other):
+            item.energy, item.zpe = -3., .01
+        species = SimpleNamespace(reac_obj=[SimpleNamespace(
+            bimol_search=True, family_name='abstraction', instance_name=f'ring_{i}',
+            instance=[0, 1, 2], l0_validation=compatible_l0_validation(),
+            ts=item) for i, item in enumerate((point, other))],
+            reac_ts_done=[6, 6])
+        par = {'multi_conf_tst': 0, 'bimol_energy_tolerance': .25, 'bimol_ts_rmsd': .1}
+        bimol.release_final_ts_clusters(species, par)
+        archive = species.reac_obj[0].final_conformer_archive
+        self.assertTrue(all(item['contains_graph_cycle'] for item in archive))
+        self.assertEqual(archive[1]['role'], 'archived conformer')
+        self.assertEqual(archive[1]['geometry_angstrom'], other.geom.tolist())
+        self.assertIsNone(archive[1]['equilibration_established'])
+        species.reac_ts_done[0] = 2
+        bimol.release_final_ts_clusters(species, par)
+        self.assertEqual(species.reac_ts_done, [2, -998])
+        self.assertEqual(len(species.reac_obj[0].final_conformer_archive), 2)
+
+    def test_single_conf_tst_preserves_distinct_observed_products(self):
+        species = combined(self.hydroxyl, self.methane)
+        points = [copy.deepcopy(species), copy.deepcopy(species)]
+        for point in points:
+            point.energy = -3.
+            point.zpe = .01
+        reactions = []
+        for index, point in enumerate(points):
+            reactions.append(SimpleNamespace(
+                bimol_search=True, family_name='abstraction',
+                instance_name=f'candidate_{index}', instance=[0, 3, 2],
+                l0_validation={'endpoints': [
+                    {'state': 'reactant', 'bonds': [[0, 1]]},
+                    {'state': 'product',
+                     'bonds': [[0, 3], [1, 2 + index]]},
+                ]}, ts=point))
+        species.reac_obj = reactions
+        species.reac_ts_done = [6, 6]
+        parameters = {'bimol_energy_tolerance': .25,
+                      'bimol_ts_rmsd': .1,
+                      'multi_conf_tst': 0}
+        with patch('kinbot.bimol_network.symmetry_rmsd', return_value=0.):
+            bimol.release_final_ts_clusters(species, parameters)
+        self.assertEqual(species.reac_ts_done, [7, 7])
+
+    def test_failed_final_irc_promotes_next_unique_cluster_member(self):
+        species = combined(self.hydroxyl, self.methane)
+        points = [copy.deepcopy(species), copy.deepcopy(species)]
+        points[1].geom[0, 0] += .002
+        for index, point in enumerate(points):
+            point.energy = -3. + index * 1.e-6
+            point.zpe = .01
+        reactions = [SimpleNamespace(
+            bimol_search=True, family_name='abstraction',
+            instance_name=f'candidate_{index}', instance=[0, 3, 2],
+            l0_validation=compatible_l0_validation(), ts=point) for index, point in enumerate(points)]
+        species.reac_obj = reactions
+        species.reac_ts_done = [6, 6]
+        parameters = {'bimol_energy_tolerance': .25,
+                      'bimol_ts_rmsd': .1}
+        bimol.release_final_ts_clusters(species, parameters)
+        failed = species.reac_ts_done.index(7)
+        waiting = species.reac_ts_done.index(8)
+        species.reac_ts_done[failed] = -999
+        reactions[failed].bimol_final_status = 'final_irc_failed'
+        bimol.release_final_ts_clusters(species, parameters)
+        self.assertEqual(species.reac_ts_done[waiting], 7)
+        self.assertTrue(reactions[waiting].final_irc_attempted)
+
+    def test_network_uses_bimolecular_reactant_and_deduplicates_ts(self):
+        reactants = combined(self.hydroxyl, self.methane)
+        reactants.fragA.energy = -1.0
+        reactants.fragA.zpe = 0.01
+        reactants.fragB.energy = -2.0
+        reactants.fragB.zpe = 0.02
+        reactants.energy = -3.0
+        reactants.zpe = 0.03
+
+        water = stationary(molecule('H2O'), 1)
+        methyl = stationary(molecule('CH3'), 2)
+        water.energy, water.zpe = -1.2, 0.01
+        methyl.energy, methyl.zpe = -2.1, 0.02
+        rc = combined(self.hydroxyl, self.methane)
+        pc = combined(water, methyl)
+        ts = combined(self.hydroxyl, self.methane)
+        rng = np.random.default_rng(7)
+        for point, energy in ((rc, -3.01), (pc, -3.31), (ts, -3.005)):
+            point.geom += rng.normal(0., .13, point.geom.shape)
+            point.energy = energy
+            point.zpe = 0.03
+            point.reduced_freqs = [-500., 100.] if point is ts else [50.]
+        reflected = [copy.deepcopy(point) for point in (rc, pc, ts)]
+        for point in reflected:
+            point.geom *= [-1., 1., 1.]
+
+        reactions = []
+        for index in range(2):
+            reaction_rc, reaction_pc, reaction_ts = (
+                (rc, pc, ts) if index == 0 else reflected)
+            reaction = SimpleNamespace(
+                instance_name=f'abstraction_{index}', family_name='abstraction',
+                instance=[0, 3, 2], do_reac_vdW=True, do_vdW=True,
+                irc_reactant=reaction_rc, irc_prod=reaction_pc,
+                irc_reactant_direction='F', irc_prod_direction='R',
+                ts=reaction_ts,
+                irc_reactant_opt=SimpleNamespace(species=reaction_rc),
+                irc_prod_opt=SimpleNamespace(species=reaction_pc),
+                prod_opt=[SimpleNamespace(species=water),
+                          SimpleNamespace(species=methyl)])
+            reactions.append(reaction)
+        reactants.reac_obj = reactions
+        reactants.reac_ts_done = [-1, -1]
+        parameters = {'bimol_energy_tolerance': 0.25,
+                      'bimol_basin_rmsd': 0.15,
+                      'bimol_ts_rmsd': 0.10}
+        network = BimolecularNetwork(reactants, parameters)
+
+        self.assertEqual(sum(node['kind'] == 'bimolecular'
+                             for node in network.nodes.values()), 2)
+        self.assertEqual(sum(node['kind'] == 'complex'
+                             for node in network.nodes.values()), 2)
+        self.assertEqual(len(network.transitions), 1)
+        self.assertEqual(network.transitions[0]['degeneracy'], 4)
+
+        self.assertEqual(len(network.transitions[0]['members']), 2)
+        reactant = network.nodes[reactions[0].reactant_asymptote_id]
+        self.assertEqual(reactant['kind'], 'bimolecular')
+        self.assertAlmostEqual(reactant['energy'], 0.)
+
+        with TemporaryDirectory() as directory:
+            old = Path.cwd()
+            try:
+                os.chdir(directory)
+                network.write_json()
+                network.write_pesviewer()
+                Path('bimol/unique_ts/stale').mkdir(parents=True)
+                network.write_unique_ts()
+            finally:
+                os.chdir(old)
+            text = Path(directory, 'pesviewer.inp').read_text()
+            self.assertIn(reactions[0].reactant_asymptote_id, text)
+            self.assertNotIn(f'\n{reactants.chemid} 0.0', text)
+            unique = json.loads(Path(
+                directory, 'bimol/unique_ts/index.json').read_text())
+            self.assertEqual(len(unique['unique_ts']), 1)
+            self.assertEqual(unique['unique_ts'][0]['level'], 'L1')
+            self.assertEqual(
+                unique['unique_ts'][0]['endpoints']['reactant'][
+                    'irc_direction'], 'F')
+            self.assertEqual(
+                unique['unique_ts'][0]['endpoints']['product'][
+                    'irc_direction'], 'R')
+            self.assertEqual(len(list(Path(
+                directory, 'bimol/unique_ts').glob('*/ts.xyz'))), 1)
+            self.assertFalse(Path(
+                directory, 'bimol/unique_ts/stale').exists())
+            original_index = Path(
+                directory, 'bimol/unique_ts/index.json').read_text()
+            old = Path.cwd()
+            try:
+                os.chdir(directory)
+                with patch('kinbot.bimol_network.write',
+                           side_effect=RuntimeError('staging failure')):
+                    with self.assertRaises(RuntimeError):
+                        network.write_unique_ts()
+            finally:
+                os.chdir(old)
+            self.assertEqual(Path(
+                directory, 'bimol/unique_ts/index.json').read_text(),
+                original_index)
+
+        reactions[1].instance = [0, 4, 2]
+        with patch('kinbot.bimol_network.symmetry_rmsd', return_value=0.):
+            network = BimolecularNetwork(reactants, parameters)
+        self.assertEqual(network.transitions[0]['degeneracy'], 4)
+
+        reactions[0].search_instances = [[0, 3, 2], [0, 4, 2]]
+        reactants.reac_obj = [reactions[0]]
+        reactants.reac_ts_done = [-1]
+        network = BimolecularNetwork(reactants, parameters)
+        self.assertEqual(network.transitions[0]['degeneracy'], 4)
+        self.assertEqual(len(network.transitions[0]['site_instances']), 2)
+
+    def test_unexpected_single_product_is_exported_as_a_well(self):
+        reactants = combined(self.hydroxyl, self.methane)
+        reactants.fragA.energy = -1.
+        reactants.fragA.zpe = .01
+        reactants.fragB.energy = -2.
+        reactants.fragB.zpe = .02
+        reactants.energy = -3.
+        reactants.zpe = .03
+        product = copy.deepcopy(reactants)
+        product.energy = -3.1
+        product.zpe = .03
+        ts = copy.deepcopy(reactants)
+        ts.energy = -2.95
+        ts.zpe = .03
+        reaction = SimpleNamespace(
+            instance_name='unexpected_association',
+            family_name='abstraction', instance=[0, 3, 2],
+            do_reac_vdW=False, do_vdW=False,
+            irc_reactant=reactants, irc_prod=product, ts=ts,
+            prod_opt=[SimpleNamespace(species=product)])
+        reactants.reac_obj = [reaction]
+        reactants.reac_ts_done = [-1]
+        network = BimolecularNetwork(reactants, {
+            'bimol_energy_tolerance': .25,
+            'bimol_basin_rmsd': .15,
+            'bimol_ts_rmsd': .1,
+        })
+        node = network.nodes[reaction.product_asymptote_id]
+        self.assertEqual(node['kind'], 'well')
+        serialized = next(item for item in network.as_dict()['nodes']
+                          if item['id'] == node['id'])
+        self.assertIn('stationary_point', serialized)
+        self.assertNotIn('fragment_data', serialized)
+
+    def test_validation_runs_once_after_unique_candidate_selection(self):
+        species = combined(self.hydroxyl, self.methane)
+        parameters = {'scan_step': 20, 'bimol_ts_rmsd': .1,
+                      'bimol_energy_tolerance': .25,
+                      'bimol_search_kwargs': {'sequential': False}}
+
+        class Row:
+            def __init__(self, data):
+                self.data = data
+
+        class DB:
+            validation_queries = []
+
+            def select(self, name):
+                if name.endswith('_bimol_irc'):
+                    self.validation_queries.append(name)
+                    return iter([Row({'validation': {
+                        'valid': True,
+                        'endpoints': [
+                            {'direction': 'forward', 'state': 'reactant'},
+                            {'direction': 'reverse', 'state': 'product'},
+                        ],
+                    }})])
+                candidates = [
+                    {'geometry': species.geom.tolist(),
+                     'directory': 'source/first',
+                     'result': {'energy': -10.}},
+                    {'geometry': (species.geom + .1).tolist(),
+                     'directory': 'source/second',
+                     'result': {'energy': -10.}},
+                ]
+                return iter([Row({'search': {'candidates': candidates}})])
+
+        class QC:
+            db = DB()
+
+            def check_qc(self, name):
+                return 'normal'
+
+        qc = QC()
+        name = 'bimol_abstraction'
+        reaction = Abstraction(species, qc, parameters, [0, 3, 2], name)
+        species.reac_type = ['abstraction']
+        species.reac_inst = [[0, 3, 2]]
+        species.reac_step = [0]
+        species.reac_scan_energy = [[]]
+        species.reac_ts_done = [0]
+        species.reac_ts_geom = [0]
+        species.reac_ts_freq = [0]
+        species.reac_name = [name]
+        species.reac_obj = [reaction]
+        with TemporaryDirectory() as directory:
+            old = Path.cwd()
+            try:
+                os.chdir(directory)
+                worker = Path(bimol.search_job(name) + '.py')
+                worker.parent.mkdir(parents=True)
+                from tests.test_bimol_equivalent_workers import write_force_input
+                write_force_input(worker, species)
+                bimol.prepare_bimolecular_reactions(
+                    species, parameters, qc)
+                unique = json.loads(Path(
+                    'bimol/validated_l0/index.json').read_text())
+                self.assertFalse(Path('bimol/unique_ts').exists())
+            finally:
+                os.chdir(old)
+        self.assertEqual(len(species.reac_obj), 1)
+        self.assertTrue(species.reac_name[0].startswith(f'{name}_l0_ts_'))
+        np.testing.assert_allclose(species.reac_obj[0].guess_geom,
+                                   species.geom)
+        self.assertEqual(len(unique['validated_l0']), 1)
+        self.assertEqual(len(unique['validated_l0'][0]['members']), 2)
+        self.assertEqual(len(set(qc.db.validation_queries)), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -98,6 +98,27 @@ To run a full PES search, make an input file (e.g. input.json) and run:
 
 You can find additional command line arguments in the manual. 
 
+For bimolecular H abstraction, start with the two inputs in
+[`examples/bimol_abstraction`](examples/bimol_abstraction).
+Add your theory profiles and machine settings before running a copied input in
+a new calculation directory.
+
+Bimolecular searches start from the one optimized geometry KinBot selects for
+each reactant. With conformer sampling enabled, ordinary KinBot ranks the
+accepted structures by electronic energy plus zero-point energy. If no sampled
+structure reproduces that quantity for the original minimum within
+`difference_threshold` (default 0.1 kcal/mol), KinBot can retain the original minimum.
+
+KinBot identifies the requested H-abstraction pathway by its IRC connection
+to the configured reactants, including their specified stereochemistry.
+Equivalent transferred hydrogens are recognized. Valid connections to other
+reactants or products are also retained in the bimolecular network, and the
+remaining placements are tried for the original H-abstraction target.
+The final IRC determines product stereochemistry; conformers contributing to
+one rate model must belong to that observed product channel. Products outside
+the supported H-abstraction rate model remain in the network with an explicit
+message explaining why no rate was exported.
+
 SMILES inputs use RDKit with a fixed seed to generate the starting geometry.
 The same SMILES and RDKit version give the same starting stereoisomer and
 calculation name. Explicit tetrahedral and double-bond SMILES assignments are

@@ -51,27 +51,21 @@ class IRC:
         return self.rxn.instance_name
 
     def irc2stationary_pt(self):
+        """Read optimized IRC endpoints in the TS atom order.
+
+        Bimolecular searches retain observed reactions, including atom exchange
+        and connections between adducts. Ordinary searches require the initial well.
         """
-        Read the irc files
-        There are three possible scenarios:
-        1. One of the ircs leads the initial well and
-           the other to another well or bimolecular product
-        2. Neither of the ircs lead to the inital well,
-           transition state structure is not the one
-           kinbot was looking for
-        3. Both the ircs lead to the initial well,
-           KinBot found either an identical reaction
-           or the ts is not correct
-        """
-        instance_name = self.rxn.instance_name
+        instance_name = self._job_name()
 
         directions = ['Forward', 'Reverse']
 
         ini_well_hits = 0
+        ini_well_hit = None
         prod_hit = None
+        product_matches_expected = False
         st_pts = [None, None]
-        reference_identity = (require_supported_identity(self.rxn.species)
-                              if not self.par['bimol'] else None)
+        reference_identity = require_supported_identity(self.rxn.species)
         for i, direction in enumerate(directions):
             irc_name = '{}_IRC_{}_prod'.format(instance_name, direction[0])
             err, geom = self.qc.get_qc_geom(irc_name,
@@ -94,17 +88,31 @@ class IRC:
 
             st_pts[i] = temp
             if self.par['bimol']:
-                fragments, maps = temp.start_multi_molecular()
-                if len(fragments) == 1 or len(fragments) > 2:
+                from kinbot.bimol import _expected_graphs, matches_expected_product
+
+                search = self.rxn.get_bimol_search_data()
+                reactant_graph, product_graph = _expected_graphs(
+                    self.rxn.species, search['formed_bonds'],
+                    search['broken_bonds'])
+                graph = {
+                    (first, second)
+                    for first in range(temp.natom)
+                    for second in range(first + 1, temp.natom)
+                    if temp.bond01[first][second]
+                }
+                if graph == reactant_graph and identity_matches(
+                        reference_identity, require_supported_identity(temp),
+                        self.par.get('optical_population', 'specified')):
+                    ini_well_hits += 1
+                    ini_well_hit = i
+                else:
                     prod_hit = i
-                elif len(fragments) == 2:
-                    fragments[0].characterize()
-                    fragments[1].characterize()
-                    if (fragments[0].chemid == self.rxn.species.fragA.chemid and fragments[1].chemid == self.rxn.species.fragB.chemid) or \
-                       (fragments[1].chemid == self.rxn.species.fragA.chemid and fragments[0].chemid == self.rxn.species.fragB.chemid):
-                        ini_well_hits += 1
-                    else:
-                        prod_hit = i
+                    from importlib import import_module
+                    product_matches_expected = matches_expected_product(
+                        self.rxn.species, temp.geom, search['formed_bonds'],
+                        search['broken_bonds'],
+                        product_check=getattr(import_module(search['family_module']), 'product_matches', None),
+                        alternatives=search.get('equivalent_bond_changes', ()))
             else:
                 matches = identity_matches(reference_identity, require_supported_identity(temp),
                                            self.par.get('optical_population', 'specified'))
@@ -113,20 +121,37 @@ class IRC:
                 else:
                     prod_hit = i  # this leaves the possibility of a chirality changing reaction
 
+        if self.par['bimol']:
+            identities = [require_supported_identity(point) for point in st_pts]
+            if (identities[0]['id'] == identities[1]['id']
+                    and np.array_equal(st_pts[0].bond01, st_pts[1].bond01)):
+                logger.info('Both IRC directions give the same configured endpoint for %s.',
+                            instance_name)
+                return 0
+            connected = ini_well_hits == 1
+            left = ini_well_hit if connected else min(
+                range(2), key=lambda i: (identities[i]['id'], tuple(st_pts[i].bond01.ravel())))
+            right = 1 - left
+            if not connected:
+                product_matches_expected = False
+                logger.info('Retaining %s between its observed IRC endpoints; '
+                            'neither endpoint is the requested reactant pair.', instance_name)
+            elif not product_matches_expected:
+                logger.info('Retaining %s with its observed unexpected product.', instance_name)
+            return BimolecularIRCResult(
+                reactant=st_pts[left], product=st_pts[right],
+                reactant_direction=directions[left][0],
+                product_direction=directions[right][0],
+                product_matches_expected=product_matches_expected,
+                initial_reactant_connected=connected)
+
         if ini_well_hits == 0:
-            if self.par['bimol']:
-                logger.info('\tNeither IRC leads to the initial reactants for {}'.format(instance_name))
-            else:
-                logger.info('\tNeither IRC leads to the initial well for {}'.format(instance_name))
+            logger.info('\tNeither IRC leads to the initial well for {}'.format(instance_name))
             return 0
         elif ini_well_hits == 2:
-            if self.par['bimol']:
-                logger.info('\tBoth IRCs lead to the initial reactants, identical reaction found: {}'.format(instance_name))
-            else:
-                logger.info('\tBoth IRCs lead to the initial well, identical reaction found: {}'.format(instance_name))
+            logger.info('\tBoth IRCs lead to the initial well, identical reaction found: {}'.format(instance_name))
             return 0
         else:
-            # ircs OK: well and product found
             logger.info('\tIRCs successful for {}'.format(instance_name))
             return st_pts[prod_hit]
 

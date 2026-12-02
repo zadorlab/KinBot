@@ -3,7 +3,7 @@
 import numpy as np
 from ase.data import atomic_numbers, covalent_radii
 
-from kinbot.reac_General import GeneralReac
+from kinbot.reactions.reac_r32_cycloaddition import R32Cycloaddition
 from kinbot.reactions.reac_bimol import BimolecularReaction
 
 
@@ -57,27 +57,6 @@ class BimolecularCycloaddition(BimolecularReaction):
                 if np.array_equal(endpoint.bond01, np.asarray(alternative['product_bond']) > 0):
                     endpoint.formal_charges = list(alternative['product_formal_charges'])
                     break
-
-
-class R32Cycloaddition(GeneralReac):
-    """Open a five-membered ring into a three-atom dipole and a pi bond."""
-
-    family_name = 'r32cycloaddition'
-    max_step = 1
-    scan = 0
-    skip = 0
-
-    def get_constraints(self, step, geom):
-        fix, change, release = [], [], []
-        if step < self.max_step:
-            self.fix_bonds(fix)
-            for first, second in ((2, 3), (4, 0)):
-                symbols = (self.species.atom[self.instance[first]],
-                           self.species.atom[self.instance[second]])
-                distance = sum(covalent_radii[atomic_numbers[symbol]] for symbol in symbols) + .5
-                self.set_bond(first, second, distance, change)
-        self.clean_constraints(change, fix)
-        return step, fix, change, release
 
 
 class CheletropicAddition(R32Cycloaddition):

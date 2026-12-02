@@ -234,9 +234,28 @@ def prepare_models(network):
                     stationary_point=_species_data(point)))
             except ValueError as error:
                 warnings.append(f"{best['id']}: {error}")
+    associations = {}
+    for original in getattr(network, 'associations', []):
+        reactant, product = (aliases[original[side]] for side in ('reactant', 'product'))
+        if reactant in unsupported or product in unsupported:
+            continue
+        key = (reactant, product, original['multiplicity'])
+        if key not in associations:
+            associations[key] = dict(original, reactant=reactant, product=product,
+                branching_assumption='equal fractions among distinct configured products and one remaining activated-capture pool')
+        else:
+            associations[key]['observations'] = [*associations[key]['observations'],
+                                                 *original['observations']]
+            associations[key]['declared'] = (associations[key].get('declared', False)
+                                            and original.get('declared', False))
+            if not associations[key]['declared']:
+                associations[key]['warning'] = None
     for message in warnings:
         logger.warning('Bimolecular rate model omitted: %s Calculation observations retained.', message)
-    return dict(complexes=complexes, pathways=pathways, warnings=warnings,
+    models = dict(complexes=complexes, pathways=pathways, warnings=warnings,
         asymptote_aliases=aliases,
         complex_population_assumption='one lowest E + ZPE complex per configured fragment pair and role',
         conformer_treatment='MC-RRHO' if mc else 'lowest E + ZPE within each chemical pathway')
+    if associations:
+        models['associations'] = list(associations.values())
+    return models

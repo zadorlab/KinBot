@@ -180,14 +180,23 @@ class RecordRenderer(MESS):
     def bimolecular(self, node, reference):
         fragments = node['fragment_data']
         if len(fragments) != 2:
-            raise ValueError('H-abstraction requires two separated fragments.')
+            raise ValueError('Bimolecular rates require two separated fragments.')
         blocks = [f'Fragment f_{i}\n' + self.rrho(data, self.ground(data))
                   for i, data in enumerate(fragments)]
         return self.bimoltpl.format(chemids=node['id'], fragments='\n'.join(blocks),
             ground_energy=(sum(self.ground(d) for d in fragments) - reference) * constants.AUtoKCAL)
 
-    def pst(self, fragments, reference, multiplicity, *, as_blocks=False):
-        """One capture surface, summed over separated-fragment MC states."""
+    def pst(self, fragments, reference, multiplicity, *, as_blocks=False,
+            capture_weight=1., minimum_energy_kcal_mol=None):
+        """One capture surface, summed over separated-fragment MC states.
+
+        The optional threshold floor is in kcal/mol relative to reference.
+        Keep a written well threshold in those units to avoid rounding it
+        through a second absolute-energy conversion.
+        """
+        capture_weight = _finite(capture_weight, 'capture allocation')
+        if not 0 < capture_weight <= 1:
+            raise ValueError('A capture allocation must lie between zero and one.')
         points = [self.point(d) for d in fragments]
         prefactor, power, _ = pst_capture_potential(points)
         exchange = pst_exchange_divisor(points, saved_identities=[
@@ -225,9 +234,10 @@ class RecordRenderer(MESS):
                 Counter(sum((d['atom'] for d in fragments), [])).items()))
             blocks.append(self.pstrrhotpl.format(stoich=stoich, frag1=geometries[0], frag2=geometries[1],
                 potential_prefactor=prefactor, potential_power=power,
-                pstsymm=divisor, nfreq=len(modes), freq=self.make_freq(modes, 1., 0),
+                pstsymm=divisor / capture_weight, nfreq=len(modes), freq=self.make_freq(modes, 1., 0),
                 hinderedrotor='\n'.join(rotors), mult=multiplicity,
-                zeroenergy=(energy - reference) * constants.AUtoKCAL))
+                zeroenergy=max((energy - reference) * constants.AUtoKCAL,
+                    minimum_energy_kcal_mol if minimum_energy_kcal_mol is not None else -np.inf)))
         return blocks if as_blocks else union(blocks)
 
 
@@ -337,6 +347,17 @@ class BimolecularMESS(RecordRenderer):
                 populations[mirror] = target
             return target
 
+        def single_entrance(path):
+            point = path['stationary_point']
+            return (path['reactant'] == self.records['reference_node']
+                    and self.nodes[path['product']]['kind'] == 'well'
+                    and point['thermochemistry'].get('conformer_representation') != 'MC-RRHO'
+                    and not self.par.get('multi_conf_tst'))
+
+        def eligible_energy(path):
+            point = path['stationary_point']
+            return self.ground(point) if self._usable_model(point, self._depths(path)) else float('inf')
+
         for path in list(self.models['pathways']):
             reactant = self.nodes[path['reactant']]
             if (not global_mirror and self._identity_pair(reactant)
@@ -349,9 +370,19 @@ class BimolecularMESS(RecordRenderer):
                          for side in ('reactant', 'product')}
             if all(endpoints[side] == path[side] for side in endpoints):
                 continue
-            if any({p['reactant'], p['product']} == set(endpoints.values())
-                   and p['path_id'] == path['path_id']
-                   for p in self.models['pathways']):
+            partner = next((p for p in self.models['pathways']
+                if {p['reactant'], p['product']} == set(endpoints.values())
+                and p['path_id'] == path['path_id']), None)
+            if partner is not None:
+                if (single_entrance(path) and single_entrance(partner)
+                        and not (path.get('mirrored_from') or partner.get('mirrored_from'))):
+                    ranked = sorted((path, partner), key=lambda p: p['id'])
+                    energies = [eligible_energy(p) for p in ranked]
+                    best = int(energies[1] < energies[0])
+                    source, target = ranked[best], ranked[1 - best]
+                    if np.isfinite(energies[best]):
+                        target['stationary_point'] = self._mirror_point(source['stationary_point'])
+                        target['mirrored_from'] = source['id']
                 continue
             derived = dict(path, id=path['id'] + '_mirror', **endpoints,
                            stationary_point=self._mirror_point(path['stationary_point']))
@@ -370,6 +401,104 @@ class BimolecularMESS(RecordRenderer):
                         stationary_point=self._mirror_point(source['stationary_point']))
                 derived[f'{side}_complex'] = target
             self.models['pathways'].append(derived)
+
+        for association in list(self.models.get('associations', [])):
+            reactant = self.nodes[association['reactant']]
+            if (not global_mirror and self._identity_pair(reactant)
+                    != self._identity_pair(reactant, mirror=True)):
+                continue
+            endpoints = {side: reflected_node(association[side])
+                         for side in ('reactant', 'product')}
+            if all(endpoints[side] == association[side] for side in endpoints):
+                continue
+            if any(all(other[side] == endpoints[side] for side in endpoints)
+                   and other['multiplicity'] == association['multiplicity']
+                   for other in self.models['associations']):
+                continue
+            self.models['associations'].append(dict(association,
+                id=association['id'] + '_mirror', **endpoints))
+
+    def _association_models(self):
+        """Validate direct captures before allocating any incoming flux."""
+        accepted = []
+        for association in self.models.get('associations', []):
+            if association.get('declared') and any(
+                    {path['reactant'], path['product']}
+                    == {association['reactant'], association['product']}
+                    and path['stationary_point']['mult'] == association['multiplicity']
+                    for path in self.models['pathways']):
+                continue
+            if association.get('declared') and association.get('warning'):
+                self.warnings.append(association['warning'])
+            try:
+                left, right = (self.nodes[association[side]] for side in ('reactant', 'product'))
+                if left['kind'] != 'bimolecular':
+                    raise ValueError('Direct capture requires two separated reactants.')
+                self.bimolecular(left, self.reference)
+                if right['kind'] == 'well':
+                    self.rrho(right['stationary_point'], self.reference)
+                    energy = self.ground(right['stationary_point'])
+                    threshold = round((energy - self.reference) * constants.AUtoKCAL, 2)
+                else:
+                    # Keep all product fragments in the network. The current
+                    # abstraction rate program supports two on each side.
+                    self.bimolecular(right, self.reference)
+                    energy = sum(self.ground(data) for data in right['fragment_data'])
+                    threshold = (max(energy, sum(self.ground(data)
+                        for data in left['fragment_data'])) - self.reference) * constants.AUtoKCAL
+                self.pst(left['fragment_data'], self.reference, association['multiplicity'])
+                if right['kind'] == 'well' and energy > sum(
+                        self.ground(data) for data in left['fragment_data']):
+                    self.warnings.append(f"{association['id']}: the adduct E + ZPE is above its separated reactants; verify the association reference. The capture threshold includes the written well energy.")
+                elif right['kind'] == 'bimolecular' and energy > sum(
+                        self.ground(data) for data in left['fragment_data']):
+                    self.warnings.append(f"{association['id']}: product E + ZPE is above the separated reactants; verify the reference. The PST threshold includes this endothermicity.")
+                if (any(data['charge'] for data in left['fragment_data'])
+                        and pst_capture_potential([self.point(d) for d in left['fragment_data']])[2] is None):
+                    self.warnings.append(f"{association['id']}: using the neutral -0.6/R^6 PST potential for charged reactants; capture kinetics are an unvalidated approximation.")
+                accepted.append(dict(association, capture_minimum_energy_kcal_mol=threshold))
+            except ValueError as error:
+                self.warnings.append(f"{association['id']}: {error}")
+        return accepted
+
+    def _allocate_association_capture(self, associations, paths):
+        """Divide one pair's capture between adducts and its activated pool.
+
+        Fractions describe an explicit equal-branching approximation. They
+        depend on distinct product identities, never the number of poses that
+        optimized to each product. Scale only the outer PST state counts.
+        """
+        groups = defaultdict(list)
+        for association in associations:
+            groups[association['reactant'], association['multiplicity']].append(association)
+        allocations = []
+        for (reactant, multiplicity), direct in sorted(groups.items()):
+            pools = set()
+            unbounded = []
+            for path in paths:
+                if path['stationary_point']['mult'] != multiplicity:
+                    continue
+                for side in ('reactant', 'product'):
+                    identifier = path[f'{side}_complex']
+                    if path[side] == reactant and identifier:
+                        pools.add(identifier)
+                    elif path[side] == reactant:
+                        unbounded.append(path['id'])
+            weight = 1. / (len(direct) + bool(pools))
+            for association in direct:
+                association['capture_weight'] = weight
+            for identifier in pools:
+                self.complexes[identifier]['capture_weight'] = weight / len(pools)
+            allocations.append(dict(reactant=reactant, multiplicity=multiplicity,
+                approximation='equal capture fractions per configured product set and one activated-entry pool',
+                direct_adducts=[dict(product=a['product'], fraction=weight) for a in direct],
+                activated_pool_fraction=weight if pools else 0.,
+                activated_paths_without_outer_capture=sorted(set(unbounded)),
+                activated_capture_edges=[dict(complex=identifier,
+                    fraction=weight / len(pools)) for identifier in sorted(pools)]))
+            if unbounded:
+                self.warnings.append(f'{reactant}: association and activated pathways without an outer capture model are retained; total capture competition is unresolved for {sorted(set(unbounded))}.')
+        return allocations
 
     def _depths(self, path):
         values = []
@@ -423,6 +552,8 @@ class BimolecularMESS(RecordRenderer):
         Path('me').mkdir(exist_ok=True)
         self.mess_jobs = []
         self.warnings = list(self.models['warnings'])
+        for model in self.complexes.values():
+            model.pop('capture_weight', None)
         if self.par.get('uq_n', 1) != 1:
             self.warnings.append('Bimolecular uncertainty sampling is not implemented; writing the nominal model only.')
         well_complexes = {p[f'{side}_complex'] for p in self.models['pathways']
@@ -449,8 +580,17 @@ class BimolecularMESS(RecordRenderer):
                     for side in ('reactant_complex', 'product_complex'):
                         if path[side] == key:
                             path[side] = None
+        associations = self._association_models()
+        association_pairs = {(frozenset((a['reactant'], a['product'])), a['multiplicity'])
+                             for a in associations}
+        association_sources = {a['reactant'] for a in associations}
+        replaced = [path['id'] for path in self.models['pathways']
+                    if (frozenset((path['reactant'], path['product'])), path['stationary_point']['mult'])
+                    in association_pairs]
         direct, two_ts, coupled = defaultdict(list), defaultdict(list), []
         for path in self.models['pathways']:
+            if path['id'] in replaced:
+                continue
             try:
                 data = path['stationary_point']
                 well_reaction = any(self.nodes[path[side]]['kind'] == 'well'
@@ -468,7 +608,10 @@ class BimolecularMESS(RecordRenderer):
                         raise ValueError('The neutral -0.6/R^6 capture approximation cannot describe charged fragments.')
                 # Validate all properties before adding a pathway to a model.
                 self.rrho(data, self.reference, depths=self._depths(path))
-                choice = self._outer_choice(path) if self.par['me_skip_vdW'] and not well_reaction else None
+                competing_capture = any(path[side] in association_sources
+                                        for side in ('reactant', 'product'))
+                choice = self._outer_choice(path) if (self.par['me_skip_vdW']
+                    and not well_reaction and not competing_capture) else None
                 if well_reaction:
                     if self.par['me_skip_vdW'] and path['reactant_complex']:
                         logger.warning('Bimolecular MESS %s: retaining the entrance complex for addition despite '
@@ -489,18 +632,25 @@ class BimolecularMESS(RecordRenderer):
                     raise ValueError('TS is at or below a separated endpoint without a bound-complex model; an entrance model or corrected pathway is required.')
             except ValueError as error:
                 self.warnings.append(f"{path['id']}: {error}")
+        active_paths = [*coupled, *(p for group in two_ts.values() for p in group),
+                        *(p for group in direct.values() for p in group)]
+        allocations = self._allocate_association_capture(associations, active_paths)
         for endpoints, paths in sorted(direct.items()):
-            stem = f'mess_direct_{len(self.mess_jobs):04d}'
-            text = (f"TemperatureList[K] {' '.join(map(str, self.par['TemperatureList']))}\n"
-                    f"ModelEnergyLimit[kcal/mol] {self.par['ModelEnergyLimit']}\n"
-                    'AtomDistanceMin[angstrom] 0.5\n'
-                    f'LogOutput {stem}.log\nRateOutput {stem}.out\n')
-            text += ''.join(self.bimolecular(dict(self.nodes[key], id=name), self.reference)
-                            for name, key in zip(('R', 'P'), endpoints))
-            text += 'Barrier abstraction\n' + union([self.rrho(p['stationary_point'], self.reference,
+            barrier = 'Barrier abstraction\n' + union([self.rrho(p['stationary_point'], self.reference,
                 depths=self._depths(p)) for p in paths])
-            self._save(stem, text, 'direct_tst', paths)
-            self.mess_jobs[-1]['endpoints'] = dict(zip(('R', 'P'), endpoints))
+            self._write_direct(endpoints, barrier, paths)
+        for association in associations:
+            if self.nodes[association['product']]['kind'] == 'well':
+                continue
+            endpoints = (association['reactant'], association['product'])
+            # One PST state count supplies both directions, so the written
+            # forward/reverse rates obey the same equilibrium constant.
+            barrier = ('! Barrierless product pair: entrance PST capture approximation\n'
+                     'Barrier capture\n' + self.pst(
+                         self.nodes[association['reactant']]['fragment_data'], self.reference,
+                         association['multiplicity'], capture_weight=association['capture_weight'],
+                         minimum_energy_kcal_mol=association['capture_minimum_energy_kcal_mol']))
+            self._write_direct(endpoints, barrier, [association])
         for paths in two_ts.values():
             self._write_two_ts(paths)
         # Connected addition products and encounter complexes connect their
@@ -513,27 +663,56 @@ class BimolecularMESS(RecordRenderer):
                          if self.nodes[path[side]]['kind'] == 'well')
             graph.add_nodes_from(wells)
             graph.add_edges_from(zip(wells, wells[1:]))
+        for association in associations:
+            if self.nodes[association['product']]['kind'] != 'well':
+                continue
+            # Public MESS requires wells in one calculation to be connected
+            # by inner barriers. A common separated reactant pair does not
+            # supply that connection. Capture fractions were already divided
+            # among all products, including those in separate calculations.
+            graph.add_node(association['product'])
         for component in nx.connected_components(graph):
             paths = [p for p in coupled if p['reactant_complex'] in component or
                      p['product_complex'] in component or any(
                          p[side] in component for side in ('reactant', 'product'))]
+            captures = [a for a in associations if self.nodes[a['product']]['kind'] == 'well'
+                        and a['product'] in component]
             try:
-                self._write_coupled(paths)
+                self._write_coupled(paths, captures)
             except ValueError as error:
                 self.warnings.append(f'Complex network: {error}')
         for warning in self.warnings:
             logger.warning('Bimolecular MESS: %s', warning)
         if not self.mess_jobs:
             logger.warning('No supported bimolecular rate model is ready. No MESS job will be run.')
-        Path('me/bimol_models.json').write_text(json.dumps(dict(jobs=self.mess_jobs,
+        metadata = dict(jobs=self.mess_jobs,
             warnings=self.warnings, complete=not self.warnings,
             rate_units='cm^3 molecule^-1 s^-1 for bimolecular rates; s^-1 for well loss',
             pst_potential='cation or anion + neutral H2: -C4/R^4, C4=0.5*5.437*q^2; other pairs: -0.6/R^6 (atomic units)',
-            association_treatment='covalent product wells and accepted entrance complexes retained for capture and stabilization',
+            association_treatment='PST capture to complete configured products; product pairs use direct capture rates and covalent wells retain stabilization',
             energy_convention='electronic energy + saved harmonic ZPE; no second rotor ground correction',
             tunneling_convention='each TS conformer uses its own imaginary frequency and energy; Eckart depths use selected-parent endpoint energies',
-            site_convention='stored rotational, internal-rotor and optical weights; no extra raw site multiplier'),
-            indent=2) + '\n')
+            site_convention='stored rotational, internal-rotor and optical weights; no extra raw site multiplier')
+        mirrored = {path['id']: path['mirrored_from'] for path in self.models['pathways']
+                    if path.get('mirrored_from')}
+        if mirrored:
+            metadata['reflected_entrance_sources'] = mirrored
+        if associations:
+            metadata.update(association_capture_allocation=allocations,
+                            activated_pathways_replaced_by_association=replaced)
+        Path('me/bimol_models.json').write_text(json.dumps(metadata, indent=2) + '\n')
+
+    def _write_direct(self, endpoints, barrier, paths):
+        """Use the abstraction rate program for either an RRHO or PST barrier."""
+        stem = f'mess_direct_{len(self.mess_jobs):04d}'
+        text = (f"TemperatureList[K] {' '.join(map(str, self.par['TemperatureList']))}\n"
+                f"ModelEnergyLimit[kcal/mol] {self.par['ModelEnergyLimit']}\n"
+                'AtomDistanceMin[angstrom] 0.5\n'
+                f'LogOutput {stem}.log\nRateOutput {stem}.out\n')
+        text += ''.join(self.bimolecular(dict(self.nodes[key], id=name), self.reference)
+                        for name, key in zip(('R', 'P'), endpoints))
+        self._save(stem, text + barrier, 'direct_tst', paths)
+        self.mess_jobs[-1]['endpoints'] = dict(zip(('R', 'P'), endpoints))
 
     def _write_two_ts(self, paths):
         from kinbot.bimol_two_ts import write_model
@@ -579,7 +758,7 @@ class BimolecularMESS(RecordRenderer):
             channels=[{k: v for k, v in b.items() if k not in ('blocks', 'fragments')}
                       | {'rate_output': f'{stem}_channel_{i:04d}.out'} for i, b in enumerate(branches)]))
 
-    def _write_coupled(self, paths):
+    def _write_coupled(self, paths, associations=()):
         nodes, complexes = set(), set()
         barriers = defaultdict(list)
         accepted = []
@@ -611,13 +790,15 @@ class BimolecularMESS(RecordRenderer):
                 depths.reverse()
             barriers[key].append(self.rrho(path['stationary_point'], self.reference,
                                            depths=depths))
-        if not accepted:
+        for association in associations:
+            nodes.update(association[side] for side in ('reactant', 'product'))
+        if not accepted and not associations:
             return
         # An isolated adduct-to-adduct reaction has no connection to the
         # initial separated molecules. Start its MESS calculation from a real
         # well in this component, while keeping the recorded energy zero.
         reference = self.records['reference_node']
-        reactant = reference if reference in nodes else accepted[0]['reactant']
+        reactant = reference if reference in nodes else (accepted or associations)[0]['reactant']
         mass = sum(Atoms(d['atom']).get_masses().sum()
                    for d in self._points(self.nodes[reactant]))
         text = 'AtomDistanceMin[angstrom] 0.5\n' + self._header(reactant, mass)
@@ -641,13 +822,23 @@ class BimolecularMESS(RecordRenderer):
             if self.ground(data) >= sum(self.ground(d) for d in self.nodes[separated]['fragment_data']):
                 raise ValueError(f'{identifier}: complex is not below its final separated fragments.')
             text += f'Barrier capture_{identifier} {identifier} {separated}\n'
-            text += self.pst(self.nodes[separated]['fragment_data'], self.reference, data['mult'])
+            text += self.pst(self.nodes[separated]['fragment_data'], self.reference, data['mult'],
+                             capture_weight=complex_model.get('capture_weight', 1.))
+        for association in associations:
+            left, right = association['reactant'], association['product']
+            if association.get('declared'):
+                text += f"! WARNING: {association['warning']}\n"
+            text += (f"! Equal capture allocation: {association['capture_weight']:.12g}\n"
+                     f"Barrier {association['id']} {right} {left}\n")
+            text += self.pst(self.nodes[left]['fragment_data'], self.reference,
+                association['multiplicity'], capture_weight=association['capture_weight'],
+                minimum_energy_kcal_mol=association['capture_minimum_energy_kcal_mol'])
         for i, ((left, right), models) in enumerate(sorted(barriers.items())):
             text += f'Barrier inner_{i} {left} {right}\n' + union(models)
         text += 'End ! Model\n'
         text = finalize_mc_mess(text, correct_submerged=self.par['correct_submerged'])
         self._save(f'mess_{sum(j["kind"] == "master_equation" for j in self.mess_jobs):04d}',
-                   text, 'master_equation', accepted)
+                   text, 'master_equation', [*accepted, *associations])
 
     def _save(self, stem, text, kind, paths):
         text = text.replace('MicroRateOutput micro.out', f'MicroRateOutput {stem}.micro.out')

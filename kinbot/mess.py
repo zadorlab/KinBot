@@ -1,4 +1,4 @@
-from kinbot.species_routing import routing_key, routing_name, mess_filename, same_species
+from kinbot.species_routing import routing_key, routing_name, mess_filename
 import os
 import re
 import shlex
@@ -111,6 +111,42 @@ def validate_mess_populations(contents):
                              f'{populations[family]} and {key}. Use one declared '
                              'racemic population or separate specified stereoisomers.')
         populations[family] = key
+
+
+
+def pst_exchange_divisor(products, *, saved_identities=None):
+    """Count a pair of identical fragments once on the loose capture surface."""
+    first, second = products
+    if (first.chemid, first.charge, first.mult) != (second.chemid, second.charge, second.mult):
+        return 1
+    if saved_identities is None:
+        saved_identities = [require_supported_identity(p) for p in products]
+    # The full configured identity includes atom isotopes and distinguishes
+    # mirror partners even when they occupy the same racemic population.
+    left, right = saved_identities
+    if not left.get('id') or not right.get('id'):
+        raise ValueError('The saved calculation lacks a configured fragment identity for PST exchange. '
+                         'Regenerate the bimolecular network from the KinBot calculation.')
+    return 2 if left['id'] == right['id'] else 1
+
+
+def pst_capture_potential(products):
+    """Choose the existing neutral or ion--H2 attraction in atomic units.
+
+    Return the potential prefactor, exponent and ionic charge when neutral
+    singlet H2 meets a positive ion. Other pairs retain the neutral model.
+    """
+    if len(products) != 2:
+        raise ValueError('The PST capture model requires exactly two fragments; '
+                         f'got {len(products)}. A different rate model is required.')
+    for hydrogen, other in (products, products[::-1]):
+        if (hydrogen.natom == 2 and all(atom == 'H' for atom in hydrogen.atom)
+                and hydrogen.charge == 0 and hydrogen.mult == 1
+                and hydrogen.bond[0, 1] > 0 and other.charge > 0):
+            # V(R) = -alpha*q^2/(2*R^4); alpha(H2) is 5.437 a.u.
+            # https://doi.org/10.1080/00268976.2016.1269964
+            return f'{.5 * 5.437 * other.charge ** 2:.12g}', '4.', other.charge
+    return '0.6', '6.', None
 
 
 def finalize_mc_mess(contents, correct_submerged=False):
@@ -886,26 +922,11 @@ class MESS:
         their positions also describes the same encounter (Klippenstein and
         Marcus, J. Phys. Chem. 92, 5412–5417, eq. 3).
         """
-        if len(products) != 2:
-            raise ValueError('The PST capture model requires exactly two fragments; '
-                             f'got {len(products)}. A different rate model is required.')
-        potential_prefactor, potential_power = '0.6', '6.'
+        potential_prefactor, potential_power, ion_charge = pst_capture_potential(products)
         potential_note = ''
-        ion = None
-        for hydrogen, other in (products, products[::-1]):
-            if (hydrogen.natom == 2 and all(atom == 'H' for atom in hydrogen.atom)
-                    and hydrogen.charge == 0 and hydrogen.mult == 1
-                    and hydrogen.bond[0, 1] > 0 and other.charge > 0):
-                ion = other
-                break
-        if ion is not None:
-            # V(R) = -alpha*q^2/(2*R^4), in atomic units. The isotropic H2
-            # polarizability 5.437 a.u. is used in ion-H2 capture studies:
-            # https://doi.org/10.1080/00268976.2016.1269964
-            potential_prefactor = f'{.5 * 5.437 * ion.charge ** 2:.12g}'
-            potential_power = '4.'
+        if ion_charge is not None:
             potential_note = ('! Cation + neutral H2: isotropic ion-induced-dipole capture; '
-                f'alpha(H2)=5.437 a.u., ion charge={ion.charge}.\n'
+                f'alpha(H2)=5.437 a.u., ion charge={ion_charge}.\n'
                 '! H2 quadrupole, anisotropy and rotational-state capture effects are omitted.\n')
         elif any(point.natom == 2 and all(atom == 'H' for atom in point.atom)
                  and point.bond[0, 1] > 0 and point.charge > 0 for point in products):
@@ -926,7 +947,7 @@ class MESS:
                 choices.append([representative_record(species, self.par.get('optical_population', 'specified'))])
             else:
                 choices.append(list(members.values()) or [None])
-        exchange = 2 if same_species(*products) else 1
+        exchange = pst_exchange_divisor(products)
         models = []
         for combination in product(*choices):
             geometries, modes, rotors = [], [], []

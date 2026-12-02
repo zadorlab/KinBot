@@ -149,6 +149,11 @@ energies; it does not raise an inner TS merely because it lies below the
 separated fragments. This option does not add support for a MESS barrier
 between two sets of separated reactants and products.
 
+Bimolecular MESS export rounds bound-well energies to two decimals in
+kcal/mol before applying `correct_submerged`, so the raised TS uses the
+energy actually written for its connected wells. Saved calculation energies
+are unchanged.
+
 ### Preliminary conformer searches (L0)
 
 For wells, `l0_conformer_search: 1` enables a preliminary, inexpensive

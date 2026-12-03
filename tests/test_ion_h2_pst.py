@@ -28,7 +28,7 @@ from kinbot.stationary_pt import StationaryPoint
 
 def ion_h2_system(charge):
     """Use NH2 cations so the ionic fragment also has a symmetry divisor."""
-    mult = 1 if charge == 1 else 2
+    mult = 2 if abs(charge) != 1 else 1
     points = []
     for formula, point_charge in (('CH4', charge), ('NH2', charge), ('H2', 0)):
         atoms = molecule(formula)
@@ -75,7 +75,7 @@ def langevin_rate(products):
     reduced_mass = ion.mass * hydrogen.mass / (ion.mass + hydrogen.mass) * atomic_mass / mass_unit
     volume = physical_constants['Bohr radius'][0] ** 3
     time = physical_constants['atomic unit of time'][0]
-    return 2. * np.pi * ion.charge * np.sqrt(5.437 / reduced_mass) * volume / time * 1.e6
+    return 2. * np.pi * abs(ion.charge) * np.sqrt(5.437 / reduced_mass) * volume / time * 1.e6
 
 
 def capture_rates(text):
@@ -84,7 +84,7 @@ def capture_rates(text):
     return np.array([float(row[-1]) for row in rows[:3]])
 
 
-@pytest.mark.parametrize('charge', [1, 2])
+@pytest.mark.parametrize('charge', [-1, 1, 2])
 @pytest.mark.parametrize('mc', [0, 1])
 @pytest.mark.parametrize('pes_mode', [0, 1])
 @pytest.mark.skipif(shutil.which('mess') is None, reason='Public MESS is not installed')
@@ -111,7 +111,7 @@ def test_public_mess_ion_h2_capture_matches_langevin(
             {parent_key: 0.}, {product_key: threshold},
             {parent_key: parent_key, product_key: parent_key}, parent.mass, False)
     text = Path('me/mess_0000.inp').read_text()
-    assert text.count('AtomDistanceMin[angstrom] 0.5') == 1
+    assert text.count('AtomDistanceMin[angstrom] 0.7') == 1
     assert 'PotentialPowerExponent 4.' in text
     assert 'TSTLevel EJ' in text
     assert re.search(r'SymmetryFactor\s+4(?:\.0)?\s', text)
@@ -125,13 +125,13 @@ def test_public_mess_ion_h2_capture_matches_langevin(
 
 
 def test_ion_h2_minimum_distance_finalization_preserves_explicit_setting():
-    note = '! Cation + neutral H2: isotropic ion-induced-dipole capture; alpha(H2)=5.437 a.u.\n'
+    note = '! Ion + neutral H2: isotropic ion-induced-dipole capture; alpha(H2)=5.437 a.u.\n'
     ordinary = 'TemperatureList[K] 300\nModel\nEnd\n'
     assert finalize_mc_mess(ordinary) == ordinary
     assert finalize_mc_mess(ordinary + note) == ordinary + note
     geometry = 'Geometry[angstrom] 2\n H 0. 0. 0.\n H 0. 0. .740\n'
     formatted = finalize_mc_mess(ordinary + geometry)
-    assert formatted.count('AtomDistanceMin[angstrom] 0.5') == 1
+    assert formatted.count('AtomDistanceMin[angstrom] 0.7') == 1
     assert finalize_mc_mess(formatted) == formatted
     for explicit in ('AtomDistanceMin[angstrom] 0.6\n', 'AtomDistanceMin[bohr] 1.0\n'):
         assert finalize_mc_mess(explicit + ordinary + geometry) == explicit + ordinary + geometry
@@ -189,7 +189,7 @@ def test_public_mess_accepts_h2_with_an_ordinary_saddle(
             {parent_key: 0.}, {product_key: threshold},
             {parent_key: parent_key, product_key: parent_key}, parent.mass, False)
     text = Path('me/mess_0000.inp').read_text()
-    assert text.count('AtomDistanceMin[angstrom] 0.5') == 1
+    assert text.count('AtomDistanceMin[angstrom] 0.7') == 1
     assert '! Cation + neutral H2:' not in text
     assert 'Core PhaseSpaceTheory' not in text
     result = subprocess.run([shutil.which('mess'), 'mess_0000.inp'], cwd='me',
@@ -221,14 +221,14 @@ def test_charged_h2_does_not_receive_neutral_h2_polarizability(tmp_path, monkeyp
     assert 'PotentialPrefactor[au] 0.6' in text
     assert 'PotentialPowerExponent 6.' in text
     assert re.search(r'Core PhaseSpaceTheory[\s\S]*?SymmetryFactor\s+4(?:\.0)?\s', text)
-    assert '! Cation + neutral H2:' not in text
+    assert '! Ion + neutral H2:' not in text
     message = ('Charged H2 product: retaining generic -0.6/R6 PST; '
                'ion-induced-dipole capture requires the polarizability of the neutral partner.')
     assert '! WARNING: ' + message in text
     assert message in caplog.text
 
 
-@pytest.mark.parametrize('charge', [1, 2])
+@pytest.mark.parametrize('charge', [-1, 1, 2])
 def test_ion_h2_potential_is_independent_of_product_order(tmp_path, charge):
     parent, reaction = ion_h2_system(charge)
     writer = MESS(parameters(tmp_path, parent, 0, 0), parent)
@@ -238,7 +238,7 @@ def test_ion_h2_potential_is_independent_of_product_order(tmp_path, charge):
         assert f'PotentialPrefactor[au] {2.7185 * charge**2:g}' in text
         assert 'PotentialPowerExponent 4.' in text
         assert re.search(r'SymmetryFactor\s+4(?:\.0)?\s', text)
-        assert '! Cation + neutral H2:' in text
+        assert '! Ion + neutral H2:' in text
 
 
 @pytest.mark.parametrize('pes_mode', [0, 1])

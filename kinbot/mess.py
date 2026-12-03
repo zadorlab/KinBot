@@ -129,7 +129,7 @@ def finalize_mc_mess(contents, correct_submerged=False):
                   contents, re.MULTILINE)
             and not re.search(r'^[ \t]*AtomDistanceMin\[', contents, re.MULTILINE)):
         contents = ('! Allow the physical bond in an H2 fragment.\n'
-                    'AtomDistanceMin[angstrom] 0.5\n' + contents)
+                    'AtomDistanceMin[angstrom] 0.7\n' + contents)
     contents = apply_conformer_shifts(contents)
     validate_mess_populations(contents)
     starts = list(re.finditer(r'^\s*(Well|Bimolecular|Barrier)\s+(\S+)[^\n]*',
@@ -895,7 +895,7 @@ class MESS:
         for hydrogen, other in (products, products[::-1]):
             if (hydrogen.natom == 2 and all(atom == 'H' for atom in hydrogen.atom)
                     and hydrogen.charge == 0 and hydrogen.mult == 1
-                    and hydrogen.bond[0, 1] > 0 and other.charge > 0):
+                    and hydrogen.bond[0, 1] > 0 and other.charge != 0):
                 ion = other
                 break
         if ion is not None:
@@ -904,7 +904,7 @@ class MESS:
             # https://doi.org/10.1080/00268976.2016.1269964
             potential_prefactor = f'{.5 * 5.437 * ion.charge ** 2:.12g}'
             potential_power = '4.'
-            potential_note = ('! Cation + neutral H2: isotropic ion-induced-dipole capture; '
+            potential_note = ('! Ion + neutral H2: isotropic ion-induced-dipole capture; '
                 f'alpha(H2)=5.437 a.u., ion charge={ion.charge}.\n'
                 '! H2 quadrupole, anisotropy and rotational-state capture effects are omitted.\n')
         elif any(point.natom == 2 and all(atom == 'H' for atom in point.atom)

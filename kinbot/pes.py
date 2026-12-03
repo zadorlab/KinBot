@@ -450,15 +450,14 @@ def postprocess(par, jobs, task, names, mass):
                     base_energy_mp2, base_zpe_mp2 = mp2_energies
                     barrier = 0. - base_energy_mp2 - base_zpe_mp2
 
-                #Different treatment between homolytic scission and normal reaction
-                if "hom_sci" in line:
-                    barrier = float(ts_energy)
+                if 'hom_sci' in reaction_name:
+                    # Assign the separated-product energy once the PES level is known.
+                    barrier = None
                 else:
-                    #Save ts energy if there is a ts (eg. not barrierless reaction)
-                    ts_energy, ts_zpe = get_energy(jobs, reaction_name, 1, par['high_level'], 
+                    ts_energy, ts_zpe = get_energy(jobs, reaction_name, 1, par['high_level'],
                                                conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))
                     barrier += ts_energy + ts_zpe
-                barrier *= constants.AUtoKCAL
+                    barrier *= constants.AUtoKCAL
                 if reactant not in wells:
                     wells.append(reactant)
                     parent[reactant] = reactant
@@ -500,8 +499,6 @@ def postprocess(par, jobs, task, names, mass):
             copy_from_kinbot(ji, par['single_point_qc'])
         except:
             logger.warning(f'L3 calculations were not copied from {ji}')
-    # create a connectivity matrix for all wells and products
-    conn, bars = get_connectivity(wells, bimol_products, reactions)
     # create a batch submission for all L3 jobs
     cmd, ext = queue_command(par['queuing'])
 
@@ -593,6 +590,14 @@ def postprocess(par, jobs, task, names, mass):
 
         
     # if L3 was done and requested, everything below is done with that
+    for reac in reactions:
+        if 'hom_sci' in reac[1]:
+            products = reac[2]
+            if len(products) == 1:
+                reac[3] = well_energies[products[0]]
+            else:
+                reac[3] = prod_energies['_'.join(sorted(products))]
+    conn, bars = get_connectivity(wells, bimol_products, reactions)
     # filter according to tasks
     filtered_stpts = filter_stat_points(par, wells, bimol_products, reactions, conn,
                                         bars, well_energies, task, names, stereopaths)

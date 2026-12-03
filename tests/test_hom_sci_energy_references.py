@@ -24,19 +24,18 @@ def output_directory(tmp_path, monkeypatch):
     return Parameters('input.json', show_warnings=False).par
 
 
-def declared_reaction(family):
+def hom_sci_reaction():
     parent, reactions = complex_output.TestComplexMESS().reactions(True)
     reaction = reactions[0]
-    reaction.instance_name = f'{routing_key(parent)}_{family}_2_3'
-    parent.reac_type = [family]
+    reaction.instance_name = f'{routing_key(parent)}_hom_sci_2_3'
+    parent.reac_type = ['hom_sci']
     parent.reac_inst = [[1, 0, 2]]
     parent.reac_name = [reaction.instance_name]
     return parent, reaction
 
 
-@pytest.mark.parametrize('family', ['hom_sci'])
-def test_declared_exit_l3_summary_references_the_l3_parent(output_directory, family):
-    parent, reaction = declared_reaction(family)
+def test_hom_sci_l3_summary_references_the_l3_parent(output_directory):
+    parent, reaction = hom_sci_reaction()
     parent.l3energy = -.4 + parent.energy
     reaction.ts.l3energy = parent.l3energy
     reaction.products[0].l3energy = reaction.products[0].energy - .35
@@ -50,38 +49,48 @@ def test_declared_exit_l3_summary_references_the_l3_parent(output_directory, fam
     assert read_summary_paths(text.splitlines()) == {}
 
 
-@pytest.mark.parametrize('family', ['hom_sci'])
-@pytest.mark.parametrize('l3', [0, 1])
-def test_pes_saved_declared_exit_uses_product_threshold_at_the_selected_level(
-        output_directory, monkeypatch, family, l3):
+@pytest.mark.parametrize('l3,missing_l3', [(0, None), (1, None), (1, '400')],
+                         ids=['L1', 'complete-L3', 'missing-fragment-L3'])
+def test_lowestpath_uses_fragment_energy_for_hom_sci(output_directory, monkeypatch, l3, missing_l3):
     base, reactant = '100', '200'
     products = ['300', '400']
-    name = f'{reactant}_{family}_2_3'
+    name = f'{reactant}_hom_sci_2_3'
+    isomerization = f'{base}_intra_H_migration_1_2'
+    direct = f'{base}_r12_insertion_1_2'
     for job in (base, reactant):
         Path(job).mkdir()
-        Path(f'{job}/summary_{job}.out').write_text('\n' * 5)
+
+    # Two routes reach the same fragments. The lower route goes through well 200.
+    lines = [f'SUCCESS 9.41 {isomerization} {reactant}',
+             f'SUCCESS 25.10 {direct} {" ".join(products)}']
+    for saddle in (isomerization, direct):
+        lines.append('# kinbot_stereopath ' + json.dumps(
+            dict(schema='kinbot.stereopath.v1', id='ordinary', reaction=saddle)))
+    Path(f'{base}/summary_{base}.out').write_text('\n' * 5 + '\n'.join(lines) + '\n')
     Path(f'{reactant}/summary_{reactant}.out').write_text(
         '\n' * 5 + f'SUCCESS 6.28 {name} {" ".join(products)}\n')
     energies = {base: (-100., 0.), reactant: (-99.99, 0.),
+                isomerization: (-99.985, 0.), direct: (-99.96, 0.),
                 products[0]: (-99.98, 0.), products[1]: (0., 0.)}
-    l3energies = {base: -110., reactant: -109.9,
+    l3energies = {base: -110., reactant: -109.9, isomerization: -109.88, direct: -109.81,
                   products[0]: -109.85, products[1]: 0.}
-    selected = l3energies if l3 else {key: value[0] for key, value in energies.items()}
+    selected = (l3energies if l3 and missing_l3 is None else
+                {key: value[0] for key, value in energies.items()})
     expected = (sum(selected[product] for product in products)
                 - selected[base]) * constants.AUtoKCAL
-    requested_jobs = []
 
-    def energy_reader(jobs, job, ts, *args, **kwargs):
-        requested_jobs.append((job, ts))
-        assert not ts, 'Homolytic scission must never request a saddle energy.'
-        return energies[job]
+    def l3_energy(job, par):
+        if not l3 or job == missing_l3:
+            return 0, -1
+        return 1, l3energies[job]
 
     captured = {}
     monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
     monkeypatch.setattr(pes, 'ensure_current_run', lambda *args: None)
     monkeypatch.setattr(pes, 'validate_theory_restart', lambda *args: None)
-    monkeypatch.setattr(pes, 'get_energy', energy_reader)
-    monkeypatch.setattr(pes, 'get_l3energy', lambda job, par: (l3, l3energies[job]))
+    monkeypatch.setattr(pes, 'get_energy', lambda jobs, job, *args, **kwargs: energies[job])
+    monkeypatch.setattr(pes, 'get_zpe', lambda well, job, *args: energies[job][1])
+    monkeypatch.setattr(pes, 'get_l3energy', l3_energy)
     monkeypatch.setattr(pes, 'copy_from_kinbot', lambda *args: None)
     monkeypatch.setattr(pes, 'create_rotdpy_inputs', lambda *args: None)
 
@@ -91,9 +100,8 @@ def test_pes_saved_declared_exit_uses_product_threshold_at_the_selected_level(
 
     monkeypatch.setattr(pes, 'create_pesviewer_input', capture_output)
     par = dict(output_directory, L3_calc=l3, single_point_qc='orca', me=0)
-    pes.postprocess(par, [base, reactant], 'l2threshold', [], 14.)
+    pes.postprocess(par, [base, reactant], 'lowestpath', [base, '_'.join(products)], 14.)
     assert len(captured['barrierless']) == 1
     assert captured['barrierless'][0][:3] == [reactant, name, products]
     assert captured['barrierless'][0][3] == pytest.approx(expected, abs=.01)
-    assert captured['saddles'] == []
-    assert all(job != name for job, _ in requested_jobs)
+    assert [saddle[1] for saddle in captured['saddles']] == [isomerization]

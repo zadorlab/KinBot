@@ -269,6 +269,9 @@ def reject_invalid_pathway(species, index, par=None):
 
 def h2_loss_channels(species):
     """Group 1,1-H2 exits by fragments and identify saddles at each proposed site."""
+    # Matching by atom index requires search_h2_elim and search_h2_elim_barrierless
+    # to select the same representative H pair on each carbon. Keep their motif
+    # search, atom equivalence groups and new_reaction deduplication in sync.
     proposals = {}
     for i, reaction in enumerate(species.reac_obj):
         if species.reac_ts_done[i] != -1 or 'h2_elim_barrierless' not in reaction.instance_name:

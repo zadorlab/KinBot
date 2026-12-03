@@ -3,6 +3,7 @@ import json
 
 import numpy as np
 import pytest
+from ase.build import molecule
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
@@ -57,16 +58,20 @@ def test_declared_family_can_be_disabled(tmp_path):
     assert 'h2_elim_barrierless' not in point.reac_type
 
 
-
-def test_declared_exit_does_not_remove_the_saddle_search(tmp_path):
-    point = benzenium()
+@pytest.mark.parametrize('reactant', ['benzenium', 'ethane cation'])
+def test_h2_searches_select_the_same_1_1_sites(tmp_path, reactant):
+    if reactant == 'benzenium':
+        point = benzenium()
+    else:
+        point = StationaryPoint.from_ase_atoms(molecule('C2H6'), charge=1, mult=2)
+        point.characterize()
     find(point, tmp_path, families=['h2_elim', 'h2_elim_barrierless'], ringrange=[3, 4])
-    assert set(point.reac_type) == {'h2_elim', 'h2_elim_barrierless'}
-    instances = {kind: set(map(tuple, (reaction.instance for reaction in point.reac_obj
-                                     if reaction.family_name == family)))
-                 for kind, family in [('h2_elim', 'h2elim'),
-                                      ('h2_elim_barrierless', 'h2_elim_barrierless')]}
-    assert instances['h2_elim'] == instances['h2_elim_barrierless']
+    sites = {'h2_elim': set(), 'h2_elim_barrierless': set()}
+    for family, (first, carbon, second) in zip(point.reac_type, point.reac_inst):
+        sites[family].add((carbon, min(first, second), max(first, second)))
+    assert len(sites['h2_elim']) == 1
+    assert sites['h2_elim'] == sites['h2_elim_barrierless']
+
 
 def test_h2_geometry_charge_choices_and_parent_are_preserved(tmp_path):
     point = benzenium()

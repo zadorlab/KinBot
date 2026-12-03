@@ -15,7 +15,7 @@ from kinbot.reaction_finder import ReactionFinder
 from kinbot.reaction_finder_bimol import ReactionFinderBimol
 from kinbot.reaction_generator import ReactionGenerator
 from kinbot.stationary_pt import StationaryPoint
-from kinbot.vrc_tst_scan import VTS
+from kinbot.vrc_tst_scan import VTS, UnsupportedVRCScan
 from kinbot.qc import QuantumChemistry
 from kinbot.utils import make_dirs, clean_files
 from kinbot.config_log import config_log
@@ -28,7 +28,7 @@ from kinbot.stereo_routing import StereoRoutingError
 def main():
     try:
         return _main()
-    except (StereoRoutingError, UnsupportedStereochemistry, SavedHydrogenError) as error:
+    except (StereoRoutingError, UnsupportedStereochemistry, SavedHydrogenError, UnsupportedVRCScan) as error:
         logging.getLogger('KinBot').error('KinBot stopped: %s', error)
         raise SystemExit(1) from None
 

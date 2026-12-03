@@ -13,6 +13,7 @@ from kinbot.reaction_generator import ReactionGenerator
 from kinbot.reactions.reac_h2_elim_barrierless import H2ElimBarrierless
 from kinbot.reactions.reac_homolytic_scission import HS
 from kinbot.stationary_pt import StationaryPoint
+from kinbot.vrc_tst_scan import UnsupportedVRCScan, VTS
 
 
 def benzenium(charge=1):
@@ -160,3 +161,25 @@ def test_bridge_with_double_bond_rejects_one_h_pair_and_continues(tmp_path, monk
     assert parent.reac_ts_done == [-999, 2]
     assert bridge.instance_name in bridge.product_warnings[0]
     assert 'No localized carbon bonding' in bridge.product_warnings[0]
+
+
+@pytest.mark.parametrize('option', ['vrc_tst_scan', 'vrc_tst_noscan'])
+def test_vrc_refuses_barrierless_h2_loss_before_fragment_optimization(tmp_path, option):
+    point = benzenium()
+    par = find(point, tmp_path)
+    reaction = point.reac_obj[0].instance_name
+    par[option] = {str(point.chemid): [reaction]}
+    scanner = VTS(point, par, None)
+    with pytest.raises(UnsupportedVRCScan, match='not supported for h2_elim_barrierless'):
+        scanner.calculate_correction_potentials()
+
+
+def test_h2_loss_gaussian_input_has_no_saddle_optimization(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    point = benzenium()
+    par = find(point, tmp_path)
+    qc = QuantumChemistry(par)
+    reaction = point.reac_obj[0].instance_name
+    assert 'opt' not in qc.get_qc_arguments(reaction, point.mult, point.charge, point.nel, ts=1)
+    assert 'opt' in qc.get_qc_arguments(reaction.replace('h2_elim_barrierless', 'h2_elim'),
+                                        point.mult, point.charge, point.nel, ts=1)

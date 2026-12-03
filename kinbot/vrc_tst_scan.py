@@ -23,6 +23,18 @@ from kinbot import constants
 logger = logging.getLogger('KinBot')
 
 
+class UnsupportedVRCScan(ValueError):
+    """The requested reaction has no supported VRC-TST scan coordinate."""
+
+
+def check_scan_coordinates(reactions):
+    for name in reactions:
+        if 'h2_elim_barrierless' in name:
+            raise UnsupportedVRCScan(
+                f'{name}: VRC-TST is not supported for h2_elim_barrierless. '
+                'Removing two H atoms from one carbon does not define a single breaking bond.')
+
+
 def fragment_routing_state(species):
     return {'routing_key': routing_name(species), 'charge': int(species.charge),
             'multiplicity': int(species.mult),
@@ -56,6 +68,7 @@ class VTS:
                 configured_selection(self.par[option], self.well, []))
             if not reactions:
                 continue
+            check_scan_coordinates(reactions)
             self.opt_products(reactions)
             self.save_products(reactions)
             self.find_scan_coos(reactions)
@@ -175,6 +188,7 @@ class VTS:
           the two parts using the core function
         """
 
+        check_scan_coordinates(reactions)
         for reac in reactions:
             # find the fragments from the IRCs
             self.scan_reac[reac].parts, self.scan_reac[reac].maps = \

@@ -12,6 +12,7 @@ from shutil import copyfile
 
 import numpy as np
 from ase.db import connect
+from kinbot.reaction_path import is_barrierless
 from kinbot.run_format import ensure_current_run
 from kinbot.stereo_identity import optical_scope
 from ase import Atoms
@@ -263,7 +264,7 @@ class QuantumChemistry:
                 if rigid == 1:
                     kwargs.pop('freq', None)
                     kwargs.pop('opt', None)
-            if 'hom_sci' in job and not vts:
+            if is_barrierless(job) and not vts:
                 kwargs.pop('opt', None)
             if aie:
                 kwargs = {

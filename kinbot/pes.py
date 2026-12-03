@@ -27,7 +27,6 @@ from ase.db import connect
 from kinbot.run_format import ensure_current_run
 from kinbot.profiled_qc import validate_theory_restart
 from kinbot.stereo_identity import log_input_stereochemistry, UnsupportedStereochemistry
-from kinbot.fairchem_utils import SavedHydrogenError
 from kinbot.stereo_routing import StereoRoutingError
 from ase.atoms import Atoms
 
@@ -108,7 +107,7 @@ def remove_unused_complexes(discarded, reactions, wells, do_vdW, parent):
 def main():
     try:
         return _main()
-    except (StereoRoutingError, UnsupportedStereochemistry, SavedHydrogenError, PESInputError) as error:
+    except (StereoRoutingError, UnsupportedStereochemistry, PESInputError) as error:
         logging.getLogger('KinBot').error('KinBot stopped: %s', error)
         raise SystemExit(1) from None
 
@@ -1073,21 +1072,6 @@ def create_short_names(wells, products, reactions, barrierless, vdW):
     return well_short, pr_short, fr_short, ts_short, nobar_short
 
 
-def read_phase_space_block(file, well):
-    """Check each saved capture term before PES uses its symmetry number."""
-    block = file.read()
-    for core in block.split('Core PhaseSpaceTheory')[1:]:
-        # Older KinBot blocks omitted EJ and used a different symmetry number.
-        # A saved Union may also omit the selected fragment's optical weight.
-        if not any(line.split('!', 1)[0].split() == ['TSTLevel', 'EJ']
-                   for line in core.partition('End ! Core')[0].splitlines()):
-            raise PESInputError(
-                f'{file.name} contains a phase-space barrier from an older KinBot run. '
-                f'In {well}, run kinbot {well}.json to rewrite the .mess files from '
-                'the saved calculations. Then rerun PES.')
-    return block
-
-
 def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                       well_energies, prod_energies, parent, mass, l3done, warnings=()):
     """When calculating a full pes, the files from the separate wells
@@ -1218,7 +1202,7 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                         continue
                     linked_bless_wells.append(bl[0])
                     with open(bl[0] + '/' + mess_filename(prod, uq_iter)) as f:
-                        block = read_phase_space_block(f, bl[0])
+                        block = f.read()
                         if bless == 0:
                             s.append(block.format(name=name,
                                                      blessname=nobar_short[f'{bl[0]}_{bl_prod}'],
@@ -1244,7 +1228,7 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                         continue
                     linked_bless_wells.append(min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"])
                     with open(vdw[0] + '/' + mess_filename(prod, uq_iter)) as f:
-                        block = read_phase_space_block(f, vdw[0])
+                        block = f.read()
                         if bless == 0:
                             s.append(block.format(name=name,
                                                      blessname=nobar_short[f"{vdw[1]}{vdw[5].split('vdW')[1]}_{bl_prod}"],
@@ -1709,36 +1693,14 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
                 if reference is None:
                     reference = next(db.select(name='stereochemistry/'+job+'_well',
                                                sort='-id', limit=1), None)
-                if symbols in (['H'], ['H', 'H']):
-                    from kinbot.fairchem_utils import saved_hydrogen_state, check_h2_cation_cache
-                    charge, mult = saved_hydrogen_state(db, row, j, well)
-                    if symbols == ['H'] and mult == 1 and charge is None:
-                        raise PESInputError(f'{well}/{j}: singlet hydrogen has no saved charge '
-                                            'to distinguish H+ from H-. Use a fresh directory.')
-                    st_pt = StationaryPoint.from_ase_atoms(atoms, charge=charge, mult=mult)
-                    row_proton = is_proton(symbols, charge, mult)
-                    gas_phase = True
-                    if par is not None:
-                        from types import SimpleNamespace
-                        from kinbot.theory import resolve_profiles
-                        from kinbot.profiled_qc import _backend_parameters
-                        profiles = resolve_profiles(par)
-                        settings = (_backend_parameters(par, profiles['l2' if high_level else 'l1'])
-                                    if profiles else par)
-                        if settings['qc'].lower() == 'fc':
-                            gas_phase = settings.get('fc_task_name') == 'omol'
-                            check_h2_cation_cache(SimpleNamespace(par=settings, db=db), j, well,
-                                                 row=row, state=(charge, mult))
-                    if row_proton and gas_phase:
-                        new_energy = new_zpe = 0.
-                else:
-                    st_pt = StationaryPoint.from_ase_atoms(atoms)
-                    charge = (reference.data.get('input_charge', 0) if reference is not None
-                              else row.data.get('charge', getattr(row, 'calculator_parameters', {}).get('charge', 0)))
+                st_pt = StationaryPoint.from_ase_atoms(atoms)
+                charge = (reference.data.get('input_charge', 0) if reference is not None
+                          else row.data.get('charge', getattr(row, 'calculator_parameters', {}).get('charge', 0)))
                 if symbols in (['H'], ['H', 'H']) or charge > 0:
-                    # Restore fixed atom labels and the input state for bond assignment.
+                    # Restore the recorded charge and atom labels before assigning bonds.
                     from kinbot.stereo_routing import _row_species
                     st_pt = _row_species(st_pt, row, j, reference)
+                    row_proton = is_proton(symbols, st_pt.charge, st_pt.mult)
                 st_pt.characterize()
                 chemid_wo_mult = str(st_pt.chemid)[:-1]  # For charged species
                 identity = configured_result_identity(db, job, row, optical_population)

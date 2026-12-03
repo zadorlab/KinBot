@@ -44,8 +44,7 @@ def test_isolated_proton_needs_no_worker_at_any_geometry_level(tmp_path, monkeyp
     qc.submit_qc.assert_not_called()
 
 
-def test_proton_result_survives_older_worker_and_rejects_hydride(tmp_path, monkeypatch):
-    import pickle
+def test_proton_and_hydride_cannot_reuse_one_conformer_name(tmp_path, monkeypatch):
     from kinbot.stereo_routing import StereoRoutingError
 
     monkeypatch.chdir(tmp_path)
@@ -60,8 +59,6 @@ def test_proton_result_survives_older_worker_and_rejects_hydride(tmp_path, monke
     assert proton.chemid == hydride.chemid
     job = f'conf/{proton.chemid}_0000'
     Path('conf').mkdir()
-    Path(job + '.pkl').write_bytes(pickle.dumps(dict(sym=['H'], pos=proton.geom,
-        name=job, data={'status': 'error'})))
     qc.qc_conf(proton, proton.geom, 0)
     assert qc.get_qc_energy(job) == (0, 0.)
     assert qc.qc_freq(proton, job) == job

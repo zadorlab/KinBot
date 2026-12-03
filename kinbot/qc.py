@@ -113,9 +113,6 @@ class QuantumChemistry:
         row = next(self.db.select(name=job, sort='-id', limit=1), None)
         if row is not None and row.data.get('proton_reference'):
             return True
-        # A calculation submitted by an older driver can still finish.
-        if job in self.job_ids and self.check_qc(job) == 'running':
-            return True
         self.db.write(Atoms(atoms, positions=geom), name=job,
                       data=dict(status='normal', proton_reference=True, charge=charge,
                                 multiplicity=mult, energy=0., zpe=0.,
@@ -1564,9 +1561,6 @@ class QuantumChemistry:
     def check_qc(self, job):
         """Read job status, allowing 60 s for a submitted job's final files."""
         status = QuantumChemistry._check_qc(self, job)
-        if status == 'normal' and self.qc == 'fc':
-            from kinbot.fairchem_utils import check_h2_cation_cache
-            check_h2_cation_cache(self, job)
         if self.queuing not in ('slurm', 'pbs') or job not in self.job_ids:
             return status
 
@@ -1637,8 +1631,7 @@ class QuantumChemistry:
         '''
 
         last = next(self.db.select(name=job, sort='-id', limit=1), None)
-        # A worker from an older run may still have left a pickle or a log.
-        # Its result cannot supersede the exact isolated-proton reference.
+        # The isolated proton is recorded directly and has no worker log.
         if last is not None and last.get('data', {}).get('proton_reference'):
             return last.data['status']
         loaded_data = self.ingest_pkl(job)

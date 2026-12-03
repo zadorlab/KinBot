@@ -462,8 +462,7 @@ class Conformers:
                     if not parent_allowed:
                         from kinbot.stereo_routing import StereoRoutingError
                         raise StereoRoutingError(f'No valid conformer or compatible parent for {name}.')
-                    # The selected record must retain charge, spin and any
-                    # corrected H2+ reference, not only thermochemistry.
+                    # Keep the electronic state and Hessian of the selected structure.
                     row_id = self.qc.publish_result(last_row, f'conf/{name}_low')
                     self.db.update(row_id, data={'nconf': self.conf})
                     self.copy_low_log(lowest_job)

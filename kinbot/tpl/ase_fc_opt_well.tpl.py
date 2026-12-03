@@ -10,7 +10,7 @@ from ase.optimize import BFGS
 from sella import Sella
 
 from fairchem.core import FAIRChemCalculator
-from kinbot.fairchem_utils import load_predictor, h2_cation_reference, uma_model
+from kinbot.fairchem_utils import load_predictor, h2_cation_reference
 from kinbot.frequencies import calc_vibrations
 from kinbot.utils import sella_freq_check
 
@@ -33,12 +33,7 @@ data = {{'status': 'error'}}
 # UMA's isolated H2+ minimum gives the wrong ionization energy and bond length.
 # The correction is confined to that fragment; larger systems keep UMA forces.
 if {order} == 0:
-    try:
-        reference = h2_cation_reference(mol, '{label}', '{fc_model_path}', {fmax}, {steps})
-    except RuntimeError as error:
-        with open('{label}_sella.log', 'a') as f:
-            f.write(str(error) + '\n')
-        reference = data
+    reference = h2_cation_reference(mol, '{fc_model_path}')
     if reference is not None:
         mol_pkl = {{'sym': mol.symbols, 'pos': mol.positions,
                     'calc': 'fairchemcalculator', 'name': '{label}', 'data': reference}}
@@ -48,9 +43,7 @@ if {order} == 0:
         write('{label}.xyz', mol, format='xyz')
         write('{label}.traj', mol)
         with open('{label}_sella.log', 'a') as f:
-            if reference['status'] == 'normal':
-                f.write('Isolated H2+ uses fixed spectroscopic properties and the '
-                        'neutral UMA H2 reference + 15.42593 eV including ZPE.\n')
+            f.write('Using the wB97M-V/def2-TZVPD reference for isolated H2+.\n')
             f.write('done\n')
         sys.exit(0)
 
@@ -61,7 +54,6 @@ if len(mol) == 1:
         del mol.calc.results['forces']
         data={{'energy': e,
                'charge': kwargs['charge'], 'multiplicity': kwargs['mult'],
-               'atomic_energy_evaluated': True,
                'frequencies': np.array([]),
                'zpe': 0.0,
                'hess': np.zeros([3, 3]),
@@ -153,10 +145,7 @@ elif len(mol.symbols) > 2 and (not converged) and '{optimizer}' != 'bfgs':
                 f.write(str(list(freqs)) + '\n')
 
 if mol.get_chemical_symbols() == ['H', 'H']:
-    # Explicit state/model metadata distinguish corrected H2+ and neutral H2
-    # from the old UMA result when conformer files are read on restart.
-    data.update(charge=kwargs['charge'], multiplicity=kwargs['mult'],
-                uma_model=uma_model('{fc_model_path}', mol.calc))
+    data.update(charge=kwargs['charge'], multiplicity=kwargs['mult'])
 
 mol_pkl = {{'sym': mol.symbols,
             'pos': mol.positions,

@@ -12,10 +12,16 @@ import logging
 
 import numpy as np
 
+from kinbot.species_routing import routing_name
 from kinbot.stereo_identity import (optical_scope,
                                    require_supported_identity)
 from kinbot.stereochemistry import (refine_equivalence_group, virtually_labelled,
                                     configuration_erased_graph)
+
+
+def is_barrierless(name):
+    """Recognize declared product-based exits that do not require a saddle."""
+    return 'hom_sci' in name or 'h2_elim_barrierless' in name
 
 
 def endpoint_snapshot(species):
@@ -25,7 +31,7 @@ def endpoint_snapshot(species):
         atom=copy.deepcopy(species.atom), geom=copy.deepcopy(species.geom))
     # Copy the IRC atom order and graphs without live QC/reaction handles.
     names = ('bond', 'bond01', 'bonds', 'rads', 'atom_eqv', 'atomid',
-             'isotopes', 'formal_charges')
+             'isotopes', 'formal_charges', 'hydrogen_bridges')
     for name in names:
         if hasattr(species, name):
             setattr(snapshot, name, copy.deepcopy(getattr(species, name)))
@@ -219,7 +225,7 @@ def path_geometry_allowed(species, geom, population=None):
 def reaction_path_id(reaction):
     ts = reaction.ts
     if not hasattr(ts, 'stereopath_metadata'):
-        if 'hom_sci' in reaction.instance_name:
+        if is_barrierless(reaction.instance_name):
             return None
         raise ValueError(f'Missing reaction-path metadata for {reaction.instance_name}.')
     if not path_geometry_allowed(ts, ts.geom):
@@ -249,7 +255,7 @@ def reject_invalid_pathway(species, index, par=None):
                 raise ValueError('Independent racemic fragments are not the two correlated '
                                  'product configurations of a global mirror pair; this product '
                                  'population is not represented by the current writer')
-        if species.reac_type[index] != 'hom_sci':
+        if not is_barrierless(species.reac_type[index]):
             reaction_path_id(reaction)
     except ValueError as error:
         logging.getLogger('KinBot').warning(
@@ -261,17 +267,86 @@ def reject_invalid_pathway(species, index, par=None):
     return False
 
 
+def h2_loss_channels(species):
+    """Group 1,1-H2 exits by fragments and identify saddles at each proposed site."""
+    # Matching by atom index requires search_h2_elim and search_h2_elim_barrierless
+    # to select the same representative H pair on each carbon. Keep their motif
+    # search, atom equivalence groups and new_reaction deduplication in sync.
+    proposals = {}
+    for i, reaction in enumerate(species.reac_obj):
+        if species.reac_ts_done[i] != -1 or 'h2_elim_barrierless' not in reaction.instance_name:
+            continue
+        first, carbon, second = map(int, species.reac_inst[i])
+        fragments = tuple(sorted(routing_name(p) for p in reaction.products))
+        proposals.setdefault(fragments, {})[reaction.instance_name] = (first, carbon, second)
+    matches = {}
+    if proposals:
+        for i, reaction in enumerate(species.reac_obj):
+            if species.reac_ts_done[i] != -1 or is_barrierless(reaction.instance_name):
+                continue
+            fragments = tuple(sorted(routing_name(p) for p in reaction.products))
+            if fragments not in proposals:
+                continue
+            # The IRC can lead to a different H2 loss than the search requested.
+            path = reaction.ts.stereopath_metadata
+            broken = {frozenset(bond) for bond in path.get('broken_bonds', ())}
+            formed = {frozenset(bond) for bond in path.get('formed_bonds', ())}
+            for name, (h1, carbon, h2) in proposals[fragments].items():
+                if ({h1, h2} in formed and {carbon, h1} in broken and {carbon, h2} in broken):
+                    matches.setdefault(name, []).append(reaction.instance_name)
+    return proposals, matches
+
+
+def h2_saddle_classes(replacements, labels):
+    """Saddles for the same 1,1 site compete separately from other H2 losses."""
+    sites = {}
+    for proposal, saddles in replacements.items():
+        for saddle in saddles:
+            sites.setdefault(saddle, set()).add(labels[proposal])
+    return {name: tuple(sorted(sites)) for name, sites in sites.items()}
+
+
+def h2_site_labels(species, channels):
+    """Give the same 1,1-H₂ site the same name after reflection or atom renumbering."""
+    proposals, matches = channels
+    labels = {}
+    for sites in proposals.values():
+        for proposal, (h1, carbon, h2) in sites.items():
+            if proposal in matches:
+                tagged = virtually_labelled(species, {carbon: 1, h1: 2, h2: 2})
+                labels[proposal] = require_supported_identity(tagged)['mirror_family_id']
+    return labels
+
+
+def redundant_h2_exits(species, channels=None):
+    proposals, matches = h2_loss_channels(species) if channels is None else channels
+    redundant = set(matches)
+    # Different unmatched sites leading to identical separated fragments use
+    # the same PST state count. Keep it once after matching the saddles.
+    for names in proposals.values():
+        redundant.update(sorted(names.keys() - matches.keys())[1:])
+    return redundant
+
+
 def compare_pathways(existing_name, existing_path, existing_energy,
                      candidate_name, candidate_path, candidate_energy, *,
                      candidate_complex=False):
-    """Select barriers with matching endpoints: replace, keep, or distinct.
+    """Compare routes between the same reactant and products.
 
-    A homolytic-scission placeholder is superseded by an optimized saddle,
-    before comparing stereochemical saddle classes. Within an actual class,
-    retain the lowest barrier; PES can retain its equal-energy complex tie rule.
+    Homolytic scission yields to any saddle between the same species.
+    A 1,1-H2 loss matched to a saddle is removed before this comparison.
+    Within one stereochemical class, retain the lowest barrier. At equal
+    energy PES can prefer the saddle with a van der Waals well.
     """
-    existing_hom = 'hom_sci' in existing_name
-    candidate_hom = 'hom_sci' in candidate_name
+    existing_hom = is_barrierless(existing_name)
+    candidate_hom = is_barrierless(candidate_name)
+    if (('h2_elim_barrierless' in existing_name and not candidate_hom)
+            or ('h2_elim_barrierless' in candidate_name and not existing_hom)):
+        return 'distinct'
+    if existing_hom and candidate_hom:
+        if 'hom_sci' in existing_name and 'h2_elim_barrierless' in candidate_name:
+            return 'replace'
+        return 'keep'
     if existing_hom or candidate_hom:
         return 'replace' if existing_hom and not candidate_hom else 'keep'
     if existing_path is None or candidate_path is None:
@@ -310,6 +385,6 @@ def read_summary_paths(lines):
         fields = line.split()
         if fields and fields[0] == 'SUCCESS' and len(fields) >= 3:
             name = fields[2]
-            if 'hom_sci' not in name and name not in paths:
+            if not is_barrierless(name) and name not in paths:
                 raise ValueError(f'Missing reaction-path metadata for {name}.')
     return paths

@@ -31,18 +31,23 @@ from kinbot.stereo_routing import StereoRoutingError
 from ase.atoms import Atoms
 
 from kinbot import kb_path
+from kinbot.exceptions import is_proton
 from kinbot import constants
 from kinbot import license_message
 from kinbot import pp_settings
 from kinbot.parameters import Parameters
 from kinbot.stationary_pt import StationaryPoint
 from kinbot.fragments import Fragment
-from kinbot.mess import MESS, finalize_mc_mess
-from kinbot.reaction_path import read_summary_paths, compare_pathways
+from kinbot.mess import MESS, finalize_mc_mess, mark_pst_route
+from kinbot.reaction_path import read_summary_paths, compare_pathways, is_barrierless, h2_saddle_classes
 from kinbot.uncertaintyAnalysis import UQ
 from kinbot.config_log import config_log
 from kinbot.utils import queue_command
 from kinbot.vrc_tst_surfaces import VRC_TST_Surface 
+
+
+class PESInputError(ValueError):
+    """A required well calculation or MESS input is incomplete or incompatible."""
 
 
 def select_summary_reaction(reactions, candidate, stereopaths):
@@ -50,7 +55,7 @@ def select_summary_reaction(reactions, candidate, stereopaths):
     replace = []
     keep_candidate = True
     reactant, name, products, energy = candidate[:4]
-    if 'hom_sci' not in name and not stereopaths.get(name):
+    if not is_barrierless(name) and not stereopaths.get(name):
         raise ValueError(f'Missing reaction-path metadata for calculated saddle {name}.')
     for index, previous in enumerate(reactions):
         same_endpoints = ((reactant == previous[0] and sorted(products) == sorted(previous[2]))
@@ -102,7 +107,7 @@ def remove_unused_complexes(discarded, reactions, wells, do_vdW, parent):
 def main():
     try:
         return _main()
-    except (StereoRoutingError, UnsupportedStereochemistry) as error:
+    except (StereoRoutingError, UnsupportedStereochemistry, PESInputError) as error:
         logging.getLogger('KinBot').error('KinBot stopped: %s', error)
         raise SystemExit(1) from None
 
@@ -319,6 +324,12 @@ def _main():
     if 'none' not in par['keep_chemids']:
         jobs = par['keep_chemids']
 
+    if not jobs:
+        raise PESInputError('No wells remain after applying the requested species selection.')
+    first = jobs[0]
+    if not os.path.isfile(f'{first}/summary_{first}.out'):
+        raise PESInputError(f'KinBot did not complete the first well {first}. '
+                            f'Inspect {first}/kinbot.log before rerunning PES.')
     postprocess(par, jobs, task, names, well0.mass)
     # make molpro inputs for all keys above
     # place submission script in the directory for offline submission
@@ -381,10 +392,10 @@ def postprocess(par, jobs, task, names, mass):
     l3done = 1  # flag for L3 calculations to be complete
 
     # base of the energy is the first well, these are L2 energies
-    base_energy, base_zpe = get_energy(jobs, jobs[0], 0, par['high_level'],
-                                       conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))
-    # L3 energies
-    status, base_l3energy = get_l3energy(jobs[0], par)
+    base_energy, base_zpe, (status, base_l3energy) = get_energy(
+        jobs, jobs[0], 0, par['high_level'], conf=par['conformer_search'],
+        rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'),
+        par=par, with_l3=True)
     if not status:
         l3done = 0
     # list of lists with four elements
@@ -419,6 +430,19 @@ def postprocess(par, jobs, task, names, mass):
             failedwells.append(ji)
             continue
         stereopaths.update(read_summary_paths(summary))
+        replacements = {}
+        site_labels = {}
+        successful = {line.split()[2] for line in summary if line.startswith('SUCCESS ')}
+        for line in summary:
+            if line.startswith('# kinbot_h2_saddles '):
+                _, _, proposal, label, *saddles = line.split()
+                included = [name for name in saddles if name in successful
+                            and not matches_name(name, par['skip_reactions'])]
+                if included:
+                    replacements[proposal] = included
+                    site_labels[proposal] = label
+        for saddle, sites in h2_saddle_classes(replacements, site_labels).items():
+            stereopaths[saddle] = (stereopaths[saddle], sites)
         network_warnings.extend(f'! WARNING: {ji}: {line.removeprefix("# WARNING: ").strip()}'
                                 for line in summary if line.startswith('# WARNING: '))
         # read the summary file from after corporate message
@@ -430,7 +454,7 @@ def postprocess(par, jobs, task, names, mass):
                 elif 'vdW' in line : #Unpack differently when a vdW well is in line
                     ts_energy, reaction_name, *products, vdW_energy, vdW_direction = line.split()[1:]
                     vdW_well = f"{reaction_name}{vdW_direction.split('vdW')[1]}"
-                if matches_name(reaction_name, par['skip_reactions']):
+                if reaction_name in replacements or matches_name(reaction_name, par['skip_reactions']):
                     continue
 
                 reactant = ji
@@ -446,16 +470,16 @@ def postprocess(par, jobs, task, names, mass):
                        and not par['high_level'] \
                        and par['qc'] != 'fc':
                     mp2_energies = get_energy(jobs, jobs[0], 0, par['high_level'], 
-                                              mp2=1, conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))
+                                              mp2=1, conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par)
                     base_energy_mp2, base_zpe_mp2 = mp2_energies
                     barrier = 0. - base_energy_mp2 - base_zpe_mp2
 
-                if 'hom_sci' in reaction_name:
+                if is_barrierless(reaction_name):
                     # Assign the separated-product energy once the PES level is known.
                     barrier = None
                 else:
                     ts_energy, ts_zpe = get_energy(jobs, reaction_name, 1, par['high_level'],
-                                               conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))
+                                               conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par)
                     barrier += ts_energy + ts_zpe
                     barrier *= constants.AUtoKCAL
                 if reactant not in wells:
@@ -507,10 +531,9 @@ def postprocess(par, jobs, task, names, mass):
     well_energies = {}
     well_l3energies = {}
     for index, well in enumerate(wells):
-        energy, zpe = get_energy(wells, well, do_vdW[index], par['high_level'], 
-                            conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))  # from the db
+        energy, zpe, (status, l3energy) = get_energy(wells, well, do_vdW[index], par['high_level'],
+                            conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par, with_l3=True)
         well_energies[well] = ((energy + zpe) - (base_energy + base_zpe)) * constants.AUtoKCAL
-        status, l3energy = get_l3energy(well, par)
         if not status:
             l3done = 0  # not all L3 calculations are done
             batch_submit += f'{cmd} {well}.{ext}\n'
@@ -524,10 +547,9 @@ def postprocess(par, jobs, task, names, mass):
         energy = 0. - (base_energy + base_zpe)
         l3energy = 0. - (base_l3energy + base_zpe)
         for pr in prods.split('_'):
-            pr_energy, pr_zpe = get_energy(jobs, pr, 0, par['high_level'], 
-                                           conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'))
+            pr_energy, pr_zpe, (status, l3e) = get_energy(jobs, pr, 0, par['high_level'],
+                                           conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par, with_l3=True)
             energy += pr_energy + pr_zpe
-            status, l3e = get_l3energy(pr, par)
             if not status:
                 l3done = 0  # not all L3 calculations are done
                 batch_submit += f'{cmd} {pr}.{ext}\n'
@@ -540,7 +562,7 @@ def postprocess(par, jobs, task, names, mass):
 
     ts_l3energies = {}
     for reac in reactions:
-        if "hom_sci" not in reac[1]:  # meaning homolytic scission
+        if not is_barrierless(reac[1]):
             if len(reac) > 4:#vdW 
                 vdW_well = f"{reac[1]}{reac[5].split('vdW')[1]}"
                 reac[4] = well_energies[vdW_well]
@@ -570,7 +592,7 @@ def postprocess(par, jobs, task, names, mass):
         well_energies = well_l3energies
         prod_energies = prod_l3energies
         for reac in reactions:  # swap out the barrier
-            if 'hom_sci' not in reac[1]:
+            if not is_barrierless(reac[1]):
                 reac[3] = ts_l3energies[reac[1]]
             if len(reac) > 4: #vdW 
                 vdW_well = f"{reac[1]}{reac[5].split('vdW')[1]}"
@@ -591,7 +613,7 @@ def postprocess(par, jobs, task, names, mass):
         
     # if L3 was done and requested, everything below is done with that
     for reac in reactions:
-        if 'hom_sci' in reac[1]:
+        if is_barrierless(reac[1]):
             products = reac[2]
             if len(products) == 1:
                 reac[3] = well_energies[products[0]]
@@ -607,7 +629,7 @@ def postprocess(par, jobs, task, names, mass):
     vdW = []
     rxns = []
     for rxn in reactions:
-        if 'hom_sci' in rxn[1]:
+        if is_barrierless(rxn[1]):
             # in rxn: [reactant, reaction_name, products, barrier]
             barrierless.append([rxn[0], rxn[1], rxn[2], rxn[3]])
         elif len(rxn) > 4:  # vdW for now, find better condition latter?
@@ -693,14 +715,15 @@ def filter_stat_points(par, wells, products, reactions, conn, bars, well_energie
         # classified parallel channels. Their different TS energies belong in
         # the final MESS Union, even though only one won the minimax search.
         paths = stereopaths or {}
-        def endpoints(rxn):
+        def species_pair(rxn):
             return frozenset((rxn[0], '_'.join(sorted(rxn[2]))))
-        selected_edges = {endpoints(rxn) for rxn in filtered_reactions
-                          if paths.get(rxn[1]) is not None}
+        def keep_parallel(rxn):
+            return paths.get(rxn[1]) is not None or 'h2_elim_barrierless' in rxn[1]
+        selected_edges = {species_pair(rxn) for rxn in filtered_reactions if keep_parallel(rxn)}
         selected_names = {rxn[1] for rxn in filtered_reactions}
         for rxn in reactions:
-            if (rxn[1] not in selected_names and paths.get(rxn[1]) is not None
-                    and endpoints(rxn) in selected_edges):
+            if (rxn[1] not in selected_names and keep_parallel(rxn)
+                    and species_pair(rxn) in selected_edges):
                 filtered_reactions.append(rxn)
                 selected_names.add(rxn[1])
     elif task == 'allpaths':
@@ -1193,8 +1216,10 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                         continue
                     linked_bless_wells.append(bl[0])
                     with open(bl[0] + '/' + mess_filename(prod, uq_iter)) as f:
+                        family = 'h2_elim_barrierless' if 'h2_elim_barrierless' in bl[1] else 'hom_sci'
+                        block = mark_pst_route(f.read(), family)
                         if bless == 0:
-                            s.append(f.read().format(name=name,
+                            s.append(block.format(name=name,
                                                      blessname=nobar_short[f'{bl[0]}_{bl_prod}'],
                                                      wellname=well_short[bl[0]],
                                                      prodname=pr_short[prod],
@@ -1202,7 +1227,7 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                                                      **fr_names))
                             bless = 1
                         else:
-                            stemp = (f.read().format(name=name,
+                            stemp = (block.format(name=name,
                                                      blessname=nobar_short[f'{bl[0]}_{bl_prod}'],
                                                      wellname=well_short[bl[0]],
                                                      prodname=pr_short[prod],
@@ -1218,8 +1243,9 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                         continue
                     linked_bless_wells.append(min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"])
                     with open(vdw[0] + '/' + mess_filename(prod, uq_iter)) as f:
+                        block = mark_pst_route(f.read(), 'vdW')
                         if bless == 0:
-                            s.append(f.read().format(name=name,
+                            s.append(block.format(name=name,
                                                      blessname=nobar_short[f"{vdw[1]}{vdw[5].split('vdW')[1]}_{bl_prod}"],
                                                      wellname=well_short[min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"]],
                                                      prodname=pr_short[prod],
@@ -1227,7 +1253,7 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                                                      **fr_names))
                             bless = 1
                         else:
-                            stemp = (f.read().format(name=name,
+                            stemp = (block.format(name=name,
                                                      blessname=nobar_short[f"{vdw[1]}{vdw[5].split('vdW')[1]}_{bl_prod}"],
                                                      wellname=well_short[min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"]],
                                                      prodname=pr_short[prod],
@@ -1635,8 +1661,8 @@ def create_pesviewer_input(par, wells, products, reactions, barrierless, vdW,
 
 
 def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
-               rotor_scan=None, optical_population=None):
-    
+               rotor_scan=None, optical_population=None, par=None, with_l3=False):
+    """Read the selected energy and ZPE, optionally with its L3 electronic energy."""
     if ts:
         j = job
         wells = [job.split('_')[0]]
@@ -1651,6 +1677,8 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
     energy = np.inf
     zpe = np.inf
     reference_identity = None
+    hydrogen_charge = None
+    proton = False
     for well in wells:
         if "IRC" in well:
             well = well.split("_")[0]
@@ -1669,16 +1697,37 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
                 break
             if new_zpe is None:
                 break
+            row_proton = False
             if not ts:
                 # Check every candidate before comparing energies. Separate
                 # workers cannot reuse one shortened name for different IDs.
                 atoms = row.toatoms()
+                symbols = list(row.symbols)
+                reference = next(db.select(name='stereochemistry/'+j,
+                                           sort='-id', limit=1), None)
+                if reference is None:
+                    reference = next(db.select(name='stereochemistry/'+job+'_well',
+                                               sort='-id', limit=1), None)
                 st_pt = StationaryPoint.from_ase_atoms(atoms)
+                charge = (reference.data.get('input_charge', 0) if reference is not None
+                          else row.data.get('charge', getattr(row, 'calculator_parameters', {}).get('charge', 0)))
+                if symbols in (['H'], ['H', 'H']) or charge > 0:
+                    # Restore the recorded charge and atom labels before assigning bonds.
+                    from kinbot.stereo_routing import _row_species
+                    st_pt = _row_species(st_pt, row, j, reference)
+                    row_proton = is_proton(symbols, st_pt.charge, st_pt.mult)
                 st_pt.characterize()
                 chemid_wo_mult = str(st_pt.chemid)[:-1]  # For charged species
                 identity = configured_result_identity(db, job, row, optical_population)
                 if chemid_wo_mult != connectivity_name(job)[:-1] or identity is None:
                     break
+                if list(row.symbols) == ['H'] and st_pt.mult == 1:
+                    # Singlet H+ and H- have the same KinBot species number.
+                    if hydrogen_charge is not None and st_pt.charge != hydrogen_charge:
+                        raise PESInputError(f'{job}: the same singlet hydrogen name has charges '
+                                            f'{hydrogen_charge:+d} and {st_pt.charge:+d} '
+                                            'in different PES workers.')
+                    hydrogen_charge = st_pt.charge
                 if reference_identity is not None and identity != reference_identity:
                     raise ValueError(f'{job}: different complete stereoisomer identities '
                                      'share one calculation name across PES workers.')
@@ -1686,10 +1735,14 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
             if hasattr(row, 'data') and new_energy + new_zpe < energy + zpe:
                 energy = new_energy
                 zpe = new_zpe
+                proton = row_proton
             break
     if np.isinf(energy) or np.isinf(zpe):
-        raise ValueError(f'Unable to find an energy for {j}.')
+        raise PESInputError(f'Unable to find an energy for {j}.')
 
+    if with_l3:
+        single_point = (1, 0.) if proton else get_l3energy(job, par)
+        return energy, zpe, single_point
     return energy, zpe
 
 
@@ -1701,8 +1754,6 @@ def get_l3energy(job, par):
 
     key = par['single_point_key']
 
-    if job == '10000000000000000001':  # proton
-        return 1, 0.0
     if par['single_point_qc'] == 'molpro':
         if os.path.exists(f'molpro/{job}.out'):
             with open(f'molpro/{job}.out', 'r') as f:

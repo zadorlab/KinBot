@@ -261,6 +261,29 @@ def test_full_fragment_composition_and_well_kind_are_part_of_grouping():
     validate_mess_populations(result)
 
 
+@pytest.mark.parametrize('racemic', [False, True])
+def test_h2_pst_follows_the_actual_well_and_fragment_mirrors(racemic):
+    from kinbot.mess import mark_pst_route
+
+    # Both mirror cations are present. Each produces H2 and a chiral daughter.
+    blocks = [well('r', 'R', 'S'), well('s', 'S', 'R'), bimol('p', 'P', 'Q', 'H2')]
+    direct = mark_pst_route(' Barrier loss_r r p\n' + rrho(energy=20), 'h2_elim_barrierless')
+    if racemic:
+        blocks += [bimol('q', 'Q', 'P', 'H2'), direct, direct.replace('loss_r r p', 'loss_s s q')]
+    else:
+        blocks.append(direct)
+    text = network(*blocks)
+    if not racemic:
+        text = re.sub(r'^! kinbot_racemic[^\n]*\n', '', text, flags=re.M)
+        for own, mirror in [('R', 'S'), ('S', 'R'), ('P_H2', 'Q_H2')]:
+            text = text.replace(f'kinbot_population {own} {own}', f'kinbot_population {own} {mirror}')
+    result = complete_mirror_channels(text)
+    assert len(headers(result, 'Bimolecular')) == (1 if racemic else 2)
+    assert len(headers(result, 'Barrier')) == (1 if racemic else 2)
+    if not racemic:
+        assert re.search(r'^\s*Barrier \S+ s bimolecular_mirror_', result, re.M)
+
+
 def test_specified_mode_is_unchanged():
     text=network(' Well r\n! kinbot_population R S\n'+rrho(symmetry=1),
                  ' Well a\n! kinbot_population A a\n'+rrho(symmetry=1),reactant='r')

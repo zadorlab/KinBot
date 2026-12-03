@@ -1,9 +1,8 @@
-"""Declared H2 loss uses product properties; calculated saddles take precedence."""
+"""H₂-loss thresholds and competition with saddles connecting the same fragments."""
 
 import copy
 import itertools
 import json
-import logging
 import shutil
 import subprocess
 from pathlib import Path
@@ -12,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from kinbot import constants, pes, postprocess
+from kinbot import pes
 from kinbot.mess import MESS
 from kinbot.parameters import Parameters
 from kinbot.reaction_path import (compare_pathways, reaction_path_id,
@@ -49,8 +48,10 @@ def test_declared_exit_summary_does_not_require_saddle_metadata(family):
     assert reaction_path_id(reaction) is None
     assert summary_path_line(reaction) is None
     assert read_summary_paths([f'SUCCESS 10.00 {name} residue H2']) == {}
-    assert compare_pathways(name, None, 10., 'actual_saddle', 'ordinary', 15.) == 'replace'
-    assert compare_pathways('actual_saddle', 'ordinary', 15., name, None, 10.) == 'keep'
+    assert compare_pathways(name, None, 10., 'actual_saddle', 'ordinary', 15.) == (
+        'replace' if family == 'hom_sci' else 'distinct')
+    assert compare_pathways('actual_saddle', 'ordinary', 15., name, None, 10.) == (
+        'keep' if family == 'hom_sci' else 'distinct')
 
 
 @pytest.mark.parametrize('family', ['hom_sci', 'h2_elim_barrierless'])
@@ -63,7 +64,10 @@ def test_pes_retains_actual_saddle_classes_instead_of_declared_exit(family):
         selected = []
         for row in order:
             pes.select_summary_reaction(selected, row, paths)
-        assert sorted(row[1] for row in selected) == ['saddle_a', 'saddle_b']
+        expected = {'saddle_a', 'saddle_b'}
+        if family == 'h2_elim_barrierless':
+            expected.add(rows[0][1])
+        assert {row[1] for row in selected} == expected
 
 
 @pytest.mark.parametrize('family', ['hom_sci', 'h2_elim_barrierless'])
@@ -108,7 +112,8 @@ def test_calculated_stereochemical_saddles_supersede_declared_exit_in_any_order(
     for reaction in saddles:
         reaction.do_vdW = False
         reaction.ts.stereopath_id = reaction.instance_name
-        reaction.ts.stereopath_metadata['id'] = reaction.instance_name
+        reaction.ts.stereopath_metadata.update(id=reaction.instance_name, broken_bonds=[[0, 1], [0, 2]],
+                                              formed_bonds=[[1, 2]])
     declared = copy.copy(saddles[0])
     declared.instance_name = f'parent_{family}_2_3'
     declared.ts = copy.deepcopy(parent)
@@ -117,6 +122,7 @@ def test_calculated_stereochemical_saddles_supersede_declared_exit_in_any_order(
         directory.mkdir()
         (directory / 'me').mkdir()
         monkeypatch.chdir(directory)
+        parent.reac_inst = [[1, 0, 2] for reaction in order]
         parent.reac_obj = list(order)
         parent.reac_ts_done = [-1] * len(order)
         parent.reac_type = [family if reaction is declared else 'test' for reaction in order]
@@ -126,68 +132,121 @@ def test_calculated_stereochemical_saddles_supersede_declared_exit_in_any_order(
         assert 'Core PhaseSpaceTheory' not in text
 
 
-@pytest.mark.parametrize('family', ['h2_elim_barrierless'])
-def test_declared_exit_l3_summary_references_the_l3_parent(output_directory, family):
-    parent, reaction = declared_reaction(family)
-    parent.l3energy = -.4 + parent.energy
-    reaction.ts.l3energy = parent.l3energy
-    reaction.products[0].l3energy = reaction.products[0].energy - .35
-    reaction.products[1].l3energy = reaction.products[1].energy
-    expected = (sum(product.l3energy + product.zpe for product in reaction.products)
-                - parent.l3energy - parent.zpe) * constants.AUtoKCAL
-    postprocess.create_summary_file(parent, SimpleNamespace(qc='fc'), output_directory)
-    text = Path(f'summary_{routing_key(parent)}.out').read_text()
-    success = next(line.split() for line in text.splitlines() if line.startswith('SUCCESS'))
-    assert float(success[1]) == pytest.approx(expected, abs=.005)
-    assert read_summary_paths(text.splitlines()) == {}
+def test_h2_site_matching_uses_irc_bonds_and_preserves_other_sites(output_directory):
+    from kinbot import postprocess
+    from kinbot.reaction_path import h2_loss_channels, h2_site_labels, redundant_h2_exits
+    from kinbot.species_routing import routing_name
+    from kinbot.stereo_identity import require_supported_identity
+
+    # Atom indices for ethane: C0 has H2/H3/H4 and C1 has H5/H6/H7.
+    # Both candidate fragment sets represent ethene cation + H2, after relaxation.
+    parent = complex_output.species('C2H6')
+    ethene = complex_output.species('C2H4')
+    for point in (parent, ethene):
+        point.charge, point.mult = 1, 2
+        point.characterize()
+    products = [ethene, complex_output.species('H2')]
+    prefix = routing_name(parent)
+
+    def route(family, suffix, broken=(), formed=()):
+        ts = copy.copy(parent)
+        name = f'{prefix}_{family}_{suffix}'
+        if family != 'h2_elim_barrierless':
+            ts.optical_reference = require_supported_identity(parent)
+            ts.wellorts = 1
+            ts.stereopath_id = 'ordinary'
+            ts.stereopath_metadata = dict(schema='kinbot.stereopath.v1', id='ordinary',
+                                          broken_bonds=broken, formed_bonds=formed)
+        return SimpleNamespace(instance_name=name, ts=ts, products=products, do_vdW=False,
+                               prod_opt=[SimpleNamespace(species=p) for p in products])
+
+    first = route('h2_elim_barrierless', '3_4')
+    second = route('h2_elim_barrierless', '6_7')
+    # The atom numbers in the search name describe the guess; the IRC moved H2/H3.
+    geminal = route('h2_elim', '6_7', [[3, 0], [0, 2]], [[3, 2]])
+    vicinal = route('h2_elim', '3_6', [[0, 2], [1, 5]], [[2, 5]])
+    for order in ((first, second, geminal, vicinal), (vicinal, geminal, second, first)):
+        parent.reac_obj = list(order)
+        parent.reac_inst = [[2, 0, 3] if r is first else [5, 1, 6] for r in order]
+        parent.reac_name = [r.instance_name for r in order]
+        parent.reac_type = ['h2_elim_barrierless' if r in (first, second) else 'h2_elim'
+                            for r in order]
+        parent.reac_ts_done = [-1] * len(order)
+        assert redundant_h2_exits(parent) == {first.instance_name}
+        postprocess.create_summary_file(parent, None, output_directory)
+        records = Path(f'summary_{prefix}.out').read_text().splitlines()
+        labels = h2_site_labels(parent, h2_loss_channels(parent))
+        assert [s.split()[2:] for s in records if s.startswith('# kinbot_h2_saddles ')] == [
+            [first.instance_name, labels[first.instance_name], geminal.instance_name]]
+        assert sum(s.startswith('SUCCESS') for s in records) == 4
+        postprocess.createPESViewerInput(parent, None, output_directory)
+        plot = Path('pesviewer.inp').read_text()
+        assert second.instance_name in plot and first.instance_name not in plot
+        # An unsuccessful matching search cannot supersede either estimate.
+        parent.reac_ts_done[order.index(geminal)] = -999
+        assert len(redundant_h2_exits(parent)) == 1
+        assert min(first.instance_name, second.instance_name) not in redundant_h2_exits(parent)
+        # Even if a separate scission search supplies the same fragments,
+        # PESViewer should show a single direct PST connection.
+        parent.reac_ts_done[order.index(vicinal)] = -999
+        hom = route('hom_sci', '1_2')
+        parent.reac_obj.append(hom)
+        parent.reac_inst.append([0, 1])
+        parent.reac_type.append('hom_sci')
+        parent.reac_name.append(hom.instance_name)
+        parent.reac_ts_done.append(-1)
+        postprocess.createPESViewerInput(parent, None, output_directory)
+        plot = Path('pesviewer.inp').read_text()
+        assert hom.instance_name not in plot
+        assert min(first.instance_name, second.instance_name) in plot
 
 
-@pytest.mark.parametrize('family', ['h2_elim_barrierless'])
-@pytest.mark.parametrize('l3', [0, 1])
-def test_pes_saved_declared_exit_uses_product_threshold_at_the_selected_level(
-        output_directory, monkeypatch, family, l3):
-    base, reactant = '100', '200'
-    products = ['300', '400']
-    name = f'{reactant}_{family}_2_3'
-    for job in (base, reactant):
-        Path(job).mkdir()
-        Path(f'{job}/summary_{job}.out').write_text('\n' * 5)
-    Path(f'{reactant}/summary_{reactant}.out').write_text(
-        '\n' * 5 + f'SUCCESS 6.28 {name} {" ".join(products)}\n')
-    energies = {base: (-100., 0.), reactant: (-99.99, 0.),
-                products[0]: (-99.98, 0.), products[1]: (0., 0.)}
-    l3energies = {base: -110., reactant: -109.9,
-                  products[0]: -109.85, products[1]: 0.}
-    selected = l3energies if l3 else {key: value[0] for key, value in energies.items()}
-    expected = (sum(selected[product] for product in products)
-                - selected[base]) * constants.AUtoKCAL
-    requested_jobs = []
+@pytest.mark.parametrize('task', ['lowestpath', 'allpaths'])
+def test_filtered_pes_keeps_unmatched_h2_loss_alongside_saddle(task):
+    well, products = ['R'], ['H2_P']
+    pst = ['R', 'R_h2_elim_barrierless_3_4', ['H2', 'P'], 11.]
+    saddle = ['R', 'R_h2_elim_3_6', ['H2', 'P'], 25.]
+    for rows in ([pst, saddle], [saddle, pst]):
+        conn, bars = pes.get_connectivity(well, products, rows)
+        _, _, chosen, _ = pes.filter_stat_points({}, well, products, rows, conn, bars,
+                                                 {}, task, ['R', 'H2_P'], {saddle[1]: 'ordinary'})
+        assert {r[1] for r in chosen} == {pst[1], saddle[1]}
 
-    def energy_reader(jobs, job, ts, *args, **kwargs):
-        requested_jobs.append((job, ts))
-        assert not ts, 'Declared H2 loss must never request a saddle energy.'
-        if kwargs.get('with_l3'):
-            return (*energies[job], (l3, l3energies[job]))
-        return energies[job]
 
-    captured = {}
+@pytest.mark.parametrize('omit', [None, 'geminal', 'pst', 'unfinished'])
+def test_pes_can_exclude_the_matching_h2_saddle(output_directory, monkeypatch, omit):
+    import logging
+
+    parent, products = '100', ['200', '300']
+    pst, geminal, vicinal = (f'{parent}_{name}' for name in
+                             ('h2_elim_barrierless_3_4', 'h2_elim_3_4', 'h2_elim_3_6'))
+    lines = [f'# kinbot_h2_saddles {pst} example_site {geminal}']
+    for name in (geminal, vicinal):
+        lines.append('# kinbot_stereopath ' + json.dumps(
+            dict(schema='kinbot.stereopath.v1', id='ordinary', reaction=name)))
+    lines += [f'SUCCESS 1.0 {name} 200 300' for name in (pst, geminal, vicinal)
+              if name != geminal or omit != 'unfinished']
+    Path(parent).mkdir()
+    Path(parent, f'summary_{parent}.out').write_text('\n' * 5 + '\n'.join(lines) + '\n')
+    values = {parent: -10., '200': -5., '300': -4.97, geminal: -9.9, vicinal: -9.93}
+
+    def get_energy(wells, job, *args, **kwargs):
+        value = (values[job], 0.)
+        return (*value, (0, -1)) if kwargs.get('with_l3') else value
+
+    found = []
+    def collect(par, wells, product_names, saddles, barrierless, *args):
+        found.extend(r[1] for r in [*saddles, *barrierless])
+
     monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
-    monkeypatch.setattr(pes, 'ensure_current_run', lambda *args: None)
-    monkeypatch.setattr(pes, 'validate_theory_restart', lambda *args: None)
-    monkeypatch.setattr(pes, 'get_energy', energy_reader)
-    monkeypatch.setattr(pes, 'get_l3energy', lambda job, par: (l3, l3energies[job]))
-    monkeypatch.setattr(pes, 'copy_from_kinbot', lambda *args: None)
-    monkeypatch.setattr(pes, 'create_rotdpy_inputs', lambda *args: None)
-
-    def capture_output(par, wells, product_names, saddles, barrierless, *args):
-        captured['barrierless'] = barrierless
-        captured['saddles'] = saddles
-
-    monkeypatch.setattr(pes, 'create_pesviewer_input', capture_output)
-    par = dict(output_directory, L3_calc=l3, single_point_qc='orca', me=0)
-    pes.postprocess(par, [base, reactant], 'l2threshold', [], 14.)
-    assert len(captured['barrierless']) == 1
-    assert captured['barrierless'][0][:3] == [reactant, name, products]
-    assert captured['barrierless'][0][3] == pytest.approx(expected, abs=.01)
-    assert captured['saddles'] == []
-    assert all(job != name for job, _ in requested_jobs)
+    for method in ('ensure_current_run', 'validate_theory_restart', 'copy_from_kinbot',
+                   'create_rotdpy_inputs'):
+        monkeypatch.setattr(pes, method, lambda *args: None)
+    monkeypatch.setattr(pes, 'get_energy', get_energy)
+    monkeypatch.setattr(pes, 'get_zpe', lambda *args: 0.)
+    monkeypatch.setattr(pes, 'get_l3energy', lambda *args: (0, -1))
+    monkeypatch.setattr(pes, 'create_pesviewer_input', collect)
+    par = dict(output_directory, L3_calc=0, single_point_qc='orca',
+               skip_reactions={'geminal': [geminal], 'pst': [pst]}.get(omit, []))
+    pes.postprocess(par, [parent], 'all', [], 30.)
+    assert set(found) == ({pst, vicinal} if omit in ('geminal', 'unfinished') else {geminal, vicinal})

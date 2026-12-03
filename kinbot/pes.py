@@ -38,8 +38,8 @@ from kinbot import pp_settings
 from kinbot.parameters import Parameters
 from kinbot.stationary_pt import StationaryPoint
 from kinbot.fragments import Fragment
-from kinbot.mess import MESS, finalize_mc_mess
-from kinbot.reaction_path import read_summary_paths, compare_pathways, is_barrierless
+from kinbot.mess import MESS, finalize_mc_mess, mark_pst_route
+from kinbot.reaction_path import read_summary_paths, compare_pathways, is_barrierless, h2_saddle_classes
 from kinbot.uncertaintyAnalysis import UQ
 from kinbot.config_log import config_log
 from kinbot.utils import queue_command
@@ -430,6 +430,19 @@ def postprocess(par, jobs, task, names, mass):
             failedwells.append(ji)
             continue
         stereopaths.update(read_summary_paths(summary))
+        replacements = {}
+        site_labels = {}
+        successful = {line.split()[2] for line in summary if line.startswith('SUCCESS ')}
+        for line in summary:
+            if line.startswith('# kinbot_h2_saddles '):
+                _, _, proposal, label, *saddles = line.split()
+                included = [name for name in saddles if name in successful
+                            and not matches_name(name, par['skip_reactions'])]
+                if included:
+                    replacements[proposal] = included
+                    site_labels[proposal] = label
+        for saddle, sites in h2_saddle_classes(replacements, site_labels).items():
+            stereopaths[saddle] = (stereopaths[saddle], sites)
         network_warnings.extend(f'! WARNING: {ji}: {line.removeprefix("# WARNING: ").strip()}'
                                 for line in summary if line.startswith('# WARNING: '))
         # read the summary file from after corporate message
@@ -441,7 +454,7 @@ def postprocess(par, jobs, task, names, mass):
                 elif 'vdW' in line : #Unpack differently when a vdW well is in line
                     ts_energy, reaction_name, *products, vdW_energy, vdW_direction = line.split()[1:]
                     vdW_well = f"{reaction_name}{vdW_direction.split('vdW')[1]}"
-                if matches_name(reaction_name, par['skip_reactions']):
+                if reaction_name in replacements or matches_name(reaction_name, par['skip_reactions']):
                     continue
 
                 reactant = ji
@@ -702,14 +715,15 @@ def filter_stat_points(par, wells, products, reactions, conn, bars, well_energie
         # classified parallel channels. Their different TS energies belong in
         # the final MESS Union, even though only one won the minimax search.
         paths = stereopaths or {}
-        def endpoints(rxn):
+        def species_pair(rxn):
             return frozenset((rxn[0], '_'.join(sorted(rxn[2]))))
-        selected_edges = {endpoints(rxn) for rxn in filtered_reactions
-                          if paths.get(rxn[1]) is not None}
+        def keep_parallel(rxn):
+            return paths.get(rxn[1]) is not None or 'h2_elim_barrierless' in rxn[1]
+        selected_edges = {species_pair(rxn) for rxn in filtered_reactions if keep_parallel(rxn)}
         selected_names = {rxn[1] for rxn in filtered_reactions}
         for rxn in reactions:
-            if (rxn[1] not in selected_names and paths.get(rxn[1]) is not None
-                    and endpoints(rxn) in selected_edges):
+            if (rxn[1] not in selected_names and keep_parallel(rxn)
+                    and species_pair(rxn) in selected_edges):
                 filtered_reactions.append(rxn)
                 selected_names.add(rxn[1])
     elif task == 'allpaths':
@@ -1203,6 +1217,8 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                     linked_bless_wells.append(bl[0])
                     with open(bl[0] + '/' + mess_filename(prod, uq_iter)) as f:
                         block = f.read()
+                        if 'h2_elim_barrierless' in bl[1]:
+                            block = mark_pst_route(block, 'h2_elim_barrierless')
                         if bless == 0:
                             s.append(block.format(name=name,
                                                      blessname=nobar_short[f'{bl[0]}_{bl_prod}'],

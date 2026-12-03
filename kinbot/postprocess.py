@@ -14,7 +14,8 @@ from kinbot import kb_path
 from kinbot import license_message
 from kinbot import constants
 from kinbot.reaction_path import (summary_path_line, reject_invalid_pathway,
-                                  same_path_class, is_barrierless)
+                                  same_path_class, is_barrierless, h2_loss_channels, h2_saddle_classes,
+                                  h2_site_labels, redundant_h2_exits)
 
 
 def creatMLInput(species, qc, par):
@@ -102,6 +103,13 @@ def create_summary_file(species, qc, par):
         l3status *= all([hasattr(p, 'l3energy')
                          for p in species.reac_obj[index].products])
         l3status *= hasattr(species.reac_obj[index].ts, 'l3energy')
+
+    # PES can exclude individual saddles, so record which calculated routes
+    # replace each 1,1-H2 estimate while keeping all successful summary lines.
+    h2_channels = h2_loss_channels(species)
+    labels = h2_site_labels(species, h2_channels)
+    for name, saddles in h2_channels[1].items():
+        s.append(' '.join(['# kinbot_h2_saddles', name, labels[name], *saddles]))
 
     for rejection in getattr(species, 'stereochemical_discovery_rejections', ()):
         reason = ' '.join(str(rejection['reason']).split())
@@ -275,6 +283,8 @@ def createPESViewerInput(species, qc, par):
     # key: ts name
     # value: [energy, prod_names, stereochemical pathway]
     ts_list = {}
+    h2_channels = h2_loss_channels(species)
+    saddle_sites = h2_saddle_classes(h2_channels[1], h2_site_labels(species, h2_channels))
     for index in range(len(species.reac_inst)):
         if species.reac_ts_done[index] != -1:
             continue
@@ -303,6 +313,8 @@ def createPESViewerInput(species, qc, par):
                 name.append(routing_name(st_pt))
         prod_name = '_'.join(sorted(name))
         path_id = getattr(ts, 'stereopath_id', None)
+        if species.reac_name[index] in saddle_sites:
+            path_id = (path_id, saddle_sites[species.reac_name[index]])
         add = 1
         for t in ts_list:
             if (ts_list[t][1] == prod_name
@@ -315,6 +327,7 @@ def createPESViewerInput(species, qc, par):
                        f'{routing_name(species)} {prod_name}')
     
     # Barrierless reactions
+    redundant = redundant_h2_exits(species, h2_channels)
     for index in range(len(species.reac_inst)):
         if species.reac_ts_done[index] != -1 or not is_barrierless(species.reac_type[index]):
             continue
@@ -322,7 +335,12 @@ def createPESViewerInput(species, qc, par):
         for st_pt in species.reac_obj[index].products:
             name.append(routing_name(st_pt))
         prod_name = '_'.join(sorted(name))
-        if prod_name not in [v[1] for v in ts_list.values()]:
+        if species.reac_name[index] in redundant:
+            continue
+        if species.reac_type[index] == 'hom_sci' and tuple(sorted(name)) in h2_channels[0]:
+            continue
+        if (species.reac_type[index] == 'h2_elim_barrierless'
+                or prod_name not in [v[1] for v in ts_list.values()]):
             bless.append(f'{species.reac_name[index]} {routing_name(species)} {prod_name}')
 
     # make strings from the different lists

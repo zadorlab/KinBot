@@ -198,14 +198,37 @@ def _reuse_mirror_populations(blocks):
 
 def _separate_routes(block):
     """Unpack only our outer path Union; preserve nested MC RRHO Unions."""
-    if not re.search(r'Union ! \d+ stereochemical pathways', block):
+    if not re.search(r'Union ! \d+ (?:stereochemical|reaction) pathways', block):
         return [block]
     parts = re.split(r'^! pathway source: (Barrier[^\n]+)\n', block, flags=re.M)
     routes = []
     for i in range(1, len(parts), 2):
-        content = parts[i+1].split('    End ! stereochemical pathways')[0].rstrip('\n') + '\n'
+        content = re.split(r'    End ! (?:stereochemical|reaction) pathways', parts[i+1])[0].rstrip('\n') + '\n'
         routes.append('  ' + parts[i] + '\n' + content)
     return routes
+
+
+def _identify_pst_routes(blocks):
+    # PES can use the same saved fragment model for release from a different
+    # well. Use the two populations actually connected in the completed input.
+    from kinbot.mess_racemates import _KEYS
+    populations = {}
+    for block in blocks:
+        header, pop = _HEADER.search(block), _POP.search(block)
+        if header[1] != 'Barrier' and pop:
+            populations[header[2].split()[0]] = (pop, _KEYS.search(block))
+    for i, block in enumerate(blocks):
+        if _PATH.findall(block) != ['h2_elim_barrierless'] or _EDGE.search(block):
+            continue
+        _, left, right = _HEADER.search(block)[2].split('!')[0].split()
+        if left not in populations or right not in populations:
+            continue
+        for label, left_keys, right_keys in zip(('mirror_endpoints', 'racemic_route'),
+                                                populations[left], populations[right]):
+            if left_keys and right_keys:
+                block = _insert(block, f'! kinbot_{label} ' +
+                                ' '.join(left_keys.groups() + right_keys.groups()))
+        blocks[i] = block
 
 
 def complete_mirror_channels(contents):
@@ -224,6 +247,10 @@ def complete_mirror_channels(contents):
         return contents
     prefix, blocks, ending = split_model(contents)
     blocks = [route for block in blocks for route in _separate_routes(block)]
+    mirror_routes = contents
+    if '! kinbot_stereopath h2_elim_barrierless\n' in contents:
+        _identify_pst_routes(blocks)
+        mirror_routes = ''.join(blocks)
     from kinbot.mess_racemates import fold_racemic_network
     prefix, blocks = fold_racemic_network(prefix, blocks)
     blocks = _reuse_mirror_populations(blocks)
@@ -231,7 +258,7 @@ def complete_mirror_channels(contents):
         populations = [b for b in blocks if _HEADER.search(b)[1] != 'Barrier']
         barriers = [b for b in blocks if _HEADER.search(b)[1] == 'Barrier']
         return prefix + ''.join(populations + union_stereochemical_barriers(barriers)) + ending
-    if not any(m[1] != m[2] or m[3] != m[4] for m in _EDGE.finditer(contents)):
+    if not any(m[1] != m[2] or m[3] != m[4] for m in _EDGE.finditer(mirror_routes)):
         return finish()
     populations, edges, templates, names = {}, set(), [], set()
     def route_id(block):

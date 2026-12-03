@@ -24,18 +24,19 @@ def output_directory(tmp_path, monkeypatch):
     return Parameters('input.json', show_warnings=False).par
 
 
-def hom_sci_reaction():
+def scission_reaction(family):
     parent, reactions = complex_output.TestComplexMESS().reactions(True)
     reaction = reactions[0]
-    reaction.instance_name = f'{routing_key(parent)}_hom_sci_2_3'
-    parent.reac_type = ['hom_sci']
+    reaction.instance_name = f'{routing_key(parent)}_{family}_2_3'
+    parent.reac_type = [family]
     parent.reac_inst = [[1, 0, 2]]
     parent.reac_name = [reaction.instance_name]
     return parent, reaction
 
 
-def test_hom_sci_l3_summary_references_the_l3_parent(output_directory):
-    parent, reaction = hom_sci_reaction()
+@pytest.mark.parametrize('family', ['hom_sci', 'h2_elim_barrierless'])
+def test_scission_l3_summary_references_the_l3_parent(output_directory, family):
+    parent, reaction = scission_reaction(family)
     parent.l3energy = -.4 + parent.energy
     reaction.ts.l3energy = parent.l3energy
     reaction.products[0].l3energy = reaction.products[0].energy - .35
@@ -51,10 +52,11 @@ def test_hom_sci_l3_summary_references_the_l3_parent(output_directory):
 
 @pytest.mark.parametrize('l3,missing_l3', [(0, None), (1, None), (1, '400')],
                          ids=['L1', 'complete-L3', 'missing-fragment-L3'])
-def test_lowestpath_uses_fragment_energy_for_hom_sci(output_directory, monkeypatch, l3, missing_l3):
+@pytest.mark.parametrize('family', ['hom_sci', 'h2_elim_barrierless'])
+def test_lowestpath_uses_fragment_energy_for_scission(output_directory, monkeypatch, l3, missing_l3, family):
     base, reactant = '100', '200'
     products = ['300', '400']
-    name = f'{reactant}_hom_sci_2_3'
+    name = f'{reactant}_{family}_2_3'
     isomerization = f'{base}_intra_H_migration_1_2'
     direct = f'{base}_r12_insertion_1_2'
     for job in (base, reactant):

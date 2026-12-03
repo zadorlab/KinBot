@@ -26,11 +26,12 @@ from kinbot.species_routing import routing_name
 from kinbot.stationary_pt import StationaryPoint
 
 
-def ion_h2_system(charge):
-    """Use NH2 cations so the ionic fragment also has a symmetry divisor."""
-    mult = 2 if abs(charge) != 1 else 1
+def ion_h2_system(charge, *, ethane=False):
+    """Use NH₂ for the Langevin check or ethane for competing H₂ losses."""
+    mult = 2 if ethane or abs(charge) != 1 else 1
+    formulas = ('C2H6', 'C2H4', 'H2') if ethane else ('CH4', 'NH2', 'H2')
     points = []
-    for formula, point_charge in (('CH4', charge), ('NH2', charge), ('H2', 0)):
+    for formula, point_charge in zip(formulas, (charge, charge, 0)):
         atoms = molecule(formula)
         if formula == 'CH4':
             atoms[0].symbol = 'N'
@@ -47,12 +48,13 @@ def ion_h2_system(charge):
         points.append(point)
     parent, ion, hydrogen = points
     ion.energy, hydrogen.energy = -.49, -.49
-    name = routing_name(parent) + '_h2_elim_barrierless_1_2'
+    family = 'hom_sci' if charge < 0 else 'h2_elim_barrierless'
+    name = f'{routing_name(parent)}_{family}_1_2'
     reaction = SimpleNamespace(instance_name=name, products=[ion, hydrogen],
         prod_opt=[SimpleNamespace(species=p) for p in (ion, hydrogen)],
         ts=copy.deepcopy(parent), do_vdW=False, mp2=0)
     parent.reac_obj, parent.reac_ts_done = [reaction], [-1]
-    parent.reac_type, parent.reac_inst, parent.reac_name = ['h2_elim_barrierless'], [[1, 0, 2]], [name]
+    parent.reac_type, parent.reac_inst, parent.reac_name = [family], [[1, 0, 2]], [name]
     return parent, reaction
 
 
@@ -144,17 +146,16 @@ def test_other_geometries_keep_the_existing_mess_distance_limit(geometry):
     assert finalize_mc_mess(geometry) == geometry
 
 
-@pytest.mark.parametrize('mc', [0, 1])
-@pytest.mark.parametrize('pes_mode', [0, 1])
-@pytest.mark.parametrize('declared_first', [False, True])
-@pytest.mark.skipif(shutil.which('mess') is None, reason='Public MESS is not installed')
-def test_public_mess_accepts_h2_with_an_ordinary_saddle(
-        tmp_path, monkeypatch, mc, pes_mode, declared_first):
+def ethane_h2_pathways(sites, pst_first=True):
     from kinbot.stereo_identity import canonical_identity
 
-    parent, reaction = ion_h2_system(1)
-    par = parameters(tmp_path, parent, mc, pes_mode)
-    reaction.instance_name = 'analytic_h2_elim'
+    parent, reaction = ion_h2_system(1, ethane=True)
+    left = [i for i, el in enumerate(parent.atom) if el == 'H' and parent.bond[0, i]]
+    right = [i for i, el in enumerate(parent.atom) if el == 'H' and parent.bond[1, i]]
+    h1, h2 = left[:2]
+    same_site = sites != 'vicinal'
+    last = h2 if same_site else right[0]
+    reaction.instance_name = f'{routing_name(parent)}_h2_elim_{h1+1}_{last+1}'
     parent.reac_type, parent.reac_name = ['h2_elim'], [reaction.instance_name]
     reaction.ts = copy.deepcopy(parent)
     reaction.ts.name = reaction.instance_name
@@ -162,16 +163,43 @@ def test_public_mess_accepts_h2_with_an_ordinary_saddle(
     reaction.ts.wellorts = 1
     reaction.ts.optical_reference = canonical_identity(parent)
     reaction.ts.stereopath_id = 'ordinary'
-    reaction.ts.stereopath_metadata = {'schema': 'kinbot.stereopath.v1', 'id': 'ordinary'}
-    reaction.ts.freq = reaction.ts.reduced_freqs = [-1000.] + [1000.]*8
+    reaction.ts.stereopath_metadata = dict(schema='kinbot.stereopath.v1', id='ordinary',
+        broken_bonds=[[0, h1], [0 if same_site else 1, last]], formed_bonds=[[h1, last]])
+    reaction.ts.freq = reaction.ts.reduced_freqs = [-1000.] + [1000.] * (3*parent.natom - 7)
     declared = copy.copy(reaction)
-    declared.instance_name = 'analytic_h2_elim_barrierless'
+    declared.instance_name = f'{routing_name(parent)}_h2_elim_barrierless_{h1+1}_{h2+1}'
     declared.ts = copy.deepcopy(parent)
-    parent.reac_obj = [declared, reaction] if declared_first else [reaction, declared]
+    parent.reac_obj = [declared, reaction] if pst_first else [reaction, declared]
+    saddles = [(reaction, 30.)]
+    if sites == 'both':
+        vicinal = copy.copy(reaction)
+        vicinal.instance_name = f'{routing_name(parent)}_h2_elim_{h1+1}_{right[0]+1}'
+        vicinal.ts = copy.deepcopy(reaction.ts)
+        vicinal.ts.name = vicinal.instance_name
+        vicinal.ts.energy = parent.energy + 25./constants.AUtoKCAL
+        vicinal.ts.stereopath_metadata.update(broken_bonds=[[0, h1], [1, right[0]]],
+                                              formed_bonds=[[h1, right[0]]])
+        parent.reac_obj.insert(0 if pst_first else len(parent.reac_obj), vicinal)
+        saddles.append((vicinal, 25.))
     parent.reac_type = ['h2_elim_barrierless' if point is declared else 'h2_elim'
                         for point in parent.reac_obj]
+    parent.reac_inst = [[h1, 0, h2] if point is declared else [h1, 0, last]
+                        for point in parent.reac_obj]
     parent.reac_name = [point.instance_name for point in parent.reac_obj]
-    parent.reac_ts_done = [-1, -1]
+    parent.reac_ts_done = [-1] * len(parent.reac_obj)
+    return parent, reaction, declared, saddles
+
+
+@pytest.mark.parametrize('mc', [0, 1])
+@pytest.mark.parametrize('pes_mode', [0, 1])
+@pytest.mark.parametrize('pst_first', [False, True])
+@pytest.mark.parametrize('sites', ['geminal', 'vicinal', 'both'])
+@pytest.mark.skipif(shutil.which('mess') is None, reason='Public MESS is not installed')
+def test_public_mess_accepts_h2_with_an_ordinary_saddle(
+        tmp_path, monkeypatch, mc, pes_mode, pst_first, sites):
+    parent, reaction, declared, saddles = ethane_h2_pathways(sites, pst_first)
+    par = parameters(tmp_path, parent, mc, pes_mode)
+    same_site = sites != 'vicinal'
     worker = tmp_path/routing_name(parent) if pes_mode else tmp_path
     worker.mkdir(exist_ok=True)
     (worker/'me').mkdir()
@@ -184,17 +212,56 @@ def test_public_mess_accepts_h2_with_an_ordinary_saddle(
         product_key, parent_key = '_'.join(product_names), routing_name(parent)
         threshold = (sum(p.energy+p.zpe for p in reaction.products)
                      - parent.energy-parent.zpe)*constants.AUtoKCAL
-        pes.create_mess_input(par, [parent_key], [product_key],
-            [[parent_key, reaction.instance_name, product_names, 30.]], [], [],
-            {parent_key: 0.}, {product_key: threshold},
-            {parent_key: parent_key, product_key: parent_key}, parent.mass, False)
+        pst = [[parent_key, declared.instance_name, product_names, threshold]]
+        def export(selected, barrierless):
+            pes.create_mess_input(par, [parent_key], [product_key],
+                [[parent_key, r.instance_name, product_names, energy] for r, energy in selected],
+                barrierless, [], {parent_key: 0.}, {product_key: threshold},
+                {parent_key: parent_key, product_key: parent_key}, parent.mass, False)
+        if same_site:
+            # The saved PST must remain available when PES excludes the matching saddle.
+            export([], pst)
+            assert Path('me/mess_0000.inp').read_text().count('Core PhaseSpaceTheory') == 1
+        export(saddles, [] if same_site else pst)
     text = Path('me/mess_0000.inp').read_text()
     assert text.count('AtomDistanceMin[angstrom] 0.7') == 1
-    assert '! Cation + neutral H2:' not in text
-    assert 'Core PhaseSpaceTheory' not in text
+    assert text.count('Core PhaseSpaceTheory') == int(not same_site)
+    assert ('Union ! 2 reaction pathways' in text) == (sites != 'geminal')
+    if sites == 'both':
+        assert re.search(r'ZeroEnergy\[kcal/mol\]\s+25\.', text)
+        assert re.search(r'ZeroEnergy\[kcal/mol\]\s+30\.', text)
+    assert len(re.findall(r'^\s*Bimolecular\s+', text, re.M)) == 1
+    assert len(re.findall(r'^\s*Barrier\s+', text, re.M)) == 1
     result = subprocess.run([shutil.which('mess'), 'mess_0000.inp'], cwd='me',
         capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout+result.stderr
+
+
+def test_phase_space_barriers_use_one_fragment_model_for_direct_and_complex_h2_loss(
+        tmp_path, monkeypatch):
+    from kinbot.mess_networks import split_model
+
+    parent, saddle, pst, _ = ethane_h2_pathways('vicinal')
+    saddle.do_vdW = True
+    complex_ = copy.copy(parent)
+    complex_.name = saddle.instance_name + '_IRC_F_prod'
+    complex_.energy = -.997
+    saddle.irc_prod_opt = SimpleNamespace(species=complex_)
+    # The other site optimized the same fragments independently at a different energy.
+    pst.prod_opt = copy.deepcopy(pst.prod_opt)
+    pst.prod_opt[0].species.energy -= 2. / constants.AUtoKCAL
+    par = parameters(tmp_path, parent, mc=0, pes_mode=0)
+    par.update(uq_n=2, uq=1, me_skip_vdW=0)
+    monkeypatch.chdir(tmp_path)
+    Path('me').mkdir()
+    MESS(par, parent).write_input(None)
+    for index in (0, 1):
+        _, blocks, _ = split_model(Path(f'me/mess_{index:04}.inp').read_text())
+        thresholds = [float(re.search(r'ZeroEnergy\[kcal/mol\]\s+(\S+)', block)[1])
+                      for block in blocks if 'Core PhaseSpaceTheory' in block]
+        fragments, = [block for block in blocks if re.search(r'^\s*Bimolecular\s', block, re.M)]
+        energy = float(re.search(r'GroundEnergy\[kcal/mol\]\s+(\S+)', fragments)[1])
+        assert thresholds == [energy, energy]
 
 
 def test_charged_h2_does_not_receive_neutral_h2_polarizability(tmp_path, monkeypatch, caplog):
@@ -340,3 +407,30 @@ def test_mirror_stereoisomers_are_distinct_fragments_for_exchange(tmp_path):
     for fragments, exchange in ((pair, 1), ([pair[0], pair[0]], 2)):
         block = writer._phase_space_models(fragments, 'C8H20O2', 0., 0., 1., 1.)
         assert re.search(rf'SymmetryFactor\s+{exchange}(?:\.0)?\s', block)
+
+
+def test_mirror_h2_losses_keep_the_same_site_after_atom_renumbering():
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    from kinbot.reaction_path import h2_site_labels
+
+    # The two CH2 groups in O-protonated 2-fluorobutan-1-ol are inequivalent.
+    molecule = Chem.AddHs(Chem.MolFromSmiles('[OH2+]C[C@H](F)CC'))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=23) == 0
+    symbols = np.array([a.GetSymbol() for a in molecule.GetAtoms()])
+    geom = molecule.GetConformer().GetPositions()
+    indices = np.arange(len(symbols))
+    labels = []
+    for order, x in ((indices, 1), (indices[::-1], -1)):
+        point = StationaryPoint('fluorobutanol', 1, 1, atom=symbols[order],
+                                geom=geom[order] * [x, 1, 1])
+        point.characterize()
+        sites = {}
+        for i in (1, 4):
+            carbon = list(order).index(i)
+            h1, h2 = [j for j, atom in enumerate(point.atom)
+                      if atom == 'H' and point.bond[carbon, j]]
+            sites[i] = (h1, carbon, h2)
+        labels.append(h2_site_labels(point, ({'fragments': sites}, sites)))
+    assert labels[0] == labels[1]
+    assert labels[0][1] != labels[0][4]

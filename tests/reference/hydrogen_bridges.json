@@ -25,7 +25,7 @@
       [1.58349, 0, -0.87451], [1.58349, 0, 0.87451], [0, -0.93516, 0]
     ],
     "charge": 1, "mult": 1, "expected_bridges": 1,
-    "kind": "Constructed from published C2v edge distances, with approximate terminal H positions",
+    "kind": "Constructed C2v geometry with a 1.849 Å carbon edge. The UMA minimum at 1.755 Å is unsupported",
     "reference": "10.1021/ja00757a001, Table V, structure VI. C-H bridge contacts 1.315 A, carbon edge 1.849 A, other two C-C distances 1.516 A. The authors report instability towards a hydride shift when they relax the symmetry."
   },
   "vinyl": {

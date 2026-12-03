@@ -1,11 +1,24 @@
 # Unreleased
 
+## Breaking changes in 2.5.0
+
+Start new KinBot and PES calculations in fresh directories. Results written
+before calculation format v5 must be recalculated. All barrierless channels
+use a revised phase-space theory (PST) rate model, including homolytic
+scission and dissociation of van der Waals complexes.
+
+For homolytic scission, MESS now gives each represented enantiomer its
+corresponding exit and counts a pair of mirror routes once in a racemic
+population. If KinBot finds a saddle for the same cleavage in either
+enantiomer, that saddle replaces the direct PST estimate for both. An
+explicit product complex keeps its own PST exit to separated fragments.
+
 Each KinBot and PES run starts its log with the KinBot and RDKit versions.
 
 ## 1,1-H2 loss from singly charged cations
 
 KinBot can remove two H atoms bonded to the same carbon, optimize the two
-products and estimate a phase-space theory (PST) rate. Select
+products and estimate a PST rate. The search considers H pairs on carbon only. Select
 `h2_elim_barrierless` explicitly or through `families: ["all"]`. To turn it
 off, use `skip_families`. As for homolytic scission, the dissociation energy
 must fall below `barrier_threshold + hom_sci_threshold_add` in kcal/mol.
@@ -16,16 +29,20 @@ rearrange during optimization. If one state fails or breaks into several
 fragments, the summary names the affected calculation and KinBot continues
 with the remaining states. Multiply charged parents require a comparison
 that includes charges on both fragments, so this family skips those parents.
-An optimized saddle connecting the same species takes precedence over the
-PST estimate. Assigning a PST rate alone does not establish a barrierless path.
+KinBot replaces a 1,1-H2 PST estimate when a saddle connects the same
+products and its IRC removes the same two hydrogens from the same carbon.
+A saddle removing one H from each of two carbons can reach the same fragments
+by a different route. KinBot keeps both contributions in that case. A PST
+rate assumes barrierless dissociation. VRC-TST scans for this family are
+unsupported.
 
-For a positive ion and neutral singlet H2, capture uses ion-induced-dipole
+For a cation or anion and neutral singlet H2, capture uses ion-induced-dipole
 attraction. With separation R and ion charge q, the potential is -C4/R^4,
 where C4 = 5.437*q^2/2 in atomic units and 5.437 is the fixed static
 polarizability of neutral H2 in bohr cubed. Other pairs retain -0.6/R^6. For
 H2+ plus a neutral molecule KinBot warns about the approximate potential.
 The potential omits H2 quadrupole and rotational-state effects. MESS output
-containing H2 permits a 0.5-A atom separation unless the input sets a limit,
+containing H2 permits a 0.7 Å atom separation unless the input sets a limit,
 including when H2 forms through a saddle.
 
 All phase-space theory barriers now use MESS's `TSTLevel EJ`, which conserves
@@ -36,41 +53,25 @@ For two identical fragments, exchanging their positions counts the same pair
 twice. KinBot divides the capture state count by two in that case. These changes
 also affect homolytic scission and dissociation of van der Waals complexes.
 For ethane dissociating to two methyl radicals the divisor is now 72
-(6 × 6 × 2), compared with 1 previously. Before reusing a PES calculation
-that includes an older phase-space barrier, rerun KinBot in the indicated
-well directory to regenerate its MESS files from the saved calculations.
+(6 × 6 × 2), compared with 1 previously.
 
-Only isolated doublet H2+ receives a 1.3-A bond-assignment cutoff. UMA molecular
-task minima use a 1.058-A bond and a 2321.7-cm^-1 stretch; energy plus ZPE is
-referenced to neutral H2 from the same UMA model plus its measured 15.42593-eV
-ionization energy. Gaussian/ORCA energies and larger UMA systems are unchanged.
-Old H2 results that could be uncorrected UMA H2+ require fresh calculations.
-The check uses saved model and charge/spin information, even if a local
-checkpoint was moved or deleted. Corrected results, verified neutral H2 and
-recorded non-UMA results remain reusable. Complete selected-conformer records
-now preserve charge, spin, Hessian and correction data for every calculator.
-The first restart can write a complete selected-conformer record using the
-original calculation. For neutral H2, KinBot can also recover the spin from
-the original calculation name. FairChem well and conformer workers record the
-model family and electronic state. Atomic-energy failures produce an error
-record that the driver can read.
+For an isolated doublet H₂⁺ minimum, UMA's molecular task uses the
+ωB97M-V/def2-TZVPD reference. Its electronic energy is −0.593275358580 Eh,
+bond length 1.136652 Å, harmonic stretch 1865.24 cm⁻¹, and zero-point energy
+0.00424932 Eh. This substitution applies only to the isolated H₂⁺ fragment.
+UMA supplies the energies and forces as hydrogen approaches other atoms or
+dissociates in a larger system. KinBot allows a 1.3 Å bond-assignment cutoff
+for isolated doublet H₂⁺.
 
 With `rotor_scan: 1`, KinBot and MESS use the selected diatomic calculation's
 single harmonic stretch. Earlier Gaussian runs could project a checkpoint
 Hessian onto coordinates in a different orientation and report an erroneous
-H2 or OH frequency. Before using `pes ... no-kinbot` on those calculations,
-rerun the affected KinBot wells from their saved Gaussian results to rewrite
-the fragment data, including wells with only saddle-point exits.
-For isolated gas-phase H+ (one H nucleus, charge +1, multiplicity 1), KinBot
-uses zero electronic energy, zero ZPE and no vibrational frequencies at every
-gas-phase electronic structure level, including the FairChem OMol models.
-A proton calculation needs no worker. H atoms, hydride ions and molecular
-ions such as H2+ retain their own electronic energies. Older FairChem workers
-assigned zero to H− when its filename matched H+. If KinBot detects that
-value for a hydride, recalculate it in a fresh directory. During PES
-postprocessing, an older selected conformer can take its charge and spin from
-the original calculation or the well input. PES uses the exact gas-phase
-proton energy and stops if it cannot distinguish H+ from H−.
+H₂ or OH frequency. For isolated gas-phase H⁺ (one H nucleus, charge +1,
+multiplicity 1), KinBot uses zero electronic energy, zero ZPE and no
+vibrational frequencies at every gas-phase electronic structure level.
+PES uses the saved charge to distinguish H⁺ from H⁻ and reports a conflict
+if calculations from different wells assign different charges to the same
+hydrogen fragment name.
 
 If a submitted PBS or Slurm refinement leaves the queue without writing a
 result, KinBot allows 60 seconds for the worker's files to appear. After a
@@ -85,15 +86,25 @@ Geometric and valence checks distinguish these bridges from ordinary C-H
 bonds and longer secondary contacts. Bridges across rings and between
 fragments are supported; their C-H-C triangles are excluded from ring
 puckering and free-rotor searches. External symmetry uses proper rotations
-of the full bridged geometry. Transition states retain only bridges confirmed
-at both endpoints.
+of the full bridged geometry with a 0.05 Å RMSD tolerance. A distortion can
+therefore lower the assigned symmetry number. Transition states retain a
+bridge when it is present on both sides of the IRC.
+
+The bridge assignment has three known limitations.
+
+- Edge-protonated cyclopropane is unsupported at its optimized geometry.
+  The 1.755 Å C–C edge falls below the 1.8 Å cutoff. KinBot misses the bridge
+  and the symmetry calculation can fail. The 1.849 Å geometry in the tests
+  is a constructed structure.
+- Cis and trans bridged 2-butyl cations receive the same species and
+  stereochemistry identifiers. KinBot also misses the chirality of the trans ion.
+- For protonated ethane, moving the C···C distance across 1.8 Å can change
+  which internal rotations KinBot counts.
 
 PES creates the worker directory from the input structure. If the initial
 optimization changes the connectivity, KinBot stops and identifies the
 calculation containing the optimized coordinates. To search from that
-structure, supply those coordinates in a fresh directory. A saved run from
-before bridge recognition can have a different species identity; use a
-fresh directory when KinBot reports this mismatch.
+structure, supply those coordinates in a fresh directory.
 
 H₂ loss involving the bridging H retains its electron pair in the remaining
 C–C bond. KinBot skips H migrations to a carbon that already holds that
@@ -248,8 +259,7 @@ first calculation from B produces C, both results remain available. A restart
 keeps each reaction's original product calculation. Existing verified wells
 can supply a first product result without another QC job. As before, reuse of
 an existing well instead of optimization of each new product geometry means
-that the order in which jobs finish can affect the selected product. This
-separation uses calculation format v4; directories made with v3 require a fresh run.
+that the order in which jobs finish can affect the selected product.
 
 ### Assign axial stereochemistry from coordinates
 

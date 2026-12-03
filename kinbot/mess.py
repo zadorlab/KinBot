@@ -26,7 +26,8 @@ logger = logging.getLogger('KinBot')
 def mark_pst_route(block, family):
     # PES can use one fragment file for direct loss or release from a complex.
     # Identify the connection only after the writer has chosen its parent well.
-    marker = f'! kinbot_stereopath {family}'
+    marker = ('! kinbot_complex_dissociation' if family == 'vdW'
+              else f'! kinbot_stereopath {family}')
     return re.sub(r'^([ \t]*Barrier[ \t]+[^\n]*\n)', rf'\1{marker}\n',
                   block, count=1, flags=re.M)
 
@@ -535,6 +536,8 @@ class MESS:
                                                                       uq_iter,
                                                                       bless=bless,
                                                                       complex_species=st_pt)
+                        if bless:
+                            bimolec_blocks[bimol_name] = mark_pst_route(bimolec_blocks[bimol_name], 'vdW')
                         written_bimol_names.append(bimol_name)
                         written_complex_names.add(st_pt.name)
                     elif len(reaction.products) == 1:
@@ -564,6 +567,8 @@ class MESS:
                                                                       pstsymm_factor,
                                                                       uq_iter,
                                                                       bless=bless)
+                        if bless:
+                            bimolec_blocks[bimol_name] = mark_pst_route(bimolec_blocks[bimol_name], 'hom_sci')
                         written_bimol_names.append(bimol_name)
                     else:
                         # termol

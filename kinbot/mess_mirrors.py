@@ -218,7 +218,8 @@ def _identify_pst_routes(blocks):
         if header[1] != 'Barrier' and pop:
             populations[header[2].split()[0]] = (pop, _KEYS.search(block))
     for i, block in enumerate(blocks):
-        if _PATH.findall(block) != ['h2_elim_barrierless'] or _EDGE.search(block):
+        direct = _PATH.findall(block) in (['hom_sci'], ['h2_elim_barrierless'])
+        if (not direct and '! kinbot_complex_dissociation\n' not in block) or _EDGE.search(block):
             continue
         _, left, right = _HEADER.search(block)[2].split('!')[0].split()
         if left not in populations or right not in populations:
@@ -229,6 +230,42 @@ def _identify_pst_routes(blocks):
                 block = _insert(block, f'! kinbot_{label} ' +
                                 ' '.join(left_keys.groups() + right_keys.groups()))
         blocks[i] = block
+
+
+def _supersede_mirror_scissions(blocks):
+    """Prefer a calculated dissociation to hom_sci on either mirror of the same route."""
+    from kinbot.mess_racemates import _ROUTE
+
+    def pair(left, right):
+        # Reflect both sides together. R → P and S → P can be distinct.
+        return min((left[0], right[0]), (left[1], right[1]))
+
+    scissions, complex_exits, saddles, preferred = {}, {}, [], set()
+    for i, block in enumerate(blocks):
+        identity = _ROUTE.search(block) or _EDGE.search(block)
+        if identity is None:
+            continue
+        a, ma, b, mb = identity.groups()
+        left, right = (a, ma), (b, mb)
+        label = _PATH.findall(block)
+        if label == ['hom_sci']:
+            scissions[i] = pair(left, right)
+        elif label == ['h2_elim_barrierless']:
+            preferred.add(pair(left, right))
+        elif '! kinbot_complex_dissociation\n' in block:
+            complex_well = _HEADER.search(block)[2].split()[1]
+            complex_exits.setdefault(complex_well, []).append(right)
+        elif label:
+            _, source, target = _HEADER.search(block)[2].split('!')[0].split()
+            saddles.append((source, target, left, right))
+            preferred.add(pair(left, right))
+
+    # With an explicit product complex, the saddle and its PST exit together
+    # describe the cleavage. An isomerization to another ordinary well does not.
+    for source, target, left, right in saddles:
+        preferred.update(pair(left, products) for products in complex_exits.get(target, ()))
+        preferred.update(pair(right, products) for products in complex_exits.get(source, ()))
+    return [block for i, block in enumerate(blocks) if scissions.get(i) not in preferred]
 
 
 def complete_mirror_channels(contents):
@@ -248,8 +285,12 @@ def complete_mirror_channels(contents):
     prefix, blocks, ending = split_model(contents)
     blocks = [route for block in blocks for route in _separate_routes(block)]
     mirror_routes = contents
-    if '! kinbot_stereopath h2_elim_barrierless\n' in contents:
+    has_scission = '! kinbot_stereopath hom_sci\n' in contents
+    if (has_scission or '! kinbot_stereopath h2_elim_barrierless\n' in contents
+            or '! kinbot_complex_dissociation\n' in contents):
         _identify_pst_routes(blocks)
+        if has_scission:
+            blocks = _supersede_mirror_scissions(blocks)
         mirror_routes = ''.join(blocks)
     from kinbot.mess_racemates import fold_racemic_network
     prefix, blocks = fold_racemic_network(prefix, blocks)

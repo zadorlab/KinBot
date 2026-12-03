@@ -1216,9 +1216,8 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                         continue
                     linked_bless_wells.append(bl[0])
                     with open(bl[0] + '/' + mess_filename(prod, uq_iter)) as f:
-                        block = f.read()
-                        if 'h2_elim_barrierless' in bl[1]:
-                            block = mark_pst_route(block, 'h2_elim_barrierless')
+                        family = 'h2_elim_barrierless' if 'h2_elim_barrierless' in bl[1] else 'hom_sci'
+                        block = mark_pst_route(f.read(), family)
                         if bless == 0:
                             s.append(block.format(name=name,
                                                      blessname=nobar_short[f'{bl[0]}_{bl_prod}'],
@@ -1244,7 +1243,7 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                         continue
                     linked_bless_wells.append(min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"])
                     with open(vdw[0] + '/' + mess_filename(prod, uq_iter)) as f:
-                        block = f.read()
+                        block = mark_pst_route(f.read(), 'vdW')
                         if bless == 0:
                             s.append(block.format(name=name,
                                                      blessname=nobar_short[f"{vdw[1]}{vdw[5].split('vdW')[1]}_{bl_prod}"],

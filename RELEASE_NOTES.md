@@ -259,6 +259,9 @@ their earlier `bimol_association_*` spellings. Finite pose budgets and equal cap
 branching are explicit approximations. Keep earlier saddle searches so their
 unexpected connections remain available.
 
+A covalent adduct receives the ordinary hindered-rotor scans when
+`rotor_scan: 1`.
+
 The search also retains reactions ending in separate molecules, such as
 H abstraction. KinBot optimizes each product through its existing fragment
 charge/spin selection and minimum checks; an atomic product has no vibrations.

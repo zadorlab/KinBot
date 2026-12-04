@@ -187,7 +187,7 @@ def test_adduct_and_product_pair_share_the_same_capture_budget(tmp_path, monkeyp
     assert [row['fraction'] for row in allocation['direct_adducts']] == [.5, .5]
 
 
-@pytest.mark.skipif(not shutil.which('mess-abstraction'), reason='Argonne abstraction executable required')
+@pytest.mark.skipif(not shutil.which(constants.MESS_ABSTRACTION_COMMAND), reason='Argonne abstraction executable required')
 def test_barrierless_product_pair_runs_with_forward_and_reverse_rates(tmp_path, monkeypatch):
     from tests.test_bimol_mess import rates
     monkeypatch.chdir(tmp_path)

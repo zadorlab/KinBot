@@ -53,7 +53,7 @@ def association_records(chiral=False, entrance=False):
         complexes.append(dict(id='entrance', role='rc', asymptote='reactants',
             stationary_point=rc, sampling='analytic entrance well'))
         path['reactant_complex'] = 'entrance'
-    return dict(schema_version=3, energy_unit='kcal/mol', reference_node='reactants',
+    return dict(schema_version=constants.BIMOL_NETWORK_SCHEMA, energy_unit='kcal/mol', reference_node='reactants',
         nodes=[dict(id='reactants', kind='bimolecular', fragment_data=[da, db]),
                dict(id='adduct', kind='well', stationary_point=well)],
         rate_models=dict(pathways=[path], complexes=complexes, warnings=[]))

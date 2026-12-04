@@ -168,35 +168,14 @@ def test_new_l1_reactive_seeds_are_appended_after_saved_pose_directories(tmp_pat
             association_path_usable=True, identity=bimol._endpoint_configuration(atoms))
     monkeypatch.setattr(association, 'minimize', minimum)
     args = (species, [species.fragA.geom.tolist()], [species.fragB.geom.tolist()], None, tmp_path)
-    old_previous = dict(previous, poses=previous['poses'][1:])
-    report = association.run_search(*args, overrides=dict(max_poses=2), previous=old_previous)
-    report.pop('product_policy')
-    (tmp_path/'association.json').write_text(json.dumps(report))
+    first_batch = dict(previous, poses=previous['poses'][:1])
+    report = association.run_search(*args, overrides=dict(max_poses=2), previous=first_batch)
     old_start = destinations[0][1]
     destinations.clear()
     upgraded = association.run_search(*args, overrides=dict(max_poses=2), previous=previous)
-    assert [pose['seed'] for pose in upgraded['poses']] == [seeds[1], seeds[0]]
+    assert [pose['seed'] for pose in upgraded['poses']] == [seeds[0], seeds[1]]
     np.testing.assert_array_equal(destinations[0][1], old_start)
     assert [Path(path).name for path, _ in destinations] == ['p0000', 'p0001']
-
-
-def test_saved_farther_check_reuses_seed_after_an_identity_correction(monkeypatch, tmp_path):
-    species, geom, _ = h_transfer()
-    seed = dict(conformers=[0, 0], rotation_a=np.eye(3).tolist(), rotation_b=np.eye(3).tolist())
-    final = Atoms(species.atom, positions=geom, info=dict(charge=0, spin=2))
-    identity = bimol._endpoint_configuration(final)
-    report = dict(adducts=[dict(identity=identity, pose=0)], poses=[dict(seed=seed)])
-    old = dict(seed=seed, product='outdated identity', farther_result=dict(
-        geometry=geom.tolist(), converged=True, energy_eV=-1., maximum_force_eV_A=.0005,
-        maximum_atomic_step_A=.03, largest_energy_increase_eV=.1,
-        association_path_usable=False, identity=dict(id='outdated identity')))
-    minimum = Mock(side_effect=AssertionError('The farther optimization already exists'))
-    monkeypatch.setattr(association, 'minimize', minimum)
-    checks = association._approach_checks(species, [], [], report, None, tmp_path,
-                                         association.settings({}), [old])
-    assert checks[0]['product'] == checks[0]['farther_result']['identity']['id'] == identity['id']
-    assert checks[0]['farther_result']['association_path_usable']
-    assert not minimum.called
 
 
 def test_covered_reverse_minimum_is_rechecked_if_association_is_disabled(tmp_path, monkeypatch):
@@ -298,32 +277,6 @@ def test_nonsequential_covered_candidate_is_checked_before_l1_export(tmp_path, m
     summary = Path(f'summary_{routing_key(species)}.out').read_text()
     assert '# BARRIERLESS-COVERED abstraction' in summary
     assert 'FAILED' not in summary
-
-
-def test_old_disconnected_pose_is_promoted_without_repeating_minimization(tmp_path, monkeypatch):
-    species, geom, _ = h_transfer()
-    atoms = Atoms(species.atom, positions=geom, info=dict(charge=0, spin=2))
-    result = dict(geometry=geom.tolist(), energy_eV=-10., converged=True,
-                  association_path_usable=True, identity=bimol._endpoint_configuration(atoms))
-    calls = []
-    monkeypatch.setattr(association, '_optimized_fragments', lambda symbols, conformers, *args: conformers)
-    def minimum(start, calculator, directory, options):
-        calls.append(str(directory))
-        return atoms, result
-    monkeypatch.setattr(association, 'minimize', minimum)
-    monkeypatch.setattr(association, '_approach_checks', lambda *args: [])
-    args = (species, [species.fragA.geom.tolist()], [species.fragB.geom.tolist()], None, tmp_path)
-    report = association.run_search(*args, overrides=dict(max_poses=1))
-    assert report['poses'][0]['kind'] == 'products'
-    report.pop('product_policy')
-    report['poses'][0]['kind'] = 'unexpected fragments'
-    report['adducts'] = []
-    (tmp_path/'association.json').write_text(json.dumps(report))
-    # An old minimum is cached by minimize, even though its report rejected
-    # the disconnected products. Rebuilding that report adds the candidate.
-    recovered = association.run_search(*args, overrides=dict(max_poses=1))
-    assert recovered['adducts'][0]['kind'] == 'products'
-    assert recovered['adducts'][0]['geometry'] == geom.tolist()
 
 
 def test_covered_restart_stops_before_submitting_the_first_missing_force_job(tmp_path, monkeypatch):

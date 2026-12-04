@@ -22,13 +22,15 @@ from kinbot.stationary_pt import StationaryPoint
 logger = logging.getLogger('KinBot')
 DEFAULTS = dict(distance=4., check_distance=4.5, max_poses=32, seed=0,
                 steps=300, fmax=.001, maxstep=.035)
-L1_ORIENTATION_POLICY = 'all_eligible_l0_orientations'
-PRODUCT_POLICY = 'bounded_unforced_product_sets'
+REPORT_VERSION = 1
+SEARCH_DIRECTORY = Path('bimol/barrierless')
 
 
-def association_products(record):
-    """Read complete product lists, including earlier one-adduct records."""
-    return record['products'] if 'products' in record else [record['product']]
+def read_report(path):
+    report = json.loads(path.read_text())
+    if report.get('schema_version') != REPORT_VERSION:
+        raise ValueError(f'{path}: unsupported barrierless search format. Start in a fresh directory.')
+    return report
 
 
 def product_key(products):
@@ -38,7 +40,7 @@ def product_key(products):
 
 
 def covered_product_keys(species):
-    return {product_key(association_products(record))
+    return {product_key(record['products'])
             for record in getattr(species, 'bimol_associations', [])
             if record.get('validated') and not record.get('declared')}
 
@@ -214,10 +216,6 @@ def minimize(atoms, calculator, directory, options):
         final.info.update({key: value for key, value in source.items()
                            if key in ('isotopes', 'formal_charges')})
         final.info.update(charge=source['charge'], spin=source['spin'])
-        # Earlier completed approaches used BFGS. Reuse their actual results
-        # without presenting them as new Sella optimizations.
-        result.setdefault('optimizer', 'unknown' if result.get('interrupted') else 'BFGS')
-        result['association_path_usable'] = _usable_path(result, options)
         return final, result
     # A cancelled optimization has already spent its pose budget. Preserve
     # it as failed so a larger search can continue with the remaining poses.
@@ -309,16 +307,6 @@ def _pose(species, first, second, seed, distance):
     return atoms
 
 
-def search_directory():
-    # Continue earlier calculations where their pose trajectories were written.
-    old = Path('bimol/association')
-    return old if old.is_dir() else Path('bimol/barrierless')
-
-
-def report_path(directory):
-    return directory / ('barrierless.json' if directory.parent.name == 'barrierless' else 'association.json')
-
-
 def _wait_worker(backend, job):
     status = backend.check_qc(job)
     while status == 'running':
@@ -385,15 +373,10 @@ def _approach_checks(species, first, second, report, calculator, directory, opti
     tasks = {}
     for adduct in report['adducts']:
         seed = report['poses'][adduct['pose']]['seed']
-        old = next((item for item in saved if item.get('seed') == seed), None)
-        if old is not None:
-            check = dict(old, product=adduct['identity']['id'])
-            farther_result = check.get('farther_result')
-            if farther_result and 'geometry' in farther_result:
-                final = Atoms(species.atom, positions=farther_result['geometry'])
-                _record_endpoint_identity(species, final, farther_result)
-                farther_result['association_path_usable'] = _usable_path(farther_result, options)
-            checks.append(check)
+        existing = next((item for item in saved if item['seed'] == seed
+                         and item['product'] == adduct['identity']['id']), None)
+        if existing is not None:
+            checks.append(existing)
             continue
         if backend is None:
             checks.append(_farther_check(species, first, second, seed, adduct, calculator, directory, options))
@@ -469,31 +452,24 @@ def run_search(species, conformers_a, conformers_b, calculator, directory,
         atom_labels=_fragment_labels(species),
         conformers_a=np.asarray(conformers_a).tolist(), conformers_b=np.asarray(conformers_b).tolist(),
         options=fixed_options, previous=previous['input_sha256'] if previous else None)
-    if previous is not None:
-        signature['orientation_policy'] = L1_ORIENTATION_POLICY
     fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
-    path = report_path(directory)
+    path = directory / 'barrierless.json'
     saved = {}
     if path.exists():
-        saved = json.loads(path.read_text())
+        saved = read_report(path)
         if saved['input_sha256'] != fingerprint:
             raise ValueError(f'{directory}: association settings or conformers changed; use a fresh directory.')
         if options['max_poses'] < saved['options']['max_poses']:
             raise ValueError('Association pose budgets can be extended, not relabelled as a smaller calculation.')
-        if (saved['status'] == 'finished' and saved.get('product_policy') == PRODUCT_POLICY
+        if (saved['status'] == 'finished'
                 and options['max_poses'] == saved['options']['max_poses']
                 and (previous is None or saved.get('l0_eligible_orientations') == sum(
                     pose['kind'] in {'adduct', 'products'}
                     and pose['result'].get('association_path_usable', False)
                     for pose in previous['poses']))):
             return saved
-    report = dict(input_sha256=fingerprint, status='running', options=options,
-                  poses=[], minima=[], untried_conformer_pairs=[], adducts=[],
-                  product_policy=PRODUCT_POLICY)
-    # Retain the earlier report field for restart compatibility. Its entries
-    # now include changed endpoints with several separated product molecules.
-    if previous is not None:
-        report['orientation_policy'] = L1_ORIENTATION_POLICY
+    report = dict(schema_version=REPORT_VERSION, input_sha256=fingerprint, status='running', options=options,
+                  poses=[], minima=[], untried_conformer_pairs=[], adducts=[])
     if not saved:
         _json(path, report)
     if previous is not None and not previous['adducts']:
@@ -530,10 +506,6 @@ def run_search(species, conformers_a, conformers_b, calculator, directory,
                  for pose in previous['poses'] if pose['kind'] in {'adduct', 'products'}
                  and pose['result'].get('association_path_usable')]
         report['l0_eligible_orientations'] = len(seeds)
-        # Older L1 reports tried only connected adducts. Keep their directory
-        # numbers when newly recognized H-transfer orientations are appended.
-        restored = [pose['seed'] for pose in saved.get('poses', [])]
-        seeds = restored + [seed for seed in seeds if seed not in restored]
     touched = set()
     distinct = []
     distinct_starts = []
@@ -551,14 +523,7 @@ def run_search(species, conformers_a, conformers_b, calculator, directory,
         job = str(pose_dir / 'barrierless_pose')
         planned.append((seed, atoms, pose_dir, job))
         if backend is not None:
-            workdir = pose_dir
-            if directory.parent.name == 'association':
-                if (pose_dir/'minimum.json').is_file():
-                    continue
-                # An interrupted serial trajectory has no final minimum. Keep
-                # its coordinates and run the missing pose from its original seed.
-                workdir = pose_dir/'parallel'
-            tasks[job] = _worker_payload('pose', workdir, options, first, second, seed)
+            tasks[job] = _worker_payload('pose', pose_dir, options, first, second, seed)
     results = _queued_results(species, backend, tasks)
     for number, (seed, atoms, pose_dir, job) in enumerate(planned):
         row = dict(pose=number, seed=seed, start_distance_A=minimum_distance(
@@ -608,8 +573,8 @@ def run_search(species, conformers_a, conformers_b, calculator, directory,
 def enabled(par):
     families = set(par.get('bimol_families', ()))
     skipped = set(par.get('skip_families', ()))
-    return bool(par.get('bimol') and families & {'barrierless', 'association', 'all'}
-                and not skipped & {'barrierless', 'association'})
+    return bool(par.get('bimol') and families & {'barrierless', 'all'}
+                and 'barrierless' not in skipped)
 
 
 def prepare(species, par, qc):
@@ -620,7 +585,7 @@ def prepare(species, par, qc):
     if par.get('bimol_barrierless_branching', 'equal') != 'equal':
         raise ValueError('bimol_barrierless_branching currently supports equal capture fractions.')
     import fcntl
-    directory = search_directory()
+    directory = SEARCH_DIRECTORY
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / 'controller.lock').open('a') as lock:
         try:
@@ -636,10 +601,6 @@ def _prepare_levels(species, par, qc, options, directory):
     for level in ('l0', 'l1'):
         backend = qc.for_level(level) if hasattr(qc, 'for_level') else qc
         level_dir = directory / level
-        # During a restart an older, single-worker search may still own the trajectories.
-        for worker in level_dir.glob('association_worker*.py'):
-            while backend.check_qc(str(worker.with_suffix(''))) == 'running':
-                time.sleep(1)
         job = backend.qc_barrierless_fragments(species, previous)
         prepared = _wait_worker(backend, job)
         if prepared['status'] != 'normal':
@@ -807,7 +768,7 @@ def skip_covered_reactions(species):
     for association in getattr(species, 'bimol_associations', []):
         if not association.get('validated') or association.get('declared'):
             continue
-        products = association_products(association)
+        products = association['products']
         geom = association.get('endpoint_geometry')
         if geom is None:
             if len(products) != 1:

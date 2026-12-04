@@ -45,7 +45,7 @@ def methane_pair():
         fragA=a, fragB=b)
     parent.characterize()
     parent.energy, parent.zpe = -2., 0.
-    parent.bimol_associations = [dict(product=product, reactants=[a, b],
+    parent.bimol_associations = [dict(products=[product], reactants=[a, b],
         source_job='far_0000', start_distance=4., validated=True, level='L1')]
     return parent
 
@@ -220,7 +220,7 @@ def test_network_accepts_association_without_reaction_or_saddle():
 def test_duplicate_pose_products_select_one_lowest_product_without_extra_capture():
     species = methane_pair()
     other = copy.deepcopy(species.bimol_associations[0])
-    other['product'].energy -= .01
+    other['products'][0].energy -= .01
     other['source_job'] = 'far_0001'
     species.bimol_associations.extend([other, dict(other, validated=False)])
     network = BimolecularNetwork(species, {})
@@ -233,7 +233,7 @@ def test_duplicate_pose_products_select_one_lowest_product_without_extra_capture
 
 def test_mismatched_product_spin_is_not_exported_as_the_requested_surface():
     species = methane_pair()
-    species.bimol_associations[0]['product'].mult = 3
+    species.bimol_associations[0]['products'][0].mult = 3
     with pytest.raises(ValueError, match='multiplicity'):
         BimolecularNetwork(species, {})
 
@@ -288,7 +288,7 @@ def test_specified_chiral_reactant_keeps_both_diastereomers_without_global_mirro
     for index, smiles in enumerate(['[CH2][C@H](O)[C@H](O)C', '[CH2][C@@H](O)[C@H](O)C']):
         product = point(smiles, 2)
         analytic_data(product, -2.1-index*.01)
-        parent.bimol_associations.append(dict(product=product, reactants=[a, b],
+        parent.bimol_associations.append(dict(products=[product], reactants=[a, b],
             source_job=f'face_{index}', start_distance=4., validated=True, level='L1'))
     network = BimolecularNetwork(parent, {})
     assert len(network.associations) == 2
@@ -417,7 +417,7 @@ def test_identical_methyl_radicals_are_exported_with_event_rate_convention(tmp_p
         geom=np.vstack((a.geom, b.geom+[10., 0., 0.])), fragA=a, fragB=b)
     parent.characterize()
     parent.energy, parent.zpe = -2., 0.
-    parent.bimol_associations = [dict(product=product, reactants=[a, b],
+    parent.bimol_associations = [dict(products=[product], reactants=[a, b],
         source_job='methyl pair', validated=True, level='L1', start_distance=4.)]
     records = BimolecularNetwork(parent, {}).as_dict()
     writer = BimolecularMESS(parameters(tmp_path), records)

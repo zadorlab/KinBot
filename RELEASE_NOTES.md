@@ -22,7 +22,6 @@ Radical addition uses the ordinary `conformer_search` option for reverse
 beta scission. With it off, one structure per product configuration starts
 the search. With it on, the single L1 structure selected by KinBot for each
 product configuration starts its reverse search.
-The separate `bimol_adduct_conformers` setting has been removed.
 
 Before using an optimized addition product for reverse beta scission,
 KinBot checks its bonds, specified stereochemistry, and number of
@@ -231,33 +230,19 @@ unfinished, PES names the missing summary and preserves the pair calculation.
 
 ## Barrierless reactions from separated reactants
 
-New unforced approach optimizations use Sella in minimum mode, as do KinBot's
-bimolecular IRC endpoints. The existing atomic-step bound, force threshold
-and orientation budget remain in effect. Previously
-completed BFGS calculations remain usable and are not relabelled as Sella
-calculations. Ordinary molecular optimization settings are unchanged.
-An uphill optimizer step no longer rejects an otherwise converged unforced
-approach: Sella can raise the energy while relaxing intramolecular bonds
-before the fragments approach. The largest rise remains recorded for
-inspection. Saved minima and farther-distance checks are reclassified under
-this rule without repeating their calculations. This can recover products
-previously excluded by the optimizer-step rule. Finding an unforced approach
-in this finite search does not prove the absence of every entrance saddle.
+Select `barrierless` in `bimol_families` to optimize rotated reactants
+with Sella, starting at a minimum interfragment distance of 4 Å. KinBot
+submits one job per distinct L0 orientation and repeats each productive
+orientation at L1. It retains different products and applies the ordinary
+conformer, rotor and optional L2 calculations to them. The maximum atomic
+step limits how far the optimizer can move in one step. An uphill energy
+step alone does not rule out association.
 
-Select `barrierless` in `bimol_families` to optimize rigidly rotated
-reactants from a 4 Å minimum interfragment distance. KinBot submits one
-queue job per distinct L0 orientation, then checks each eligible orientation
-at L1. UMA workers use the global `fc_compile` option, which defaults to
-`false`. The controller combines their products in the order of the starting
-orientations. Distinct products receive ordinary conformer, rotor and
-optional L2 refinement. New searches write their results under
-`bimol/barrierless/`. KinBot also accepts the earlier family name
-`association`, including in `skip_families`, and reuses calculations in
-existing `bimol/association/` directories. The input options
-`bimol_barrierless_kwargs` and `bimol_barrierless_branching` also accept
-their earlier `bimol_association_*` spellings. Finite pose budgets and equal capture
-branching are explicit approximations. Keep earlier saddle searches so their
-unexpected connections remain available.
+The current calculation files are under `bimol/barrierless/`. Use
+`bimol_barrierless_kwargs` for the search settings. A finite set of orientations
+can miss products. If several products form, the default capture calculation
+assigns them equal fractions. The global `fc_compile` option defaults to
+`false`.
 
 A covalent adduct receives the ordinary hindered-rotor scans when
 `rotor_scan: 1`. If an L1 approach forms a product but repeating it from the
@@ -271,10 +256,8 @@ The complete configured product set identifies a channel, including repeated
 fragments, isotope labels and multiplicities. Validated barrierless channels
 prevent new reverse searches or L1 saddle refinements for identical products
 across the bimolecular families. A whole site search is skipped only when no
-other product configuration or fragment state can be lost. Older saddle jobs
-still load on restart, including unexpected connections. Earlier association
-minima are reclassified without repeating their optimizations; newly eligible
-L1 orientations are appended without renumbering completed poses.
+other product configuration or fragment state can be lost. KinBot retains
+previously found saddles on restart, including unexpected connections.
 
 For two separated products, the existing MESS abstraction program receives a
 PST barrier with its threshold at the higher separated endpoint E + ZPE.
@@ -285,12 +268,10 @@ apply only to bimolecular searches; ordinary molecular searches are unchanged.
 
 Association restarts use the existing scientific theory record. Matching
 records permit CPU/GPU, executable and resource changes while preserving
-method/model/grid checks and completed worker inputs. Older association
-input records without this scientific record require a fresh directory;
-existing results are retained. Supplied isotope and formal-charge arrays
+method, model, and grid checks on completed worker inputs. Supplied isotope and formal-charge arrays
 remain attached to identities, workers and product copies. Other charged
-pairs retain the approximate neutral capture model with a warning; an actual
-cation plus neutral H2 uses the same ion-induced-dipole model as H2 loss.
+pairs retain the approximate neutral capture model with a warning; a
+cation or anion plus neutral H2 uses the same ion-induced-dipole model as H2 loss.
 
 ## Find addition saddles by reverse beta scission
 

@@ -115,7 +115,7 @@ def test_concurrent_discovery_prepares_only_one_child(tmp_path, monkeypatch, mod
     monkeypatch.chdir(tmp_path)
     parent = methane_pair()
     source, par = enter_worker(tmp_path, monkeypatch, parent)
-    product = parent.bimol_associations[0]['product']
+    product = parent.bimol_associations[0]['products'][0]
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda mode: pes.add_well(
             source, parent, product, dict(par, bimol=mode)), modes))
@@ -132,7 +132,7 @@ def test_completed_association_without_any_ts_queues_molecular_search(
     source, par = enter_worker(tmp_path, monkeypatch, parent)
     monkeypatch.setattr(bimol, 'prepare_bimolecular_reactions', lambda *args: None)
     ReactionGenerator(parent, par, SimpleNamespace(), source).generate()
-    name = routing_name(parent.bimol_associations[0]['product'])
+    name = routing_name(parent.bimol_associations[0]['products'][0])
     assert (tmp_path/name/(name+'.json')).is_file()
     assert (tmp_path/'chemids').read_text().splitlines() == ['initial_pair', name]
     assert json.loads(Path('bimol_network.json').read_text())['transitions'] == []
@@ -142,7 +142,7 @@ def test_no_pes_mode_does_not_create_continuation_inputs(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     parent = methane_pair()
     assert not pes.add_well('not_opened.json', parent,
-                            parent.bimol_associations[0]['product'], {'pes': 0})
+                            parent.bimol_associations[0]['products'][0], {'pes': 0})
     assert list(tmp_path.iterdir()) == []
 
 
@@ -303,7 +303,7 @@ def test_kept_pair_and_molecular_child_preserve_their_input_type_and_units(tmp_p
     initial_input = initial_dir/(routing_name(initial)+'.json')
     monkeypatch.chdir(initial_dir)
     (tmp_path/'chemids').write_text(routing_name(initial)+'\n')
-    product = parent.bimol_associations[0]['product']
+    product = parent.bimol_associations[0]['products'][0]
     assert pes.add_well(initial_input, parent, product, Parameters(initial_input).par)
     monkeypatch.chdir(tmp_path)
     name = routing_name(product)
@@ -336,7 +336,7 @@ def test_completed_adduct_without_exits_preserves_capture_and_skips_descendant_m
     (initial_dir/'me').mkdir()
     initial_capture = initial_dir/'me/capture.out'
     initial_capture.write_text('saved bimolecular capture rates\n')
-    product = parent.bimol_associations[0]['product']
+    product = parent.bimol_associations[0]['products'][0]
     monkeypatch.chdir(initial_dir)
     assert pes.add_well(initial_input, parent, product, Parameters(initial_input).par)
     name = routing_name(product)
@@ -395,7 +395,7 @@ def test_kept_adduct_postprocessing_uses_current_pes_conditions(tmp_path, monkey
     initial_input = initial_dir/(routing_name(initial)+'.json')
     (tmp_path/'chemids').write_text(routing_name(initial)+'\n')
     monkeypatch.chdir(initial_dir)
-    product = parent.bimol_associations[0]['product']
+    product = parent.bimol_associations[0]['products'][0]
     assert pes.add_well(initial_input, parent, product, Parameters(initial_input).par)
     monkeypatch.chdir(tmp_path)
     name = routing_name(product)
@@ -436,7 +436,7 @@ def test_no_kinbot_uses_current_conditions_without_rewriting_the_saved_child(
     (tmp_path/'chemids').write_text(routing_name(initial)+'\n')
     monkeypatch.chdir(initial_dir)
     QuantumChemistry(Parameters(initial_input).par)
-    product = parent.bimol_associations[0]['product']
+    product = parent.bimol_associations[0]['products'][0]
     assert pes.add_well(initial_input, parent, product, Parameters(initial_input).par)
     Path('bimol_network.json').write_text(json.dumps(dict(
         nodes=[dict(id='adduct', kind='well', stationary_point=_species_data(product))],

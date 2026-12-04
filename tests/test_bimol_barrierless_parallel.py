@@ -126,39 +126,6 @@ def test_file_calculators_keep_distinct_workspaces(tmp_path, monkeypatch):
             assert len({str(Path(k['label']).parent / k['chk']) for k in kw}) == 4
 
 
-def test_interrupted_serial_pose_runs_again_without_overwriting_trajectory(tmp_path):
-    species = pair()
-    level = tmp_path/'association/l0'
-    pose = level/'p0000'
-    pose.mkdir(parents=True)
-    old_trajectory = pose/'opt.traj'
-    old_trajectory.write_bytes(b'partial trajectory')
-    prepared = dict(conformers_a=[species.fragA.geom.tolist()],
-                    conformers_b=[species.fragB.geom.tolist()])
-    jobs = []
-
-    def submit(species, job, payload):
-        jobs.append((job, payload))
-        if job.endswith('p0000/barrierless_pose'):
-            return  # Simulate a worker that exits before publishing a result.
-        atoms = barrierless._pose(species, prepared['conformers_a'], prepared['conformers_b'],
-                                  payload['seed'], payload['overrides']['distance'])
-        result = dict(converged=True, geometry=atoms.positions.tolist(), energy_eV=-1.,
-                      association_path_usable=True)
-        Path(job).parent.mkdir(parents=True)
-        Path(job + '_result.json').write_text(json.dumps(dict(status='normal', result=result)))
-
-    backend = SimpleNamespace(qc_barrierless_orientation=submit,
-                              check_qc=lambda job: 'normal' if Path(job + '_result.json').exists() else 'error')
-    report = barrierless.run_search(species, prepared['conformers_a'], prepared['conformers_b'],
-                                    None, level, dict(max_poses=2), prepared=prepared, backend=backend)
-    assert len(jobs) == 2
-    assert jobs[0][1]['directory'] == str(pose/'parallel')
-    assert jobs[0][1]['seed'] == report['poses'][0]['seed']
-    assert old_trajectory.read_bytes() == b'partial trajectory'
-    assert [row['kind'] for row in report['poses']] == ['failed', 'encounter']
-
-
 def test_concurrent_controller_stops_before_submitting_jobs(tmp_path, monkeypatch):
     import fcntl
     monkeypatch.chdir(tmp_path)

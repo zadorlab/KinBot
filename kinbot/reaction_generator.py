@@ -1304,9 +1304,8 @@ class ReactionGenerator:
             network.write_pesviewer()
             network.write_unique_ts()
             if self.par.get('pes'):
-                from kinbot.bimol_association import association_products
                 for association in getattr(self.species, 'bimol_associations', []):
-                    products = association_products(association)
+                    products = association['products']
                     if association.get('validated') and len(products) == 1:
                         pes.add_well(self.inp, self.species,
                                      products[0], self.par)

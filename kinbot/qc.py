@@ -1022,19 +1022,16 @@ class QuantumChemistry:
         import json
         from pathlib import Path
         from kinbot.bimol import _json
-        from kinbot.bimol_association import settings, L1_ORIENTATION_POLICY, search_directory, report_path
+        from kinbot.bimol_association import settings, SEARCH_DIRECTORY, read_report
         level = getattr(self, 'theory_level', None) or ('l1' if previous else 'l0')
         options = settings(self.par.get('bimol_barrierless_kwargs', {}))
-        directory = search_directory() / level
+        directory = SEARCH_DIRECTORY / level
         job = str(directory / 'barrierless_fragments')
-        report_file = report_path(directory)
+        report_file = directory / 'barrierless.json'
         if report_file.exists():
-            report = json.loads(report_file.read_text())
+            report = read_report(report_file)
             if report['options']['max_poses'] > options['max_poses']:
                 raise ValueError('Association pose budget was reduced below the saved calculation; use the recorded budget.')
-            if previous is not None and report.get('orientation_policy') != L1_ORIENTATION_POLICY:
-                raise ValueError('The saved L1 association search may have skipped orientations '
-                                 'after finding a product. Preserve its results and use a fresh directory.')
         values = self._bimol_template_values(job, species,
             calculator_kwargs=self._barrierless_calculator_kwargs(job, species))
         a = (previous['conformers_a'] if previous else

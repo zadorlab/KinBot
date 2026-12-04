@@ -76,7 +76,7 @@ def test_seeded_geometry_and_extended_budget_reuse_completed_minima(tmp_path, mo
 @pytest.mark.parametrize('level', ['l0', 'l1'])
 def test_worker_uses_assigned_level_and_fragment_multiplicities(tmp_path, monkeypatch, calculator, level):
     monkeypatch.chdir(tmp_path)
-    Path('input.json').write_text(json.dumps(dict(barrier_threshold=50., bimol_families=['association'],
+    Path('input.json').write_text(json.dumps(dict(barrier_threshold=50., bimol_families=['barrierless'],
         l0_profile=dict(calculator=calculator, method='hf', basis='sto-3g'),
         l1_profile=dict(calculator=calculator, method='b3lyp', basis='6-31g(d)'))))
     par = Parameters('input.json', show_warnings=False).par
@@ -113,11 +113,11 @@ def test_explicit_other_family_submits_no_association():
 
 def test_worker_failure_preserves_ordinary_search_and_legacy_qc(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    qc = NS(qc_barrierless_fragments=Mock(return_value='bimol/association/l0/search'),
+    qc = NS(qc_barrierless_fragments=Mock(return_value='bimol/barrierless/l0/search'),
             check_qc=Mock(return_value='error'))
     species = NS()
-    association.prepare(species, dict(bimol=1, bimol_families=['association'],
-        bimol_association_branching='equal'), qc)
+    association.prepare(species, dict(bimol=1, bimol_families=['barrierless'],
+        bimol_barrierless_branching='equal'), qc)
     assert species.bimol_associations == []
     qc.qc_barrierless_fragments.assert_called_once()
 
@@ -174,24 +174,6 @@ def test_sella_respects_an_explicit_approach_step_limit(tmp_path):
     assert 'Sella' in (tmp_path/'opt.log').read_text()
 
 
-def test_completed_earlier_minimum_is_not_relabelled_as_sella(tmp_path):
-    from ase.calculators.morse import MorsePotential
-    atoms = Atoms('H2', positions=[[0., 0., 0.], [0., 0., .74]])
-    atoms.info.update(charge=0, spin=1)
-    options = association.settings({})
-    association.minimize(atoms, MorsePotential(), tmp_path, options)
-    path = tmp_path/'minimum.json'
-    saved = json.loads(path.read_text())
-    saved.pop('optimizer')
-    path.write_text(json.dumps(saved))
-    original = path.read_bytes()
-    calculator = Mock()
-    _, result = association.minimize(atoms, calculator, tmp_path, options)
-    assert result['optimizer'] == 'BFGS'
-    assert not calculator.mock_calls
-    assert path.read_bytes() == original
-
-
 def test_sella_can_recover_its_radius_after_a_poor_step(tmp_path):
     # A smooth analytic cluster combines a weak approach with steep repulsion;
     # a smaller radius must not become a permanent limit for every later step.
@@ -222,9 +204,6 @@ def test_uphill_optimizer_iterate_does_not_reject_a_minimum(tmp_path):
     assert result['largest_energy_increase_eV'] > 1.e-5
     assert result['maximum_atomic_step_A'] <= .03500001
     path = tmp_path/'minimum.json'
-    saved = json.loads(path.read_text())
-    saved['association_path_usable'] = False
-    path.write_text(json.dumps(saved))
     original = path.read_bytes()
     _, reused = association.minimize(atoms, Mock(), tmp_path, options)
     assert reused['association_path_usable'] and reused['optimizer'] == 'Sella'
@@ -280,19 +259,6 @@ def test_budget_extension_checks_calculation_settings_before_reusing_minima(tmp_
     qc.par['calc_kwargs']['integral'] = 'SuperFineGrid'
     with pytest.raises(ValueError, match='calculation settings changed'):
         qc.qc_barrierless_fragments(species)
-    qc._write_bimol_job.assert_called_once()
-
-
-def test_old_finished_worker_does_not_bypass_path_reclassification(tmp_path, monkeypatch):
-    qc = configured_worker(tmp_path, monkeypatch)
-    old_job = 'bimol/association/l0/association_worker_0032_products'
-    qc.check_qc = Mock(side_effect=lambda job: 'normal' if job == old_job else 0)
-    report = Path('bimol/association/l0/association.json')
-    report.parent.mkdir(parents=True)
-    report.write_text(json.dumps(dict(status='finished', options=dict(max_poses=32),
-                                     product_policy='complete_product_sets')))
-    job = qc.qc_barrierless_fragments(pair())
-    assert job != old_job
     qc._write_bimol_job.assert_called_once()
 
 
@@ -398,8 +364,8 @@ def test_one_failed_product_does_not_abort_other_products(tmp_path, monkeypatch)
     species = pair()
     for report in reports.values():
         report.update(conformers_a=[species.fragA.geom], conformers_b=[species.fragB.geom])
-    association.prepare(species, dict(bimol=1, bimol_families=['association'],
-        bimol_association_branching='equal'), qc)
+    association.prepare(species, dict(bimol=1, bimol_families=['barrierless'],
+        bimol_barrierless_branching='equal'), qc)
     assert species.bimol_associations == [dict(product='valid')]
     assert qc.for_level.call_args_list[0].args == ('l0',)
     assert qc.for_level.call_args_list[1].args == ('l1',)
@@ -483,18 +449,6 @@ def test_success_does_not_skip_other_orientations(tmp_path, monkeypatch, level, 
     assert len(report['adducts']) == (1 if second_product == '[CH2]CO' else 2)
 
 
-def test_older_l1_worker_cannot_claim_all_orientations_were_tried(tmp_path, monkeypatch):
-    qc = configured_worker(tmp_path, monkeypatch, level='l1')
-    report = Path('bimol/association/l1/association.json')
-    report.parent.mkdir(parents=True)
-    report.write_text(json.dumps(dict(status='finished', options=dict(max_poses=32))))
-    qc.check_qc.return_value = 'normal'
-    with pytest.raises(ValueError, match='may have skipped orientations'):
-        qc.qc_barrierless_fragments(pair(), previous=dict(from_l0=True))
-    assert not qc.check_qc.called
-    assert not qc._write_bimol_job.called
-
-
 @pytest.mark.parametrize('status', ['normal', 'error'])
 def test_no_eligible_l0_adduct_does_not_create_an_l1_worker(
         tmp_path, monkeypatch, status):
@@ -518,7 +472,7 @@ def test_no_eligible_l0_adduct_does_not_create_an_l1_worker(
     species = pair()
     monkeypatch.setattr(association, 'run_search', lambda *a, **k: dict(adducts=[]))
     association.prepare(species,
-        dict(bimol=1, bimol_families=['association'], bimol_association_branching='equal'), QC())
+        dict(bimol=1, bimol_families=['barrierless'], bimol_barrierless_branching='equal'), QC())
     assert levels == ['l0']
     assert species.bimol_associations == []
 

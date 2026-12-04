@@ -1838,8 +1838,8 @@ def advance_pose_searches(species, par, qc):
                 search.get('calculation_failed') or search.get('traceback')
                 or any(item.get('traceback') for item in search.get('attempts', [])))
             if getattr(reaction, 'addition_fallback', False) and 'calculation_failed' not in search:
-                # Older workers could silently count a calculator exception as
-                # an exhausted pose. Keep any saddles, but verify missing routes.
+                # A PST estimate requires confirmation that the force searches ran
+                # without a calculator failure.
                 exhausted = False
             if (not exhausted and getattr(reaction, 'addition_fallback', False)
                     and state.get('submitted_attempt') is None):

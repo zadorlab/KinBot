@@ -182,7 +182,7 @@ def test_invalid_saddle_frequencies_do_not_cover_the_target(tmp_path, monkeypatc
 
 def test_independent_association_already_supplies_the_exact_target(tmp_path, monkeypatch):
     species, _, _, state, point = ready_product(tmp_path, monkeypatch)
-    species.bimol_associations = [dict(product=point, validated=True)]
+    species.bimol_associations = [dict(products=[point], validated=True)]
     assert not bimol_scission.missing_addition_products(species, state['reaction'])
 
 

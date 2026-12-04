@@ -613,13 +613,12 @@ class BimolecularNetwork:
         Keep one capture connection and use the lowest summed E + ZPE;
         retain every source calculation in the exported record.
         """
-        from kinbot.bimol_association import association_products
         from kinbot.product_states import check_product_spins
         groups = {}
         for record in getattr(self.species, 'bimol_associations', []):
             if not record.get('validated'):
                 continue
-            products = association_products(record)
+            products = record['products']
             fragments = record.get('reactants', [self.species.fragA, self.species.fragB])
             check_product_spins(products, self.species)
             if (not products or len(fragments) != 2
@@ -638,8 +637,8 @@ class BimolecularNetwork:
             groups.setdefault((reactant_id, product_id, self.species.mult), []).append(record)
         for (reactant_id, product_id, mult), records in sorted(groups.items()):
             selected = min(records, key=lambda item: sum(
-                point.energy + point.zpe for point in association_products(item)))
-            products = association_products(selected)
+                point.energy + point.zpe for point in item['products']))
+            products = selected['products']
             energy = sum(point.energy + point.zpe for point in products)
             node = self.nodes[product_id]
             if (energy - self.reference) * constants.AUtoKCAL < node['energy']:

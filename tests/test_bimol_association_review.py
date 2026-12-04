@@ -25,7 +25,7 @@ def association_product(substrate='C=C', site=0):
     product = StationaryPoint('association_product', species.charge, species.mult,
                               atom=species.atom, geom=np.asarray(seed['geom']))
     product.characterize()
-    species.bimol_associations = [dict(product=product, validated=True,
+    species.bimol_associations = [dict(products=[product], validated=True,
         reaction_energy_kcal=-20., start_distance=4.)]
     return species, par, product
 
@@ -102,9 +102,9 @@ def test_existing_search_is_restored_even_when_association_covers_its_target(
 
 
 @pytest.mark.parametrize('settings', [
-    dict(bimol=0, bimol_families=['association']),
+    dict(bimol=0, bimol_families=['barrierless']),
     dict(bimol=1, bimol_families=['abstraction']),
-    dict(bimol=1, bimol_families=['all'], skip_families=['association']),
+    dict(bimol=1, bimol_families=['all'], skip_families=['barrierless']),
 ])
 def test_unselected_association_does_not_modify_or_submit(settings):
     species = SimpleNamespace()

@@ -127,9 +127,8 @@ def create_summary_file(species, qc, par):
     promoted_parents = {getattr(reaction, 'search_parent', None)
                         for reaction in species.reac_obj} if par.get('bimol') else set()
     if par.get('bimol'):
-        from kinbot.bimol_association import association_products
         for association in getattr(species, 'bimol_associations', []):
-            product_points = association_products(association)
+            product_points = association['products']
             products = ' + '.join(routing_name(point) for point in product_points)
             if association.get('warning'):
                 s.append(f'# WARNING: {association["warning"]}')

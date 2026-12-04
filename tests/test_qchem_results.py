@@ -157,6 +157,22 @@ def test_qchem_interrupted_orientation_keeps_last_complete_geometry(tmp_path):
         reader_qchem.read_geom(path, Atoms('H2'))
 
 
+def test_qchem_short_irc_stops_before_returning_to_the_saddle(tmp_path):
+    path = tmp_path / 'ch4_oh.out'
+
+    def orientation(c_h, h_o):
+        return ('I     Atom           X                Y                Z\n'
+                f'1 C 0 0 0\n2 H {c_h} 0 0\n3 O {c_h + h_o} 0 0\n')
+    path.write_text(orientation(1.399, 1.111) +
+                    ' IRC -- maximum number of cycles reached.\n' +
+                    orientation(1.273, 1.239) + ' Starting direction for rxn path = 1\n' +
+                    orientation(1.105, 1.757) + ' IRC -- convergence criterion reached.\n')
+    for stop_at_limit, expected in ((True, 1.399), (False, 1.105)):
+        coords = reader_qchem.read_geom(path, Atoms('CHO'), irc=True,
+                                       stop_at_irc_limit=stop_at_limit)
+        assert coords[1, 0] == pytest.approx(expected)
+
+
 def test_verbose_b3lyp_keeps_total_energy(tmp_path):
     calc = QChem(label=str(tmp_path / 'ethane'), method='B3LYP', jobtype='sp')
     (tmp_path / 'ethane.out').write_text(

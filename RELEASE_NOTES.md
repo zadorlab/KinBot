@@ -376,10 +376,12 @@ KinBot can retain them as bound complexes. Missing or false convergence records
 omit the optional complex; they do not change the allowance for early IRC
 termination.
 
-Q-Chem's own bimolecular IRC worker now calculates harmonic frequencies and
-ZPE at each optimized endpoint before publishing a complete result. Failed
-endpoint optimizations or frequency calculations remain errors. Ordinary
-unimolecular Q-Chem workers retain their existing behavior.
+Q-Chem follows both directions from the saddle in one output file. If the
+requested direction reaches its step limit, the bimolecular worker takes
+the last geometry on that side, before Q-Chem returns to the saddle.
+KinBot then optimizes that structure and calculates its energy, harmonic
+frequencies and ZPE. A failed optimization or frequency calculation is
+reported as an error.
 
 For earlier Q-Chem runs that saved only the energy of a van der Waals
 complex, rerun the calculation in a fresh directory to obtain the frequencies

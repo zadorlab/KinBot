@@ -127,6 +127,8 @@ def test_qchem_endpoint_worker_publishes_harmonic_properties(
     monkeypatch.setattr(qchem, 'QChem', FakeQChem)
     monkeypatch.setattr(utils, 'iowait', lambda *args: None)
     def last_geometry(name, *args, **kwargs):
+        if kwargs.get('irc'):
+            assert kwargs['stop_at_irc_limit'] == bimol
         if failure == 'opt' and name == 'irc_F_prod.out':
             return optimized * 1.1
         return optimized.copy()
@@ -139,6 +141,7 @@ def test_qchem_endpoint_worker_publishes_harmonic_properties(
         qc_command='unused', ppn=1, bimol=bimol)
     exec(compile(script, 'irc_F.py', 'exec'), {})
     db = connect('kinbot.db')
+    assert ('energy' in db.get(name='irc_F').data) == (not bimol and failure != 'partial_irc')
     rows = list(db.select(name='irc_F_prod'))
     assert len(rows) == 1
     row = rows[0]

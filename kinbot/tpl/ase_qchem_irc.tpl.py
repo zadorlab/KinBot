@@ -27,15 +27,19 @@ try:
     mol.calc.command = f'{qc_command} -nt {ppn} PREFIX.inp PREFIX.out {{scratch}}'
     # A failed launch must not recover coordinates from an earlier IRC.
     Path(logfile).unlink(missing_ok=True)
+    data = {{'status': 'normal'}}
     try:
         e = mol.get_potential_energy()
         iowait(logfile, 'qchem')
     except RuntimeError:
         # A stopped IRC can still have moved far enough to identify this side.
-        data = {{'status': 'normal'}}
+        pass
     else:
-        data = {{'status': 'normal', 'energy': e}}
-    path_geom = reader_qchem.read_geom(logfile, mol, irc=True)
+        # The last energy can belong to the other side. Bimolecular rates use
+        # the energy calculated below for each relaxed structure.
+        if not {bimol}:
+            data['energy'] = e
+    path_geom = reader_qchem.read_geom(logfile, mol, irc=True, stop_at_irc_limit={bimol})
     # Q-Chem also prints the initial saddle before taking its first IRC step.
     if proper_rmsd(mol.positions, path_geom) <= 1.e-5:
         raise ValueError('The IRC has no geometry displaced from the saddle.')

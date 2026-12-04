@@ -9,16 +9,17 @@ from ase import Atoms
 logger = logging.getLogger('KinBot')
 
 
-def read_geom(outfile, mol=Atoms(), irc=False):
-    """Read the final geometry from a QChem output file.
-    """
+def read_geom(outfile, mol=Atoms(), irc=False, *, stop_at_irc_limit=False):
+    """Read the last complete geometry from a Q-Chem calculation."""
     last_complete = None
     coords = None
     with open(outfile) as handle:
         for line in handle:
             if 'I     Atom' in line:
                 coords = []
-            elif irc and 'IRC -- convergence criterion reached.' in line:
+            elif irc and ('IRC -- convergence criterion reached.' in line or
+                          (stop_at_irc_limit and 'IRC -- maximum number of cycles reached.' in line)):
+                # Q-Chem can print the saddle again and follow the opposite direction.
                 break
             elif coords is not None and '---------' not in line:
                 fields = line.split()

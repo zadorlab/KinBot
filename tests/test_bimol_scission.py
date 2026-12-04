@@ -168,6 +168,7 @@ def test_ordinary_scission_writes_constraints_at_l1(tmp_path, monkeypatch, calcu
 @pytest.mark.parametrize('reaction_class,smiles,reverse,fail_step', [
     (R12Cycloaddition, 'C1CO1', True, 1),          # One epoxide opening step per worker.
     (RAdditionMultipleBond, '[CH2]CO', True, 2),   # Several beta-scission steps per worker.
+    (RAdditionMultipleBond, '[CH2]CO', False, 1),  # Ordinary hydroxyethyl beta scission.
     (R12Cycloaddition, 'C1CO1', False, 1),         # Ordinary unimolecular ring opening.
 ])
 def test_fairchem_reverse_worker_records_sella_exception(
@@ -179,7 +180,7 @@ def test_fairchem_reverse_worker_records_sella_exception(
     qc = QuantumChemistry(par, profile_backend=True)
     qc.submit_qc = Mock(return_value=1)
     species = point(smiles, 1 if reaction_class is R12Cycloaddition else 2)
-    reaction = reaction_class(species, qc, par, [0, 1, 2], 'opening')
+    reaction = reaction_class(species, qc, par, list(np.arange(3)), 'opening')
     reaction.search_from_product = reverse
     monkeypatch.setattr(reac_family.modify_geom, 'modify_coordinates',
                         lambda *args, **kwargs: (True, species.geom))

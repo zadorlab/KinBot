@@ -95,6 +95,14 @@ def reverse_atoms(data):
 
 
 class TestBimolecularMESS(unittest.TestCase):
+    def test_refuses_network_written_before_abstraction_rotor_symmetry_fix(self):
+        with TemporaryDirectory() as directory:
+            par = parameters(directory)
+            records = methanol_records()
+            records['schema_version'] = 3
+            with self.assertRaisesRegex(ValueError, 'requires bimol_network.json version 4.*Rerun'):
+                BimolecularMESS(par, records)
+
     def test_invalid_product_frequencies_do_not_remove_unrelated_channel(self):
         previous = Path.cwd()
         with TemporaryDirectory() as directory:

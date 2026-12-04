@@ -1,6 +1,9 @@
 from ase import units
 from ase import data
 
+# Version 4 stores the symmetry of a rotor across a transferring hydrogen.
+BIMOL_NETWORK_SCHEMA = 4
+
 AUtoKCAL = 627.5091809
 AUtoCM = 219474.63068
 CMtoKCAL = 0.0028591

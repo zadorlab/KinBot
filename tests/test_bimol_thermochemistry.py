@@ -58,7 +58,7 @@ class TestCanonicalThermochemistry(unittest.TestCase):
         self.assertEqual(data['transitions'][0]['degeneracy'], 3)
         self.assertIsNone(canonical['optical_counting']['remaining_multiplier'])
         self.assertFalse(data['rate_model_ready'])
-        self.assertEqual(data['schema_version'], 3)
+        self.assertEqual(data['schema_version'], 4)
         self.assertIn('raw harmonic', metadata['frequencies_semantics'])
         self.assertEqual(len(metadata['frequencies_cm-1']), 12)
         self.assertEqual(len(data['transitions'][0]['stationary_point']['frequencies']), 11)

@@ -697,7 +697,7 @@ class BimolecularNetwork:
             for connection in sorted(self.connections,
                                      key=lambda item: item['id'])]
         from kinbot.bimol_rate_models import prepare_models
-        return json_record({'schema_version': 3, 'energy_unit': 'kcal/mol',
+        return json_record({'schema_version': constants.BIMOL_NETWORK_SCHEMA, 'energy_unit': 'kcal/mol',
                 'rate_model_ready': False,
                 'rate_models': prepare_models(self),
                 'hir_selection': getattr(self, 'hir_selection', None),
@@ -763,7 +763,7 @@ class BimolecularNetwork:
                                 Atoms(point.atom, positions=point.geom),
                                 format='xyz')
                 metadata = {
-                    'schema_version': 3,
+                    'schema_version': constants.BIMOL_NETWORK_SCHEMA,
                     'id': transition['id'],
                     'level': ('L2' if self.par.get('high_level', 0)
                               else 'L1'),
@@ -823,7 +823,7 @@ class BimolecularNetwork:
                     json.dumps(metadata, indent=2, allow_nan=False) + '\n')
                 index.append(metadata)
             (staging / 'index.json').write_text(json.dumps(
-                {'schema_version': 3, 'unique_ts': index,
+                {'schema_version': constants.BIMOL_NETWORK_SCHEMA, 'unique_ts': index,
                  'hir_selection': getattr(self, 'hir_selection', None)},
                 indent=2, allow_nan=False) + '\n')
 

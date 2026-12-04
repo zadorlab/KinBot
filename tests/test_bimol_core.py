@@ -818,6 +818,16 @@ class TestBimol(unittest.TestCase):
         self.assertEqual(reaction.ts.atom[rotor[3]], 'H')
         self.assertNotEqual(rotor[0], 3)
         self.assertNotIn(3, rotor)
+        reaction.ts.wellorts = 1
+        symmetry.calculate_symmetry(reaction.ts)
+        donor, abstractor = rotor[1:3]
+        self.assertEqual(reaction.ts.sigma_int[donor][abstractor], 3)
+        self.assertEqual(reaction.ts.sigma_int[abstractor][donor], 3)
+        # Replacing a spectator H by D destroys that cyclic permutation.
+        reaction.ts.isotopes = [0] * reaction.ts.natom
+        reaction.ts.isotopes[rotor[0]] = 2
+        symmetry.calculate_symmetry(reaction.ts)
+        self.assertEqual(reaction.ts.sigma_int[donor][abstractor], 1)
 
     def test_terminal_transferred_hydrogen_preserves_rotor_axis(self):
         atom = ['H', 'C', 'O', 'H', 'H', 'H', 'H']

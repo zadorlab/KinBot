@@ -75,10 +75,10 @@ class TestBimolecularCountingContract(unittest.TestCase):
                     self.assertEqual(Path('bimol_network.json').read_bytes(), first)
                 data = json.loads(first)
                 index = json.loads(Path('bimol/unique_ts/index.json').read_text())
-                self.assertEqual(index['schema_version'], 3)
+                self.assertEqual(index['schema_version'], 4)
                 for transition in data['transitions']:
                     meta = json.loads((Path('bimol/unique_ts') / transition['id'] / 'metadata.json').read_text())
-                    self.assertEqual(meta['schema_version'], 3)
+                    self.assertEqual(meta['schema_version'], 4)
                     self.assertEqual(meta, next(m for m in index['unique_ts'] if m['id'] == transition['id']))
                     self.assertEqual(meta['thermochemistry'], transition['stationary_point']['thermochemistry'])
                     self.assertEqual(meta['site_counting'], transition['site_counting'])

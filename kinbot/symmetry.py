@@ -119,6 +119,11 @@ def calculate_symmetry(species):
         # Optical contributions are evaluated by the representation contract.
 
 
+def _top_order(labels):
+    """Number of equivalent substituents that a rotation can exchange."""
+    return len(labels) if len(set(labels)) == 1 else 1
+
+
 def _calculate_symmetry(species, external_atomid=None, internal_atomid=None):
     """
     Calculate the symmetry numbers (external and internal) and
@@ -197,12 +202,8 @@ def _calculate_symmetry(species, external_atomid=None, internal_atomid=None):
             nei2 = get_neighbors(species,j)
             nei2 = [internal_atomid[ni] for ni in nei2 if ni != li[-2]]
             if len(nei1) > 0 and len(nei2) > 0:
-                s1 = 1
-                if all([ati == nei1[0] for ati in nei1]):
-                    s1 = len(nei1)
-                s2 = 1
-                if all([ati == nei2[0] for ati in nei2]):
-                    s2 = len(nei2)
+                s1 = _top_order(nei1)
+                s2 = _top_order(nei2)
                 if any([all([bi[li[ai]][li[ai+1]] == 1 for bi in species.bonds]) for ai in range(len(li)-1)]): # single bond in all resonance isomers
                     if sigma_ext_contrib[i] > 1:
                         sigma_int[i][j] = s2
@@ -214,6 +215,20 @@ def _calculate_symmetry(species, external_atomid=None, internal_atomid=None):
                     #this info is used to decide whether a ring has external symmetry, see below
                     sigma_int_contrib[i] *= s1
                     sigma_int_contrib[j] *= s2
+
+    # The abstraction rotor omits the transferring H. Its donor--abstractor
+    # axis can be bent at H, so it need not occur in the linear bond chains.
+    changes = getattr(species, 'reac_bond', None)
+    if getattr(species, 'wellorts', 0) and np.shape(changes) == (natom, natom):
+        for _, i, j, _ in species.dihed:
+            if species.bond[i][j]:
+                continue
+            transfer = [h for h in get_neighbors(species, i) if species.atom[h] == 'H'
+                        and changes[i][h] * changes[j][h] < 0]
+            if len(transfer) == 1:
+                s1, s2 = (_top_order([internal_atomid[k] for k in get_neighbors(species, center)
+                                      if k != transfer[0]]) for center in (i, j))
+                sigma_int[i][j] = sigma_int[j][i] = lcm(s1, s2)
 
     # get all bond-centered symmetries
     for li in lin:

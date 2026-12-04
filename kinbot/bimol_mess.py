@@ -234,11 +234,11 @@ class RecordRenderer(MESS):
 class BimolecularMESS(RecordRenderer):
     def __init__(self, par, records):
         super().__init__(par, None)
-        if records.get('schema_version') != 3 or records.get('energy_unit') != 'kcal/mol':
-            raise ValueError('Bimolecular MESS requires version 3 calculation records with explicit units.')
-        if 'rate_models' not in records:
-            raise ValueError('These saved observations predate bimolecular rate-model selection. '
-                             'Restart KinBot in the calculation directory to write current records.')
+        if records.get('schema_version') != constants.BIMOL_NETWORK_SCHEMA:
+            raise ValueError(f'Bimolecular MESS requires bimol_network.json version {constants.BIMOL_NETWORK_SCHEMA}. '
+                             'Rerun the KinBot reaction search to write the current rotor symmetry numbers.')
+        if records.get('energy_unit') != 'kcal/mol' or 'rate_models' not in records:
+            raise ValueError('Incomplete bimol_network.json: rates require energies in kcal/mol and rate_models.')
         self.records = records
         self.nodes = {n['id']: n for n in records['nodes']}
         self.models = copy.deepcopy(records['rate_models'])

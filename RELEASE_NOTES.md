@@ -13,6 +13,11 @@ population. If KinBot finds a saddle for the same cleavage in either
 enantiomer, that saddle replaces the direct PST estimate for both. An
 explicit product complex keeps its own PST exit to separated fragments.
 
+Bimolecular MESS requires version 4 of `bimol_network.json`. Earlier
+files can store a symmetry number of 1 for a threefold H-abstraction rotor.
+Rerun KinBot with the reaction search enabled to regenerate the network before
+exporting MESS rates.
+
 Bimolecular MESS export rounds each bound-well energy to two decimals in
 kcal/mol before applying `correct_submerged`. Corrected transition states
 therefore cannot fall below their connected wells because of different
@@ -149,6 +154,10 @@ Keep remaining poses available after an archived saddle or failed refinement.
 Use ordinary fragment optimizations to compare allowed charge/spin states
 by final energy plus ZPE, replacing redundant spin single-point workers.
 Keep actual IRC connections, including unexpected products, in the network.
+
+For a rotor across a transferring hydrogen, count equivalent neighbours
+about the donor–abstractor axis on each side, omitting that hydrogen.
+The H–C···O–H rotor of the CH₄ + OH saddle has internal symmetry number 3.
 
 With `correct_submerged: 0`, preserve below-well pathways for MESS to diagnose.
 Bimolecular TS copies retain only C-H-C bridges confirmed at both endpoints

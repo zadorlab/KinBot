@@ -669,7 +669,7 @@ class BimolecularMESS(RecordRenderer):
             if not writer.mess_jobs:
                 continue
             if kind in ('direct_tst', 'two_ts'):
-                writer.par['mess_command'] = self.par.get('mess_abstraction_command', 'mess-abstraction')
+                writer.par['mess_command'] = self.par.get('mess_abstraction_command', constants.MESS_ABSTRACTION_COMMAND)
                 if (self.par['run_me'] and self.par['queuing'] == 'local'
                         and shutil.which(mess_command(writer.par)[0]) is None):
                     raise MESSExecutionError('Direct bimolecular TST needs the Argonne MESS abstraction executable. '

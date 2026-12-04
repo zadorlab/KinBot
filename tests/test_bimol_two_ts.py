@@ -12,8 +12,8 @@ import numpy as np
 
 from kinbot import constants
 from kinbot.bimol_mess import BimolecularMESS
-from kinbot.bimol_two_ts import header, read_rates, variational
-from tests.test_bimol_mess import add_complex, methanol_records, parameters
+from kinbot.bimol_two_ts import header, read_rates, read_states, variational
+from tests.test_bimol_mess import ABSTRACTION, add_complex, methanol_records, parameters
 
 
 @contextmanager
@@ -64,6 +64,16 @@ def set_product_energy(records, par, relative_kcal):
 
 
 class TestTwoTSSelection(unittest.TestCase):
+    def test_missing_mess_state_counts_identify_required_output(self):
+        with TemporaryDirectory() as directory:
+            micro = Path(directory) / 'states.micro'
+            for old_output in (None, 'state density, microcanonical rate constants:\n'):
+                if old_output is not None:
+                    micro.write_text(old_output)
+                with self.subTest(output=old_output), self.assertRaisesRegex(
+                        ValueError, r'microcanonical number of states.*mess_command.*2026\.9\.4'):
+                    read_states(micro, (0, 10, 1), 1)
+
     def test_asymptote_selection_ignores_binding_depth_and_reaction_direction(self):
         with TemporaryDirectory() as directory:
             par = parameters(directory)
@@ -161,7 +171,7 @@ class TestTwoTSSelection(unittest.TestCase):
             self.assertIn('--mess-command', script)
 
 
-@unittest.skipUnless(shutil.which('mess') and shutil.which('mess-abstraction'), 'MESS executables required')
+@unittest.skipUnless(shutil.which('mess') and shutil.which(ABSTRACTION), 'MESS executables required')
 class TestTwoTSMESS(unittest.TestCase):
     def test_reversing_reaction_preserves_rates_and_outer_selection(self):
         with TemporaryDirectory() as directory, workdir(Path(directory)):
@@ -268,7 +278,6 @@ class TestTwoTSMESS(unittest.TestCase):
                 # fixed by the same independent separated-fragment models.
                 np.testing.assert_allclose(actual[:, 1] / actual[:, 2], direct[:, 1] / direct[:, 2], rtol=3e-5)
             outer = np.loadtxt(Path('me') / (job['stem'] + '_outer.dat'))
-            from kinbot.bimol_two_ts import read_states
             import json
             config = json.loads(Path('me', job['stem'] + '_states.json').read_text())
             energy, combined = read_states(Path('me', job['stem'] + '_combined.micro'), config['grid'], 1)

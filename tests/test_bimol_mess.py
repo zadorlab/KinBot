@@ -22,6 +22,9 @@ from tests.test_bimol_counting_contract import saved_network
 from tests.counting_fixtures import methanol_data, saved_point
 
 
+ABSTRACTION = constants.MESS_ABSTRACTION_COMMAND
+
+
 def parameters(directory):
     path = Path(directory) / 'input.json'
     path.write_text(json.dumps(dict(barrier_threshold=200., me=0, high_level=0)))
@@ -29,8 +32,7 @@ def parameters(directory):
     par.update(TemperatureList=[300, 500, 1000], PressureList=[760],
                rotor_scan=1, high_level=0, epsilon=100., sigma=3.,
                queuing='local', me=1, run_me=1, uq_n=1, me_skip_vdW=0,
-               mess_command=shutil.which('mess') or 'mess',
-               mess_abstraction_command=shutil.which('mess-abstraction') or 'mess-abstraction')
+               mess_command=shutil.which('mess') or 'mess')
     return par
 
 
@@ -138,7 +140,7 @@ class TestBimolecularMESS(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    @unittest.skipUnless(shutil.which('mess-abstraction'), 'Argonne abstraction companion is not installed')
+    @unittest.skipUnless(shutil.which(ABSTRACTION), 'Argonne abstraction companion is not installed')
     def test_fragment_and_atom_order_leave_all_three_rate_models_unchanged(self):
         previous = Path.cwd()
         with TemporaryDirectory() as directory:
@@ -425,7 +427,7 @@ class TestBimolecularMESS(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'projected frequencies'):
             RecordRenderer.members(bad)
 
-    @unittest.skipUnless(shutil.which('mess-abstraction'), 'Argonne abstraction companion is not installed')
+    @unittest.skipUnless(shutil.which(ABSTRACTION), 'Argonne abstraction companion is not installed')
     def test_actual_mess_matches_independent_saved_hir_calculation(self):
         previous = Path.cwd()
         with TemporaryDirectory() as directory:
@@ -446,7 +448,7 @@ class TestBimolecularMESS(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    @unittest.skipUnless(shutil.which('mess-abstraction'), 'Argonne abstraction companion is not installed')
+    @unittest.skipUnless(shutil.which(ABSTRACTION), 'Argonne abstraction companion is not installed')
     def test_labelled_replicas_equal_one_unlabelled_contribution(self):
         with TemporaryDirectory() as directory:
             par = parameters(directory)
@@ -506,7 +508,7 @@ class TestBimolecularMESS(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    @unittest.skipUnless(shutil.which('mess-abstraction'), 'Argonne abstraction companion is not installed')
+    @unittest.skipUnless(shutil.which(ABSTRACTION), 'Argonne abstraction companion is not installed')
     def test_absolute_capture_matches_c6_formula_for_hir_and_mc(self):
         from ase import Atoms
         from scipy.constants import physical_constants, k
@@ -528,7 +530,7 @@ class TestBimolecularMESS(unittest.TestCase):
                 text += ''.join(writer.bimolecular(dict(id=name, fragment_data=pair), ref) for name in ('R', 'P'))
                 text += 'Barrier capture\n' + writer.pst(pair, ref, 2)
                 Path(directory, 'capture.inp').write_text(text)
-                run = subprocess.run([shutil.which('mess-abstraction'), 'capture.inp'], cwd=directory,
+                run = subprocess.run([writer.par['mess_abstraction_command'], 'capture.inp'], cwd=directory,
                                      capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 masses = [Atoms(d['atom']).get_masses().sum() for d in pair]

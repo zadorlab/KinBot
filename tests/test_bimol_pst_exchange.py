@@ -9,7 +9,7 @@ import pytest
 from kinbot.bimol_mess import BimolecularMESS, RecordRenderer
 from kinbot.bimol_network import _species_data
 from kinbot.mess import MESS
-from tests.test_bimol_mess import methanol_records, parameters, rates
+from tests.test_bimol_mess import ABSTRACTION, methanol_records, parameters, rates
 from tests.test_complex_mess import species
 
 
@@ -28,7 +28,7 @@ def test_event_rate_for_methyl_capture(tmp_path, other, divisor):
     blocks = [molecular._phase_space_models(fragments, 'C2H6' if other == 'CH3' else 'C1H4', 0., 0., 1., 1.),
               bimol.pst(data, reference, 1)]
     assert [symmetry_factor(block) for block in blocks] == [divisor, divisor]
-    if not shutil.which('mess-abstraction'):
+    if not shutil.which(ABSTRACTION):
         pytest.skip('MESS abstraction executable required for rate comparison')
     header = ('TemperatureList[K] 300 500 1000\nAtomDistanceMin[angstrom] 0.5\n'
               'RateOutput capture.out\nLogOutput capture.log\n')
@@ -37,7 +37,7 @@ def test_event_rate_for_methyl_capture(tmp_path, other, divisor):
     coefficients = []
     for block in blocks:
         (tmp_path/'capture.inp').write_text(header + 'Barrier capture\n' + block)
-        subprocess.run(['mess-abstraction', 'capture.inp'], cwd=tmp_path, check=True,
+        subprocess.run([par['mess_abstraction_command'], 'capture.inp'], cwd=tmp_path, check=True,
                        capture_output=True, timeout=30)
         coefficients.append(rates(tmp_path/'capture.out')[:, 1])
     assert coefficients[1] == pytest.approx(coefficients[0], rel=.005)

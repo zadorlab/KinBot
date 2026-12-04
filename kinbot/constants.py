@@ -1,6 +1,9 @@
 from ase import units
 from ase import data
 
+# Executable installed alongside MESS for direct bimolecular rates.
+MESS_ABSTRACTION_COMMAND = 'abstraction'
+
 # Version 4 stores the symmetry of a rotor across a transferring hydrogen.
 BIMOL_NETWORK_SCHEMA = 4
 

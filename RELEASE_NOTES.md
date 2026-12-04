@@ -437,7 +437,12 @@ labels and stereochemistry.
 
 `mess_command` runs MESS for the explicit wells and for the two-surface
 state counts. `mess_abstraction_command` selects the Argonne abstraction
-program for direct and two-transition-state thermal rates. KinBot writes a
+program (default `abstraction`) for direct and two-transition-state thermal rates.
+With `me_skip_vdW: 1` and a bound complex, the two-transition-state model
+requires a `mess` executable that writes the barrier state-count table headed
+`microcanonical number of states:` in its microcanonical output. This model
+was tested with the September 4, 2026 Argonne distribution (2026.9.4).
+The November 2022 build reviewed for this release lacks the table. KinBot writes a
 separate MESS job for each connected set of wells and lists the accepted
 jobs and omitted channels in `me/bimol_models.json`.
 

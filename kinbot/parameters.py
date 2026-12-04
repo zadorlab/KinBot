@@ -66,8 +66,7 @@ class Parameters:
             'family_restrict': 0, 
             # Which reaction families to include in the search bimolecular reactions
             'bimol_families': ['all'],
-            # Legacy L0 overrides. Empty backend/command inherit the ordinary
-            # QC settings; bimolecular exploration defaults to Gaussian AM1.
+            # An empty L0 calculator or command inherits the global setting.
             'l0_qc': '',
             'l0_method': 'am1',
             'l0_basis': '',
@@ -397,7 +396,7 @@ class Parameters:
             # MESS specific keywords
             # Executable and optional arguments; quote paths that contain spaces.
             'mess_command': 'mess',
-            'mess_abstraction_command': 'mess-abstraction',  # Argonne direct bimolecular TST executable
+            'mess_abstraction_command': constants.MESS_ABSTRACTION_COMMAND,  # Argonne direct bimolecular TST executable
             'TemperatureList': [300. + 100. * i for i in range(18)],
             'PressureList': [7.6, 76., 760., 7600., 76000.],
             'EnergyStepOverTemperature': .2,

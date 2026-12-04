@@ -149,6 +149,13 @@ energies; it does not raise an inner TS merely because it lies below the
 separated fragments. This option does not add support for a MESS barrier
 between two sets of separated reactants and products.
 
+For bimolecular H abstraction with at least one bound complex, `me_skip_vdW: 1`
+combines the H-transfer saddle with an outer capture surface. This requires
+`mess` with barrier state counts in its microcanonical output and the Argonne
+`abstraction` executable for thermal rates. Both were tested with MESS 2026.9.4.
+The November 2022 build lacks these state counts. Use `mess_command` and
+`mess_abstraction_command` to specify executable paths if needed.
+
 Bimolecular MESS export rounds bound-well energies to two decimals in
 kcal/mol before applying `correct_submerged`, so the raised TS uses the
 energy actually written for its connected wells. Saved calculation energies

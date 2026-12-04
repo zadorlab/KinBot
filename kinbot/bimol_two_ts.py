@@ -77,7 +77,14 @@ def state_input(stem, models, mass, grid, limit):
 
 
 def read_states(filename, grid, count):
-    section = Path(filename).read_text().split('microcanonical number of states:', 1)[1]
+    path = Path(filename)
+    heading = 'microcanonical number of states:'
+    section = path.read_text().partition(heading)[2] if path.is_file() else ''
+    if not section:
+        raise ValueError(f'{path}: MESS did not write the "{heading}" table required for '
+                         'the two-transition-state model (me_skip_vdW: 1). Set mess_command '
+                         'to a build that writes barrier state counts, such as Argonne MESS '
+                         '2026.9.4. The November 2022 build lacks this table.')
     rows = []
     for line in section.splitlines()[2:]:
         if not line.strip():
@@ -159,6 +166,9 @@ def run_model(input_file, command, state_command):
             subprocess.run(executable + [filename], cwd=directory, stdout=handle,
                            stderr=subprocess.STDOUT, check=True)
 
+    # An older MESS build may exit successfully without writing state counts.
+    # Only accept output from this execution.
+    (directory / (stem + '_states.micro')).unlink(missing_ok=True)
     run(stem + '_states.inp', state_command)
     energies, counts = read_states(directory / (stem + '_states.micro'), config['grid'], len(config['branches']) + 1)
     # At an exact threshold MESS may print a tiny negative interpolation
@@ -184,6 +194,7 @@ def run_model(input_file, command, state_command):
     text = prefix + state_input(stem + '_combined', [variational(models['inner'], outer=models['outer'])],
                                 mass, config['grid'], config['limit'])
     (directory / f'{stem}.inp').write_text(text)
+    (directory / (stem + '_combined.micro')).unlink(missing_ok=True)
     run(stem + '.inp', state_command)
     combined_grid, effective = read_states(directory / (stem + '_combined.micro'), config['grid'], 1)
     if not np.array_equal(combined_grid, energies):
@@ -214,11 +225,14 @@ def run_model(input_file, command, state_command):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mess-command', default='mess-abstraction')
+    parser.add_argument('--mess-command', default=constants.MESS_ABSTRACTION_COMMAND)
     parser.add_argument('--state-command', default='mess')
     parser.add_argument('input')
     args = parser.parse_args()
-    run_model(args.input, shlex.split(args.mess_command), shlex.split(args.state_command))
+    try:
+        run_model(args.input, shlex.split(args.mess_command), shlex.split(args.state_command))
+    except ValueError as error:
+        parser.exit(1, f'{error}\n')
 
 
 if __name__ == '__main__':

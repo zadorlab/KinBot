@@ -89,6 +89,22 @@ def test_atomic_product_requires_no_vibrational_modes():
         association.check_product(product, canonical_identity(product)['id'], 50.)
 
 
+def test_methanol_barrierless_well_gets_its_co_rotor_scan():
+    from kinbot.hindered_rotors import HIR
+
+    methyl, hydroxyl = point('[CH3]', 2), point('[OH]', 2)
+    pair = NS(atom=[*methyl.atom, *hydroxyl.atom], charge=0, mult=1, fragA=methyl, fragB=hydroxyl)
+    coordinates = point('CO', 1).geom[[0, 2, 3, 4, 1, 5]]
+    methanol = association._product_endpoint(pair, coordinates)
+    assert len(methanol.dihed) == 1
+    assert set(methanol.dihed[0][1:3]) == {0, 4}
+    qc = NS(qc='gauss', qc_hir=Mock(return_value='scan'))
+    hir = HIR(methanol, qc, dict(nrotation=12, plot_hir_profiles=0, rotor_0_test=1))
+    hir.generate_hir_geoms(coordinates, rigid=False)
+    assert qc.qc_hir.call_count == 12
+    assert hir.scan_jobs == [['scan'] * 12]
+
+
 def test_fragmented_product_preparation_uses_and_reuses_ordinary_optimizations(tmp_path, monkeypatch):
     from kinbot.bimol import _endpoint_configuration
     from tests.test_bimol_product_spins import CompletedQC, CompletedOptimization

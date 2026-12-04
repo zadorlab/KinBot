@@ -44,7 +44,7 @@ def covered_product_keys(species):
 
 
 def _product_endpoint(species, geom):
-    point = StationaryPoint('association_product', species.charge, species.mult,
+    point = StationaryPoint('barrierless_well', species.charge, species.mult,
         atom=species.atom, geom=np.asarray(geom))
     from kinbot.bimol_scission import _fragment_labels
     _fragment_labels(species, point)

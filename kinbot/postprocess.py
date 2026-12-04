@@ -131,8 +131,9 @@ def create_summary_file(species, qc, par):
         for association in getattr(species, 'bimol_associations', []):
             product_points = association_products(association)
             products = ' + '.join(routing_name(point) for point in product_points)
-            if association.get('declared'):
+            if association.get('warning'):
                 s.append(f'# WARNING: {association["warning"]}')
+            if association.get('declared'):
                 s.append(f'DECLARED_PST {products}; reaction E + ZPE '
                          f'{association["reaction_energy_kcal"]:.2f} kcal/mol; '
                          'PST assigned after unsuccessful addition searches.')

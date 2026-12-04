@@ -16,7 +16,7 @@ from kinbot.stationary_pt import StationaryPoint
 from tests.test_bimol_addition import point
 from tests.test_bimol_addition_mess import analytic_data, association_records
 from tests.test_bimol_association_mess import (capture_records, competing_records,
-                                            methane_pair, metadata)
+                                            abstraction_pair, methane_pair, metadata)
 from tests.test_bimol_mess import parameters
 from tests.test_bimol_observed_network import migration_network
 
@@ -104,6 +104,28 @@ def test_independent_association_to_one_diastereomer_does_not_mask_other_declara
     assert WARNING in '\n'.join(writer.warnings)
     fractions = metadata()['association_capture_allocation'][0]['direct_adducts']
     assert [record['fraction'] for record in fractions] == [.5, .5]
+
+
+@pytest.mark.parametrize('reactants', [methane_pair, abstraction_pair])
+def test_farther_check_warning_reaches_summary_and_each_capture_model(tmp_path, monkeypatch, reactants):
+    monkeypatch.chdir(tmp_path)
+    species = reactants()
+    approach = species.bimol_associations[0]
+    warning = 'L1 pose p0002 from 4.00 A formed the product. 0 of 1 checks from 4.50 A confirmed the same product.'
+    approach.update(warning=warning, farther_approach_confirmed=False, reaction_energy_kcal=-27.)
+    postprocess.create_summary_file(species, SimpleNamespace(qc='fc'), dict(bimol=1, high_level=0))
+    assert f'# WARNING: {warning}' in Path(f'summary_{routing_name(species)}.out').read_text()
+    # A redundant PST estimate cannot overwrite the unforced approach or its warning.
+    species.bimol_associations.extend([declared(approach),
+        dict(approach, farther_approach_confirmed=True, warning=None)])
+    writer = BimolecularMESS(parameters(tmp_path), BimolecularNetwork(species, {}).as_dict())
+    writer.write_input()
+    assert writer.warnings == [warning]
+    job, = writer.mess_jobs
+    text = Path('me', job['stem']+'.inp').read_text()
+    assert f'! WARNING: {warning}' in text
+    assert WARNING not in text
+    assert 'Core PhaseSpaceTheory' in text
 
 
 def test_summary_warns_without_claiming_a_separated_approach(tmp_path, monkeypatch):

@@ -710,13 +710,9 @@ def prepare_product(species, candidate, report, par, qc, options, optimizations=
     optimizations = [] if optimizations is None else optimizations
     checks = [item for item in report.get('approach_checks', [])
               if item['product'] == expected]
-    farther_confirmed = any(item.get('farther_result', {}).get('association_path_usable')
-        and item['farther_result'].get('identity', {}).get('id') == expected for item in checks)
-    if not farther_confirmed:
-        logger.warning('Association product %s formed from %.2f A, but the farther '
-                       'L1 approach did not confirm the same product. Check the '
-                       'saved approach trajectories and long-range calculator behavior.',
-                       expected, options['distance'])
+    confirmed = sum(1 for check in checks
+                    if check.get('farther_result', {}).get('association_path_usable')
+                    and check['farther_result'].get('identity', {}).get('id') == expected)
     point = _product_endpoint(species, candidate['geometry'])
     threshold = par.get('imagfreq_threshold', 50.)
     import networkx as nx
@@ -756,6 +752,16 @@ def prepare_product(species, candidate, report, par, qc, options, optimizations=
                              if all(opt is not old for old in optimizations))
     if product_key(products) == product_key([species.fragA, species.fragB]):
         raise ValueError('Ordinary product optimization returned the original reactants.')
+    warning = None
+    if not checks or confirmed < len(checks):
+        names = ' + '.join(routing_name(product) for product in products)
+        warning = f'L1 pose p{candidate["pose"]:04d} from {options["distance"]:.2f} A formed {names}. '
+        if checks:
+            warning += (f'{confirmed} of {len(checks)} checks from {options["check_distance"]:.2f} A '
+                        'confirmed the same product.')
+        else:
+            warning += 'No farther-start result is available.'
+        logger.warning('%s', warning)
     return dict(products=products, reactants=[species.fragA, species.fragB],
         source_job=products[0].source_job if len(products) == 1 else None,
         source_jobs=[product.source_job for product in products],
@@ -766,7 +772,7 @@ def prepare_product(species, candidate, report, par, qc, options, optimizations=
         reaction_energy_kcal=(sum(p.energy+p.zpe for p in products)
                               -species.energy-species.zpe)*constants.AUtoKCAL,
         approach=report['poses'][candidate['pose']],
-        farther_approach_confirmed=farther_confirmed)
+        farther_approach_confirmed=bool(confirmed), warning=warning)
 
 
 def _abstraction_bond_orders(species, point, data):

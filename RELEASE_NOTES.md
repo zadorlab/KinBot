@@ -260,7 +260,9 @@ branching are explicit approximations. Keep earlier saddle searches so their
 unexpected connections remain available.
 
 A covalent adduct receives the ordinary hindered-rotor scans when
-`rotor_scan: 1`.
+`rotor_scan: 1`. If an L1 approach forms a product but repeating it from the
+larger starting separation does not confirm that product, KinBot keeps the
+PST reaction and prints the result of the check in the summary and MESS input.
 
 The search also retains reactions ending in separate molecules, such as
 H abstraction. KinBot optimizes each product through its existing fragment

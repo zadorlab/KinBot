@@ -105,7 +105,8 @@ def test_methanol_barrierless_well_gets_its_co_rotor_scan():
     assert hir.scan_jobs == [['scan'] * 12]
 
 
-def test_fragmented_product_preparation_uses_and_reuses_ordinary_optimizations(tmp_path, monkeypatch):
+@pytest.mark.parametrize('farther', [(), (False,), (False, True), (True,)])
+def test_fragmented_product_preparation_uses_and_reuses_ordinary_optimizations(tmp_path, monkeypatch, farther):
     from kinbot.bimol import _endpoint_configuration
     from tests.test_bimol_product_spins import CompletedQC, CompletedOptimization
     class QC(CompletedQC):
@@ -122,8 +123,20 @@ def test_fragmented_product_preparation_uses_and_reuses_ordinary_optimizations(t
     qc = QC(tmp_path)
     qc.qc = 'fc'
     pool = []
-    record = association.prepare_product(species, candidate, dict(poses=[{}]),
+    checks = [dict(product=candidate['identity']['id'], farther_result=dict(
+        association_path_usable=True, identity=candidate['identity'] if hit else canonical_identity(species)))
+        for hit in farther]
+    record = association.prepare_product(species, candidate, dict(poses=[{}], approach_checks=checks),
         qc.par, qc, association.settings({}), optimizations=pool)
+    if record['warning']:
+        assert record['warning'].startswith('L1 pose p0000 from 4.00 A')
+    if not farther:
+        assert 'No farther-start result' in record['warning']
+    elif not all(farther):
+        assert f'{sum(farther)} of {len(farther)} checks from 4.50 A' in record['warning']
+    else:
+        assert record['warning'] is None
+    assert record['farther_approach_confirmed'] == any(farther)
     assert len(record['products']) == 2 and len(record['source_jobs']) == 2
     assert association.product_key(record['products']) == association.product_key(products)
     assert record['product_spin_selection']['selected_combination'] == [0, 1]

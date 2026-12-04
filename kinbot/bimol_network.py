@@ -22,6 +22,14 @@ from kinbot.counting_contract import site_counting
 from kinbot.reaction_path import compare_pathways, reaction_path_id
 
 
+def capture_warning(records):
+    # Once a product has formed in an approach calculation, the warning about
+    # assigning PST solely from a stable adduct no longer applies to its rate.
+    approaches = [record for record in records if not record.get('declared')]
+    return ' '.join(dict.fromkeys(record['warning'] for record in approaches or records
+                                  if record.get('warning'))) or None
+
+
 def _digest(value):
     return hashlib.sha1(value.encode()).hexdigest()[:10]
 
@@ -650,9 +658,7 @@ class BimolecularNetwork:
                 product=product_id, multiplicity=int(mult),
                 source_job=selected.get('source_job'),
                 declared=all(record.get('declared', False) for record in records),
-                warning='; '.join(dict.fromkeys(record['warning'] for record in records
-                    if record.get('warning'))) if all(record.get('declared', False)
-                    for record in records) else None,
+                warning=capture_warning(records),
                 observations=[{key: value for key, value in record.items()
                                if key not in {'product', 'products', 'reactants'}} for record in records]))
             self._add_connection(reactant_id, product_id, 'association')

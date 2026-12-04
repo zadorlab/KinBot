@@ -107,7 +107,7 @@ def ensemble(points, population):
 
 def prepare_models(network):
     """One complex population per fragment pair; one model per chemical path."""
-    from kinbot.bimol_network import _species_data
+    from kinbot.bimol_network import _species_data, capture_warning
     mc = bool(network.par.get('multi_conf_tst'))
     population = network.par.get('optical_population', 'specified')
     warnings, complexes, pathways = [], [], []
@@ -244,8 +244,7 @@ def prepare_models(network):
                                                  *original['observations']]
             associations[key]['declared'] = (associations[key].get('declared', False)
                                             and original.get('declared', False))
-            if not associations[key]['declared']:
-                associations[key]['warning'] = None
+            associations[key]['warning'] = capture_warning(associations[key]['observations'])
     for message in warnings:
         logger.warning('Bimolecular rate model omitted: %s Calculation observations retained.', message)
     models = dict(complexes=complexes, pathways=pathways, warnings=warnings,

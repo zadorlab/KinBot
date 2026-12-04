@@ -212,8 +212,11 @@ class HydrogenTransfer(Calculator):
                             forces=np.array([g1, -g1+g2, -g2]))
 
 
-def test_real_hydrogen_transfer_reaches_h2_and_recovers_the_saddle(tmp_path):
-    atoms = Atoms('CHH', positions=[[0, 0, 0], [1.09, 0, 0], [4.21, 0, 0]])
+@pytest.mark.parametrize('axis', [[1., 0., 0.], [-.22909416, -.93678983, .26446300]])
+def test_real_hydrogen_transfer_reaches_h2_and_recovers_the_saddle(tmp_path, axis):
+    # Rotating a linear molecule must preserve both degenerate bending modes.
+    line = np.asarray(axis) / np.linalg.norm(axis)
+    atoms = Atoms('CHH', positions=np.outer([0., 1.09, 4.21], line))
     atoms.info.update(charge=0, spin=3)
     settings = dict(bimol.DEFAULTS, sella_fmax=.001, sella_steps=100)
     candidates, metadata = bimol._force_path(atoms, [[2, 1]], [[1, 0]],

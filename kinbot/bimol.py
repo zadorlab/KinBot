@@ -1158,8 +1158,13 @@ def _refine_candidate(candidate, charge, mult, calculator, settings,
     if error:
         result['error'] = error
     if converged:
-        optimizer.pes.diag()
         free = optimizer.pes.get_Ufree()
+        if len(atoms) > 2 and free.shape[1] == 3 * len(atoms) - 5:
+            # A linear molecule has two degenerate bends. The iterative
+            # Hessian update can give a bend a spurious negative curvature.
+            optimizer.pes.diag(gamma=0., threepoint=True)
+        else:
+            optimizer.pes.diag()
         projected = optimizer.pes.get_HL_projected(free)
         result['sella_order'] = int(np.count_nonzero(projected.evals < 0.))
         if result['sella_order'] == 1:

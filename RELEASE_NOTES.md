@@ -161,6 +161,8 @@ such as the ends of the crotyl radical, still start separate searches.
 A bent two-coordinate radical approaches from outside its bond angle.
 `bimol_search_kwargs.max_poses` limits the orientations per site and
 reactant-conformer pair (default 16), covering both faces of planar radicals.
+Linear polyatomic L0 saddles use a full projected Hessian for the final
+count of imaginary modes.
 
 For a rotor across a transferring hydrogen, count equivalent neighbours
 about the donor–abstractor axis on each side, omitting that hydrogen.

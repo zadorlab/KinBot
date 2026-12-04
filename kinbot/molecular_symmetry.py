@@ -44,7 +44,10 @@ def chemical_graph(species):
     if endpoints:
         sides = [chemical_graph(point) for point in endpoints]
         for index in range(n):
-            graph.add_node(index, label=tuple(sorted(side.nodes[index]['label'] for side in sides)))
+            # The saddle can carry an isotope label absent from the two IRC structures.
+            # A rotation of CH2D cannot exchange its D with either H.
+            side_labels = tuple(sorted(side.nodes[index]['label'] for side in sides))
+            graph.add_node(index, label=(int(isotopes[index]), side_labels))
         for i, j in set(sides[0].edges) | set(sides[1].edges):
             # The graph prunes impossible matches. The full endpoint resonance
             # structures below decide whether one permutation fits both sides.

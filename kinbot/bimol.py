@@ -729,9 +729,10 @@ def open_directions(fragment, geom, center):
         direction = vectors[0] + vectors[1]
         if np.linalg.norm(direction) < 1.e-8:
             direction = _perpendiculars(vectors[0])[0]
-        else:
-            direction = -unit_vector(direction)
-        return [direction, -direction]
+            return [direction, -direction]
+        # At a bent two-coordinate radical (e.g. vinyl), the open valence
+        # points out of the angle between the two bonds.
+        return [-unit_vector(direction)]
     covariance = sum(np.outer(vector, vector) for vector in vectors)
     direction = np.linalg.eigh(covariance)[1][:, 0]
     return [direction, -direction]

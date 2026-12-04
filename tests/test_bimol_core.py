@@ -141,6 +141,40 @@ class TestBimol(unittest.TestCase):
             bond = bimol.unit_vector(methyl.geom[neighbor] - methyl.geom[0])
             self.assertAlmostEqual(np.dot(directions[0], bond), 0., places=6)
 
+    def test_bent_vinyl_has_only_the_outward_approach(self):
+        vinyl = StationaryPoint('vinyl', 0, 2, smiles='[CH]=C')
+        vinyl.characterize()
+        center = np.flatnonzero(vinyl.rads[0])[0]
+        directions = bimol.open_directions(vinyl, vinyl.geom, center)
+        self.assertEqual(len(directions), 1)
+        for neighbor in np.flatnonzero(vinyl.bond01[center]):
+            self.assertLess(np.dot(directions[0], vinyl.geom[neighbor] - vinyl.geom[center]), 0.)
+
+    def test_pose_limit_samples_both_faces_of_methyl(self):
+        methyl = stationary(molecule('CH3'), 2)
+        species = combined(self.methane, methyl)
+        poses = list(generate_encounters(species, self.methane.geom, methyl.geom,
+                     [5, 1, 0], dict(bimol.DEFAULTS, max_poses=2)))
+        self.assertEqual([p['pose'] for _, p in poses], [0, 1])
+        face = []
+        for atoms, _ in poses:
+            a, b = atoms.positions[6:8] - atoms.positions[5]
+            face.append(np.dot(np.cross(a, b), atoms.positions[1] - atoms.positions[5]))
+        self.assertLess(face[0] * face[1], 0.)
+
+    def test_resonance_equivalent_abstractors_are_searched_once(self):
+        for smiles, groups in [('[CH2]C=C', [[0, 2]]), ('[O]C=O', [[0, 2]]),
+                               ('[CH2]C=CC', [[0], [2]])]:
+            with self.subTest(smiles=smiles):
+                radical = StationaryPoint('radical', 0, 2, smiles=smiles)
+                radical.characterize()
+                species = combined(radical, self.methane)
+                finder = ReactionFinderBimol(species, default_parameters(), None)
+                finder.find_reactions()
+                self.assertEqual([r.site_members['abstractor'] for r in species.reac_obj], groups)
+                self.assertEqual([r.site_degeneracy for r in species.reac_obj],
+                                 [4 * len(group) for group in groups])
+
     def test_approach_schedule(self):
         settings = bimol.DEFAULTS.copy()
         directions = list(bimol.approach_directions(

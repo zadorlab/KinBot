@@ -155,6 +155,13 @@ Use ordinary fragment optimizations to compare allowed charge/spin states
 by final energy plus ZPE, replacing redundant spin single-point workers.
 Keep actual IRC connections, including unexpected products, in the network.
 
+For allyl and formyloxy radicals, equivalent radical positions in different
+resonance structures now start one abstraction search. Unequal positions,
+such as the ends of the crotyl radical, still start separate searches.
+A bent two-coordinate radical approaches from outside its bond angle.
+`bimol_search_kwargs.max_poses` limits the orientations per site and
+reactant-conformer pair (default 16), covering both faces of planar radicals.
+
 For a rotor across a transferring hydrogen, count equivalent neighbours
 about the donor–abstractor axis on each side, omitting that hydrogen.
 The H–C···O–H rotor of the CH₄ + OH saddle has internal symmetry number 3.

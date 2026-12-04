@@ -41,9 +41,18 @@ def generate_encounters(species, geom_a, geom_b, instance, settings):
                 + covalent_radii[atomic_numbers['H']]
                 + settings['encounter_extra_distance'])
     pose = 0
-    for open_direction in open_directions(
-            fragments[abstractor[0]], abstractor_geom, abstractor[1]):
-        for approach in approach_directions(dh_axis, settings):
+    openings = open_directions(fragments[abstractor[0]], abstractor_geom, abstractor[1])
+    approaches = list(approach_directions(dh_axis, settings))
+    count = math.ceil(settings['max_poses'] / len(openings))
+    if count < len(approaches):
+        # Spread the budget over the whole cone, including its widest tilt.
+        indices = np.linspace(0, len(approaches) - 1, count).round().astype(int)
+        approaches = [approaches[index] for index in indices]
+    for approach in approaches:
+        for open_direction in openings:
+            # Interleave the faces of planar radicals within the pose budget.
+            if pose >= settings['max_poses']:
+                return
             radical_position = donor_geom[hydrogen[1]] + distance * approach
             incoming = -approach
             centered = abstractor_geom - abstractor_geom[abstractor[1]]

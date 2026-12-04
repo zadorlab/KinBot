@@ -2,8 +2,10 @@ import numpy as np
 import sys
 import logging
 
+from kinbot.molecular_symmetry import graph_equivalence_classes
 from kinbot.reactions.reac_abstraction import Abstraction
 from kinbot.species_routing import routing_name
+from kinbot.stereo_identity import require_supported_identity
 from kinbot.stereochemistry import (refine_equivalence_group, stereotopic_classes,
                                      stereotopic_site_signature)
 
@@ -79,6 +81,10 @@ class ReactionFinderBimol:
             for j, bondB in enumerate(self.species.fragB.bonds):  # for all resonance structures
                 radB = self.species.fragB.rads[j]
                 for rn in reaction_names:
+                    # H abstraction groups all radical positions across resonance
+                    # structures in one search for each donor/abstractor order.
+                    if rn == 'abstraction' and (i or j):
+                        continue
                     if rn in self.families or 'all' in self.families:
                         if not rn in self.skip_families:
                             reaction_names[rn](
@@ -132,9 +138,9 @@ class ReactionFinderBimol:
 
         rxns = [] #reactions found with the current resonance isomer
         instances = []
-        radical_sites = [int(atom + shiftA)
-                         for atom in np.nonzero(radA)[0]]
         fragment = self.species.fragA if shiftA == 0 else self.species.fragB
+        radical_sites = [int(atom + shiftA) for atom in
+                         np.flatnonzero(np.any(fragment.rads, axis=0))]
         oxygen = (natomA == 2 and all(atom == 'O' for atom in atomA)
                   and bondA[0][1] > 0 and fragment.charge == 0)
         if oxygen:
@@ -153,8 +159,18 @@ class ReactionFinderBimol:
         # Classify on the disconnected combined graph so a fixed chiral
         # reacting partner turns an otherwise enantiotopic pair into two
         # diastereotopic reaction paths.
-        if oxygen:
-            # O2's atom_eqv groups can leave its equivalent O atoms separate.
+        if len(radical_sites) > 1 and len(fragment.bonds) > 1:
+            # Compare the complete bond/radical patterns, keeping configured
+            # and mirror-related sites distinct. A single resonance drawing
+            # incorrectly distinguishes the two homotopic ends of allyl.
+            orbits = graph_equivalence_classes(fragment)
+            groups = {}
+            for atom in radical_sites:
+                identity = require_supported_identity(self.species, tagged_atom=atom)
+                groups.setdefault((orbits[atom - shiftA], identity['id']), []).append(atom)
+            radical_classes = [dict(members=group, representative=group[0], relation='homotopic')
+                               for group in groups.values()]
+        elif oxygen:
             radical_classes = refine_equivalence_group(self.species, radical_sites)
         else:
             radical_classes = self._site_classes(self.species, radical_sites)

@@ -81,9 +81,6 @@ def initialize_product_searches(species, par, qc):
                 scission_instance=list(map(int, seed['instance'])),
                 metadata=seed['metadata'],
                 conformer_search=bool(par.get('conformer_search')))
-            if requested['conformer_search']:
-                # Older search names identify openings from every sampled conformer.
-                requested['reverse_start_conformer'] = 'lowest'
             requested['atom_labels'] = _fragment_labels(species)
             digest = hashlib.sha256(json.dumps(requested, sort_keys=True).encode()).hexdigest()[:20]
             directory = Path('bimol', 'products', digest)
@@ -459,10 +456,9 @@ def connected_addition_products(species):
                  and getattr(reaction, 'initial_reactant_connected', False)
                  and getattr(reaction, 'bimol_final_status', None) != 'ts_frequency_failed'
                  and getattr(reaction, 'irc_prod', None) is not None]
-    from kinbot.bimol_association import association_products
     for record in getattr(species, 'bimol_associations', []):
         if record.get('validated') and not record.get('declared'):
-            points = association_products(record)
+            points = record['products']
             if len(points) == 1:
                 endpoints.extend(points)
     for point in endpoints:
@@ -574,7 +570,6 @@ def advance_addition_fallbacks(species, par, qc):
                 if species.reac_ts_done[species.reac_name.index(name) if name else index] >= 0:
                     return True
     associations = getattr(species, 'bimol_associations', [])
-    from kinbot.bimol_association import association_products
     species.bimol_associations = associations
     pending = False
     for reaction in reactions:
@@ -583,8 +578,8 @@ def advance_addition_fallbacks(species, par, qc):
             continue
         for identity, state in intended_addition_products(species, reaction).items():
             if (identity in connected_addition_products(species)
-                    or any(len(association_products(record)) == 1
-                           and canonical_identity(association_products(record)[0])['id'] == identity
+                    or any(len(record['products']) == 1
+                           and canonical_identity(record['products'][0])['id'] == identity
                            for record in associations)
                     or state.get('fallback_failed')):
                 continue
@@ -605,7 +600,7 @@ def advance_addition_fallbacks(species, par, qc):
                 f'({pose.get("outcome", "search finished")}). The separate association '
                 'class did not establish this connection; barrierless association '
                 'is assumed, not demonstrated.')
-            record = dict(product=point, reactants=[species.fragA, species.fragB],
+            record = dict(products=[point], reactants=[species.fragA, species.fragB],
                 source_job=point.source_job, validated=True, declared=True,
                 warning=warning, reaction=reaction.instance_name,
                 level='L2' if par.get('high_level') else 'L1',

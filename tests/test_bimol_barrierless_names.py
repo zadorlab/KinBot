@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from kinbot.bimol_association import enabled
+from kinbot.bimol_association import enabled, read_report
 from kinbot.parameters import Parameters
 
 
@@ -14,19 +14,17 @@ def read_input(tmp_path, **values):
     return Parameters(path).par
 
 
-@pytest.mark.parametrize('name', ['barrierless', 'association'])
-def test_barrierless_family_and_options(tmp_path, name):
-    par = read_input(tmp_path, bimol_families=[name], **{
-        f'bimol_{name}_kwargs': {'max_poses': 6},
-        f'bimol_{name}_branching': 'equal',
-    })
+def test_barrierless_family_and_options(tmp_path):
+    par = read_input(tmp_path, bimol_families=['barrierless'],
+                     bimol_barrierless_kwargs={'max_poses': 6}, bimol_barrierless_branching='equal')
     assert enabled(par)
     assert par['bimol_barrierless_kwargs'] == {'max_poses': 6}
     assert par['bimol_barrierless_branching'] == 'equal'
     assert par['fc_compile'] is False
 
 
-def test_conflicting_pose_budgets_are_rejected(tmp_path):
-    with pytest.raises(OSError, match='specify different values'):
-        read_input(tmp_path, bimol_association_kwargs={'max_poses': 8},
-                   bimol_barrierless_kwargs={'max_poses': 16})
+def test_barrierless_report_requires_current_version(tmp_path):
+    path = tmp_path / 'barrierless.json'
+    path.write_text(json.dumps({'status': 'finished'}))
+    with pytest.raises(ValueError, match='fresh directory'):
+        read_report(path)

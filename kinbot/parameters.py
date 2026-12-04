@@ -699,8 +699,6 @@ class Parameters:
             msg = 'Input file {} does not exist'.format(self.input_file)
             raise IOError(msg)
         aliases = {
-            'bimol_association_kwargs': 'bimol_barrierless_kwargs',
-            'bimol_association_branching': 'bimol_barrierless_branching',
             'semi_emp_conformer_search': 'l0_conformer_search',
             'semi_emp_method': 'l0_method',
             'L0_conformer_search': 'l0_conformer_search',

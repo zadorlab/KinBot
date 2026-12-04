@@ -61,7 +61,7 @@ def test_independent_association_takes_precedence_over_lower_energy_declaration(
     species = methane_pair()
     independent = species.bimol_associations[0]
     fallback = copy.deepcopy(independent)
-    fallback['product'].energy -= .01
+    fallback['products'][0].energy -= .01
     fallback['source_job'] = 'declared_minimum'
     fallback = declared(fallback)
     species.bimol_associations = ([fallback, independent] if reverse
@@ -92,7 +92,7 @@ def test_independent_association_to_one_diastereomer_does_not_mask_other_declara
                                    '[CH2][C@@H](O)[C@H](O)C']):
         product = point(smiles, 2)
         analytic_data(product, -2.1-index*.01)
-        record = dict(product=product, reactants=[first, second],
+        record = dict(products=[product], reactants=[first, second],
             source_job=f'face_{index}', start_distance=4., validated=True, level='L1')
         parent.bimol_associations.append(declared(record) if index else record)
     records = BimolecularNetwork(parent, {}).as_dict()
@@ -148,7 +148,7 @@ def test_network_and_pes_keep_actual_entry_and_migration_without_declared_connec
     monkeypatch.chdir(tmp_path)
     species = migration_network(entrance=True).species
     product = species.reac_obj[0].prod_opt[0].species
-    species.bimol_associations = [declared(dict(product=product,
+    species.bimol_associations = [declared(dict(products=[product],
         reactants=[species.fragA, species.fragB], source_job='saved_minimum',
         validated=True, level='L1'))]
     network = BimolecularNetwork(species, {})

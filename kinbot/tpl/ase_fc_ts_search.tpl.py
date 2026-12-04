@@ -1,6 +1,7 @@
 import os
 import pickle
 
+import numpy as np
 from ase import Atoms
 
 from fairchem.core import FAIRChemCalculator

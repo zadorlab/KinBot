@@ -249,6 +249,15 @@ A covalent adduct receives the ordinary hindered-rotor scans when
 larger starting separation does not confirm that product, KinBot keeps the
 PST reaction and prints the result of the check in the summary and MESS input.
 
+For H (doublet) + O₂ (triplet) on the doublet surface, a one-orientation
+Gaussian 16 C.02 check formed HO₂ from a nominal 4.0 Å at both L0 and L1. Both levels
+used UB3LYP/6-31+G(d,p) with `calculator_kwargs: {"guess": "tcheck"}` to
+reuse the previous orbitals. The search used `maxstep: 0.17` Å per atom,
+`fmax: 0.003` eV/Å and at most 100 steps. In KinBot's 4.5 Å repeat, the force
+fell below that threshold with H still 3.55 Å from O₂. Independent Gaussian
+optimizations from both starting distances reached the same HO₂ minimum,
+48.47 kcal/mol below separated H + O₂ including harmonic zero-point energy.
+
 The search also retains reactions ending in separate molecules, such as
 H abstraction. KinBot optimizes each product through its existing fragment
 charge/spin selection and minimum checks; an atomic product has no vibrations.

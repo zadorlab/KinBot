@@ -88,7 +88,7 @@ class TestRingPucker(unittest.TestCase):
         rxn.qc = SimpleNamespace(
             qc='gauss', use_sella=False, ppn=1, qc_command='g16',
             theory_level=None, frequency_mode='auto', optimizer='native',
-            check_qc=lambda name: 'normal',
+            check_qc=lambda name, **kwargs: 'normal',
             is_in_database=lambda name: False,
             get_qc_arguments=lambda *args, **kwargs: {'opt': 'ModRedun,CalcFC'},
             get_qc_geom=lambda name, natom, **kwargs: (0, STEP13.copy()),

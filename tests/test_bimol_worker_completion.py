@@ -11,7 +11,7 @@ import pytest
 from ase import Atoms
 from ase.db import connect
 
-from kinbot import bimol
+from kinbot import bimol, reac_family
 from kinbot.parameters import Parameters
 from kinbot.qc import QuantumChemistry
 from tests.test_bimol_addition import enumerate_sites, pair
@@ -135,6 +135,53 @@ def test_existing_non_bimol_worker_status_is_unchanged(tmp_path, monkeypatch, jo
     assert qc.check_qc(job) == 'running'
     clock[0] = 61.
     assert qc.check_qc(job) == 0
+
+
+@pytest.mark.parametrize('queue', ['slurm', 'pbs'])
+def test_stopped_unimolecular_ts_step_ends_the_search(tmp_path, monkeypatch, queue):
+    name = 'hydroxyethyl_radditionmultiplebond_1_2_3'
+    qc, clock = stopped_worker(tmp_path, monkeypatch, name, queue, bimolecular=False)
+    qc.qc_command = ''
+    reaction = NS(instance_name=name, qc=qc)
+    # An unavailable scheduler cannot start the 60 s wait for result files.
+    with monkeypatch.context() as context:
+        context.setattr('kinbot.qc.subprocess.check_output', Mock(side_effect=OSError))
+        assert reac_family.carry_out_reaction(reaction, 1, '') == 1
+        clock[0] = 90.
+        assert reac_family.carry_out_reaction(reaction, 1, '') == 1
+    assert reac_family.carry_out_reaction(reaction, 1, '') == 1
+    clock[0] = 149.
+    assert reac_family.carry_out_reaction(reaction, 1, '') == 1
+    clock[0] = 151.
+    assert reac_family.carry_out_reaction(reaction, 1, '') == -1
+
+
+def test_failed_bond_scan_does_not_read_an_earlier_energy(tmp_path, monkeypatch):
+    from kinbot.reaction_generator import ReactionGenerator
+    from kinbot.reactions.reac_r12_cycloaddition import R12Cycloaddition
+    from tests.test_bimol_addition import point
+
+    name = 'oxirane_r12_cycloaddition_1_2_3'
+    qc, clock = stopped_worker(tmp_path, monkeypatch, name, bimolecular=False)
+    Path('input.json').write_text('{"barrier_threshold":100}')
+    par = Parameters('input.json').par
+    parent = point('C1CO1', 1)
+    rxn = R12Cycloaddition(parent, qc, par, [0, 1, 2], name)
+    parent.reac_obj = [rxn]
+    parent.reac_inst = [rxn.instance]
+    parent.reac_type = [rxn.family_name]
+    parent.reac_ts_done = [0]
+    parent.reac_step = [1]
+    parent.reac_scan_energy = [[-152.]]
+    qc.get_qc_energy = Mock(side_effect=AssertionError('Missing scan step has no energy'))
+    def advance_clock(_):
+        clock[0] += 61.
+        assert clock[0] <= 122., 'The failed scan is still being polled'
+    monkeypatch.setattr('kinbot.reaction_generator.time.sleep', advance_clock)
+    ReactionGenerator(parent, par, qc, 'input.json').generate()
+    assert parent.reac_ts_done == [-999]
+    assert parent.reac_scan_energy == [[-152.]]
+    qc.get_qc_energy.assert_not_called()
 
 
 def test_unsubmitted_search_can_still_start(tmp_path, monkeypatch):

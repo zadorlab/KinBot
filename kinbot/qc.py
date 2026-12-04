@@ -1859,8 +1859,8 @@ class QuantumChemistry:
                        'skipping it.')
         return None
 
-    def check_qc(self, job):
-        """Read job status, allowing 60 s for a submitted job's final files."""
+    def check_qc(self, job, *, ts_step=False):
+        """A missing submitted TS step returns 'missing' after its queue and file checks."""
         if self.par.get('bimol') and self.queuing in ('slurm', 'pbs'):
             path_job = job.removesuffix('_prod')
             if (path_job.endswith(('_IRC_F', '_IRC_R'))
@@ -1887,7 +1887,9 @@ class QuantumChemistry:
         # wait, so later checks cannot start another minute for the same job.
         if not hasattr(self, '_completion_deadlines'):
             self._completion_deadlines = {}
-        key = (job, self.job_ids[job])
+        # An ordinary status check can start its wait during a scheduler outage.
+        # A TS step needs a full minute after the scheduler confirms it ended.
+        key = (job, self.job_ids[job], ts_step)
         if status == 'running':
             self._completion_deadlines.pop(key, None)
             return status
@@ -1898,15 +1900,16 @@ class QuantumChemistry:
             return status
 
         bimol_worker = waiting_for_product or QuantumChemistry._bimolecular_worker(self, job)
+        missing_status = 'error' if bimol_worker else ('missing' if ts_step else 0)
         deadline = self._completion_deadlines.get(key)
         if deadline is None and key in self._completion_deadlines:
-            return 'error' if bimol_worker else status
+            return missing_status
         now = time.monotonic()
         if deadline is not None and now < deadline:
             return 'running'
-        # Before starting or expiring a bimolecular worker's grace period,
+        # Before starting or expiring the wait for a required result,
         # confirm that the scheduler could list its jobs and this ID was absent.
-        if bimol_worker and not self.submitted_job_has_ended(job):
+        if (bimol_worker or ts_step) and not self.submitted_job_has_ended(job):
             self._completion_deadlines.pop(key, None)
             return 'running'
         if deadline is None:
@@ -1921,8 +1924,7 @@ class QuantumChemistry:
         if bimol_worker:
             logger.warning(f'{job}: bimolecular calculation failed. Incomplete '
                            'files were kept; this run will not submit the job again.')
-            return 'error'
-        return status
+        return missing_status
 
     @staticmethod
     def _pbs_job_in_queue(job_id):

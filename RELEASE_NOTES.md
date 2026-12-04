@@ -131,10 +131,11 @@ hydrogen fragment name.
 If a submitted PBS or Slurm refinement leaves the queue without writing a
 result, KinBot allows 60 seconds for the worker's files to appear. After a
 successful queue check confirms the job is gone, KinBot reports the failed
-refinement and can finish the other reactions. Bimolecular search workers
-also require a successful queue listing before their 60-second wait starts
-and again before KinBot reports a missing result. If PBS or Slurm cannot
-list its jobs, KinBot keeps waiting and can still read a completed result.
+refinement and can finish the other reactions. For bimolecular searches and
+for constrained TS steps in a unimolecular search, KinBot confirms the job
+is absent before starting the 60-second wait and again before reporting
+failure. A failed step ends only its own reaction search. If PBS or Slurm
+cannot list its jobs, KinBot keeps waiting and can still read a completed result.
 
 ## C-H-C bridges in positive ions
 

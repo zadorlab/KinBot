@@ -43,10 +43,14 @@ def carry_out_reaction(rxn, step, command, bimol=0):
     together = (bool(search_options) and qc.qc == 'fc' and not qc.use_sella
                 and type(rxn) is RAdditionMultipleBond and not reuse_only)
     if step > 0:
-        status = qc.check_qc(rxn.instance_name)
+        status = qc.check_qc(rxn.instance_name, ts_step=True)
         if search_options and status in (0, 'error'):
             logger.warning('%s: the submitted reverse-search worker has no usable result.',
                            rxn.instance_name)
+            return -1
+        if status == 'missing':
+            logger.warning('%s: TS search step %d left the queue without a result.',
+                           rxn.instance_name, step)
             return -1
         if status != 'normal' and status != 'error':
             return step

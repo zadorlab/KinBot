@@ -443,7 +443,7 @@ class BimolecularMESS(RecordRenderer):
                     and path['stationary_point']['mult'] == association['multiplicity']
                     for path in self.models['pathways']):
                 continue
-            if association.get('declared') and association.get('warning'):
+            if association.get('warning'):
                 self.warnings.append(association['warning'])
             try:
                 left, right = (self.nodes[association[side]] for side in ('reactant', 'product'))
@@ -665,6 +665,8 @@ class BimolecularMESS(RecordRenderer):
                          self.nodes[association['reactant']]['fragment_data'], self.reference,
                          association['multiplicity'], capture_weight=association['capture_weight'],
                          minimum_energy_kcal_mol=association['capture_minimum_energy_kcal_mol']))
+            if association.get('warning'):
+                barrier = f"! WARNING: {association['warning']}\n" + barrier
             self._write_direct(endpoints, barrier, [association])
         for paths in two_ts.values():
             self._write_two_ts(paths)
@@ -841,7 +843,7 @@ class BimolecularMESS(RecordRenderer):
                              capture_weight=complex_model.get('capture_weight', 1.))
         for association in associations:
             left, right = association['reactant'], association['product']
-            if association.get('declared'):
+            if association.get('warning'):
                 text += f"! WARNING: {association['warning']}\n"
             text += (f"! Equal capture allocation: {association['capture_weight']:.12g}\n"
                      f"Barrier {association['id']} {right} {left}\n")

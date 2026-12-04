@@ -239,10 +239,10 @@ These options also apply with profiles. Explicit `calculator_kwargs` override
 generated calculator keywords. A FairChem L1 profile uses its UMA model
 throughout the search. L0 does not control the constrained TS steps.
 `l0`, `l1` and `l2` also accept calculator aliases such as `gauss`, `fc` and `uma`.
-Ordinary inputs without profiles retain their previous settings, including the
-Gaussian command used by preliminary searches. Old bimolecular `l0_qc`,
-`l0_qc_command`, `l0_basis` and `l0_calc_kwargs` inputs remain accepted;
-`l0_method` is a fallback beneath `l0_profile.method`.
+For bimolecular searches L0 inherits `qc` and `qc_command`. Gaussian defaults
+to AM1, Q-Chem and ORCA use `method` and `basis`, and FairChem uses
+`fc_model_path`. Use `l0_profile` to select a different method, command or model
+for the preliminary search.
 
 `optimizer: "native"` selects the Gaussian or Q-Chem optimizer. Gaussian also
 supports `sella`; ORCA and FairChem require `sella` or `bfgs`. `bfgs`

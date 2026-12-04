@@ -703,6 +703,14 @@ class Parameters:
                     f'KinBot options {old} and {new} specify different values.')
             logger.warning('Input option %s is deprecated; use %s.', old, new)
             user_data[new] = user_data.pop(old)
+        if user_data.get('bimol'):
+            # The L0 calculator can be selected separately from qc. Resolve its
+            # defaults after reading that profile, preserving explicit choices.
+            user_data.setdefault('l0_method', None)
+            user_data.setdefault('l0_basis', None)
+            calculator = str(user_data.get('qc', '')).lower()
+            if calculator in ('qchem', 'orca'):
+                user_data.setdefault('qc_command', calculator)
         for key in user_data:
             if key in self.par:
                 self.par[key] = user_data[key]

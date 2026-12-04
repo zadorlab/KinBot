@@ -1552,3 +1552,40 @@ def test_fairchem_conformer_worker_keeps_the_saddle_mode_file(workspace, monkeyp
     assert not Path(job + '_vib').exists()
     assert Path(job + '_vib.xyz').is_file()
     np.testing.assert_array_equal(qc.read_imag_mode(job, point.natom), [[1, 2, 3]] * point.natom)
+
+
+@pytest.mark.parametrize('options, expected', [
+    ({'qc': 'gauss', 'qc_command': 'g09'}, ('gauss', 'g09', 'am1', '')),
+    ({'qc': 'qchem'}, ('qchem', 'qchem', 'HF', '6-31G')),
+    ({'qc': 'orca', 'qc_command': '/custom/orca'}, ('orca', '/custom/orca', 'HF', '6-31G')),
+    ({'qc': 'gauss', 'l0': 'qchem'}, ('qchem', 'qchem', 'HF', '6-31G')),
+    ({'qc': 'qchem', 'l0': 'gauss'}, ('gauss', 'g16', 'am1', '')),
+    ({'qc': 'qchem', 'l0_profile': {'method': 'MP2', 'basis': 'cc-pVDZ'}},
+     ('qchem', 'qchem', 'MP2', 'cc-pVDZ')),
+])
+def test_bimolecular_l0_method_basis_and_command(workspace, options, expected):
+    Path('input.json').write_text(json.dumps(dict(bimol=1, barrier_threshold=50,
+        structure=[['H', 0., 0., 0.], ['H', 0., 0., 0.]], charge=[0, 0], mult=[2, 2, 1],
+        method='HF', basis='6-31G', **options)))
+    backend = QuantumChemistry(Parameters('input.json', show_warnings=False).par).l0
+    assert (backend.qc, backend.qc_command, backend.method, backend.basis) == expected
+
+
+def test_bimolecular_l0_fairchem_reads_the_model_setting(workspace):
+    Path('input.json').write_text(json.dumps(dict(bimol=1, barrier_threshold=50,
+        structure=[['H', 0., 0., 0.], ['H', 0., 0., 0.]], charge=[0, 0], mult=[2, 2, 1],
+        qc='fc', fc_model_path='uma-small', l0_method='pm6')))
+    backend = QuantumChemistry(Parameters('input.json', show_warnings=False).par).l0
+    assert (backend.qc, backend.par['fc_model_path']) == ('fc', 'uma-small')
+
+
+def test_gaussian_l0_omits_l1_dispersion_unless_overridden(workspace):
+    options = json.loads((Path(__file__).parents[1] / 'examples/bimol_abstraction/ch4_oh.json').read_text())
+    options.update(qc='gauss', qc_command='g09', method='PBE0', basis='6-31G(d)',
+                   calc_kwargs={'EmpiricalDispersion': 'GD3BJ'})
+    Path('input.json').write_text(json.dumps(options))
+    qc = QuantumChemistry(Parameters('input.json', show_warnings=False).par)
+    kwargs = qc.l0.merge_kwargs(qc.l0.get_qc_arguments('methane', 1, 0, 10))
+    assert kwargs['method'].lower() == 'am1'
+    assert 'EmpiricalDispersion' not in kwargs
+    assert qc.l1.par['calc_kwargs']['EmpiricalDispersion'] == 'GD3BJ'

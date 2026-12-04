@@ -204,6 +204,9 @@ results remain usable if this option changes on restart.
 
 ## Independent calculation levels
 
+- Bimolecular L0 uses the calculator and executable selected by `qc` and
+  `qc_command` unless overridden. Gaussian defaults to AM1, Q-Chem and ORCA
+  use the input method and basis, and FairChem uses its configured model.
 - Keep Gaussian AM1 and Q-Chem B3LYP/STO-3G preliminary TS steps when profiles
   are enabled. The final TS uses L1; scan method options keep their existing
   meaning. FairChem uses its assigned model throughout.

@@ -411,9 +411,9 @@ class TestBimol(unittest.TestCase):
         Path('different_command').mkdir()
         os.chdir('different_command')
         qc = QuantumChemistry(parameters)
-        self.assertEqual(qc.for_level('l0').qc_command, 'g16')
+        self.assertEqual(qc.for_level('l0').qc_command, '/opt/qchem')
 
-    def test_l0_backend_default_is_scoped_to_bimolecular_runs(self):
+    def test_l0_inherits_the_calculator_for_bimolecular_runs(self):
         with TemporaryDirectory() as directory:
             inherited = Path(directory, 'inherited.json')
             inherited.write_text(json.dumps({
@@ -427,7 +427,7 @@ class TestBimol(unittest.TestCase):
             from kinbot.theory import resolve_profiles
             self.assertEqual(resolve_profiles(parameters), {})
             bimol_profiles = resolve_profiles({**parameters, 'bimol': 1})
-            self.assertEqual(bimol_profiles['l0'].calculator, 'gaussian')
+            self.assertEqual(bimol_profiles['l0'].calculator, 'qchem')
             self.assertEqual(parameters['l0_conformer_search'], 1)
             self.assertEqual(parameters['l0_method'], 'pm7')
 

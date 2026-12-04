@@ -50,7 +50,7 @@ _ALIASES = {'uma': 'fairchem', 'fc': 'fairchem', 'gauss': 'gaussian'}
 
 def profiled_requested(par):
     """Return whether an explicit input opted in to per-level routing."""
-    return bool(par.get('l0') or par.get('l0_profile')
+    return bool(par.get('bimol') or par.get('l0') or par.get('l0_profile')
                 or par.get('l0_qc') or par.get('l0_qc_command')
                 or par.get('l0_basis') or par.get('l0_calc_kwargs')
                 or par.get('profiled_theory')
@@ -81,20 +81,20 @@ def _legacy_profile(par, level):
         'optimizer': 'sella' if par['use_sella'] or calculator in ('fairchem', 'orca') else 'native',
     }
     if level == 'l0':
-        # Preliminary searches keep the user's backend and command.
-        l0_calculator = par.get('l0_qc') or par['qc']
-        values.update(calculator=_ALIASES.get(l0_calculator.lower(), l0_calculator.lower()),
-                      method=par['l0_method'], basis=par.get('l0_basis', ''),
-                      calculator_kwargs=deepcopy(par.get('l0_calc_kwargs') or
-                                                 par.get('calc_kwargs', {})))
+        l0_calculator = (par.get('l0_qc') or par['qc']).lower()
+        values.update(calculator=_ALIASES.get(l0_calculator, l0_calculator),
+                      method=par['l0_method'], basis=par.get('l0_basis', ''))
+        # Gaussian L0 normally uses AM1. Method-specific options from the
+        # main calculation (e.g. a DFT dispersion correction) cannot follow it.
+        if par.get('bimol') or values['calculator'] != calculator:
+            values['calculator_kwargs'] = {}
         if values['calculator'] != calculator:
-            values['calculator_kwargs'] = deepcopy(par.get('l0_calc_kwargs') or {})
+            values['command'] = ''
             values['optimizer'] = 'native' if values['calculator'] == 'qchem' else 'sella'
-        values['command'] = par.get('l0_qc_command') or (
-            par['qc_command'] if values['calculator'] == calculator else '')
-        if values['calculator'] == 'fairchem' and values['method'].lower() != 'am1':
-            # Retain the old flat L0 model-name override.
-            values['model_path'] = values['method']
+        if par.get('l0_calc_kwargs'):
+            values['calculator_kwargs'] = deepcopy(par['l0_calc_kwargs'])
+        if par.get('l0_qc_command'):
+            values['command'] = par['l0_qc_command']
     return values
 
 
@@ -152,6 +152,12 @@ def resolve_profiles(par):
         values = _merge(values, override)
         values['calculator'] = _ALIASES.get(values['calculator'].lower(),
                                             values['calculator'].lower())
+        if level == 'l0' and par.get('bimol'):
+            gaussian = values['calculator'] == 'gaussian'
+            if values['method'] is None:
+                values['method'] = 'am1' if gaussian else par['method']
+            if values['basis'] is None:
+                values['basis'] = '' if gaussian else par['basis']
         if values['calculator'] == 'fairchem':
             values['model_path'] = values.get('model_path') or par.get('fc_model_path', '')
             values['task_name'] = values.get('task_name') or par.get('fc_task_name', 'omol')

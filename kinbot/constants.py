@@ -1,6 +1,12 @@
 from ase import units
 from ase import data
 
+# Executable installed alongside MESS for direct bimolecular rates.
+MESS_ABSTRACTION_COMMAND = 'abstraction'
+
+# Version 4 stores the symmetry of a rotor across a transferring hydrogen.
+BIMOL_NETWORK_SCHEMA = 4
+
 AUtoKCAL = 627.5091809
 AUtoCM = 219474.63068
 CMtoKCAL = 0.0028591
@@ -16,6 +22,9 @@ AUtoMDYNE = 8.2387234983  # au of force to mDyne = 1e-8 N
 KCALtoHARTREE = 0.0015936010974213599
 R = 8.31446261815324  # J K−1 mol−1
 CALtoJ = 4.184
+
+# Extra distance beyond covalent radii for initial bimolecular encounters, in Å.
+BIMOL_EXTRA_DISTANCE = 2.5
 
 # elements currently in KinBot
 elements = ['C', 'H', 'O', 'N', 'S', 'F', 'Cl', 'Br', 'I', 'Si']

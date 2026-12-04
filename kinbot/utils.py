@@ -40,6 +40,13 @@ def tail(file_path, lines=10):
     return b'\n'.join(all_read_text.splitlines()[-total_lines_wanted:]).decode()
 
 
+def gaussian_normal_termination(logfile):
+    # KinBot appends "done" even after a Gaussian error.
+    ending = [line.strip() for line in tail(logfile).splitlines()
+              if line.strip() and line.strip() != 'done']
+    return bool(ending and ending[-1].startswith('Normal termination of Gaussian'))
+
+
 def iowait(logfile, qc_code):
     """Wait for I/O to be done to a specific file.
     There is a maxtime.
@@ -121,12 +128,7 @@ def clean_files(diagnostic=False, qc=None):
             continue
         ll = os.path.splitext(cc)[0] + '.log'
         try:
-            # A previous successful step does not prove the final Gaussian
-            # calculation finished. KinBot may append "done" after either
-            # success or failure, so check the preceding Gaussian output.
-            ending = [line.strip() for line in tail(ll).splitlines()
-                      if line.strip() and line.strip() != 'done']
-            if ending and ending[-1].startswith('Normal termination of Gaussian'):
+            if gaussian_normal_termination(ll):
                 continue
             if not diagnostic:
                 os.remove(ll)

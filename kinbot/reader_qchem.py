@@ -9,30 +9,36 @@ from ase import Atoms
 logger = logging.getLogger('KinBot')
 
 
-def read_geom(outfile, mol=Atoms(), irc=False):
-    """Read the final geometry from a QChem output file.
-    """
-    do_read, done = (False, False)
-    with open(outfile) as f:
-        for line in f:
+def read_geom(outfile, mol=Atoms(), irc=False, *, stop_at_irc_limit=False):
+    """Read the last complete geometry from a Q-Chem calculation."""
+    last_complete = None
+    coords = None
+    with open(outfile) as handle:
+        for line in handle:
             if 'I     Atom' in line:
-                do_read = True
-                geom = np.zeros((len(mol), 3))
-            elif irc and 'IRC -- convergence criterion reached.' in line:
+                coords = []
+            elif irc and ('IRC -- convergence criterion reached.' in line or
+                          (stop_at_irc_limit and 'IRC -- maximum number of cycles reached.' in line)):
+                # Q-Chem can print the saddle again and follow the opposite direction.
                 break
-            elif not do_read or '---------' in line:
-                continue
-            elif do_read and line.split()[0].isdecimal():
-                geom[int(line.split()[0]) - 1] = np.array([float(c) for c in line.split()[2:5]])
-                if int(line.split()[0]) == len(mol):
-                    done = True
-                    do_read = False
-            else:
-                raise IndexError('Unrecognised QChem output format')
-    if not done:
-        # Coordinates not found, assuming it is a SPE calculation.
-        raise ValueError(f'Coordinates not found on {outfile}')
-    return geom
+            elif coords is not None and '---------' not in line:
+                fields = line.split()
+                if len(fields) < 5 or fields[0] != str(len(coords) + 1):
+                    coords = None
+                    continue
+                try:
+                    xyz = [float(value) for value in fields[2:5]]
+                except ValueError:
+                    coords = None
+                    continue
+                coords.append(xyz)
+                if len(coords) == len(mol):
+                    if np.isfinite(coords).all():
+                        last_complete = np.array(coords)
+                    coords = None
+    if last_complete is None:
+        raise ValueError(f'No complete coordinates found in {outfile}')
+    return last_complete
 
 
 def read_zpe(outfile):
@@ -40,10 +46,13 @@ def read_zpe(outfile):
     """
     from kinbot import constants
 
+    zpe = None
     with open(outfile) as f:
         for line in f:
             if 'Zero point vibrational energy:' in line:
                 zpe = line.split()[4]
+    if zpe is None:
+        raise ValueError(f'Missing zero point vibrational energy in {outfile}')
     try:
         return float(zpe) * constants.KCALtoHARTREE
     except ValueError:
@@ -65,6 +74,21 @@ def read_freq(outfile, atoms):
             if 'Frequency:' in line:
                 freqs.extend([float(fr) for fr in line.split()[1:]])
     return freqs
+
+
+def read_harmonics(outfile, atoms):
+    """Read the complete vibrational result for a linear or nonlinear molecule."""
+    if len(atoms) == 1:
+        return np.array([]), 0.
+    frequencies = np.asarray(read_freq(outfile, atoms))
+    zpe = read_zpe(outfile)
+    moments = atoms.get_moments_of_inertia()
+    linear = len(atoms) == 2 or moments[0] <= 1.e-8 * moments[-1]
+    expected = 3 * len(atoms) - (5 if linear else 6)
+    if (len(frequencies) != expected
+            or not np.all(np.isfinite(frequencies)) or not np.isfinite(zpe)):
+        raise ValueError(f'Incomplete Q-Chem vibrational analysis in {outfile}')
+    return frequencies, zpe
 
 
 # def read_convergence(outfile):

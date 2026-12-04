@@ -366,14 +366,33 @@ class TestBimolecularMESS(unittest.TestCase):
                     self.assertEqual(len(models['complexes']), 1)
                     self.assertEqual(models['complexes'][0]['stationary_point']['name'], 'complex_1')
 
-                    # A disagreement about equivalent reacting sites must
-                    # remain an error even when the lower TS record is valid.
-                    second.ts = copy.deepcopy(first.ts)
-                    second.ts.energy += 1.e-8
-                    second.site_degeneracy += 1
-                    conflicting = BimolecularNetwork(network.species, network.par)
-                    self.assertFalse(prepare_models(conflicting)['pathways'])
+                    # MC-TST uses both saddles. An ambiguity in the other
+                    # saddle cannot change a rate using only the selected one.
+                    other = next(t for t in network.transitions
+                                 if t['id'] != models['pathways'][0]['id'])
+                    for conflict in ('endpoint_conflicts', 'energy_conflicts'):
+                        other[conflict] = ['third_calculation']
+                        trial = prepare_models(network)
+                        if mc:
+                            self.assertFalse(trial['pathways'])
+                            self.assertIn(other['id'], trial['warnings'][0])
+                        else:
+                            self.assertEqual(trial['pathways'], models['pathways'])
+                        other[conflict] = []
+
+                    # A missing or conflicting site count cannot change the
+                    # MESS model when both saddles describe the same geometry.
+                    for count in (None, first.site_degeneracy + 1):
+                        second.site_degeneracy = count
+                        trial = BimolecularNetwork(network.species, network.par)
+                        paths = prepare_models(trial)['pathways']
+                        self.assertEqual(len(paths), 1)
+                        self.assertIsNone(paths[0]['site_counting']['unlabelled_model_conversion']
+                                          ['additional_site_multiplier'])
+                        self.assertEqual(paths[0]['stationary_point'],
+                                         models['pathways'][0]['stationary_point'])
                     second.site_degeneracy = first.site_degeneracy
+                    second.ts = copy.deepcopy(first.ts)
 
                     # Agreeing sites cannot excuse conflicting TS energies.
                     second.ts.energy = first.ts.energy + .5 / constants.AUtoKCAL

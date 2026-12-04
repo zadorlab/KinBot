@@ -422,6 +422,9 @@ For the inner saddle, sum distinct retained TS conformers in a MESS Union.
 Preserve distinct stereochemical pathways with either hindered rotors or
 multi-conformer TST. Remove duplicate saddles before summing, apply each
 optical weight once and keep the relative configurations of racemic paths.
+The site count records the atom combinations in the search. A missing or
+incomplete count does not remove a rate or change its value. Rotational symmetry,
+rotor symmetries and optical weights supply the statistical factors.
 The rotational and vibrational data come from the selected calculations.
 Harmonic ZPE sets the energy reference even when a vibration is replaced by
 a hindered rotor.

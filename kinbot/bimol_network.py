@@ -212,7 +212,10 @@ class BimolecularNetwork:
                 key = (reaction.family_name,
                        getattr(reaction, 'stereopath_id',
                                tuple(reaction.instance)))
-                sites.setdefault(key, int(reaction.site_degeneracy))
+                count = reaction.site_degeneracy
+                if not isinstance(count, (int, np.integer)) or isinstance(count, bool) or count < 1:
+                    return None
+                sites.setdefault(key, int(count))
                 continue
             instances = getattr(reaction, 'search_instances',
                                 [reaction.instance])

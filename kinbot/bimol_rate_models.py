@@ -216,14 +216,15 @@ def prepare_models(network):
         for group in path_groups:
             best = group[0]
             try:
+                for entry in group if mc else [best]:
+                    if entry.get('endpoint_conflicts') or entry.get('energy_conflicts'):
+                        raise ValueError(f"Calculations of saddle {entry['id']} disagree on its connected species or energy.")
                 observations = [reaction for entry in group
                                 for reaction in entry.get('_observations', [entry['reaction']])]
                 point = ensemble([reaction.ts for reaction in observations], population) if mc else best['species']
-                # Different complex records can keep equivalent TS observations
-                # apart. Check the reacting sites of every observation used here.
+                # Site counts describe the searches. MESS counts equivalent
+                # paths through molecular symmetry and optical weights.
                 counting = network._site_counting(dict(best, _observations=observations))
-                if counting['unlabelled_model_conversion']['additional_site_multiplier'] != 1.:
-                    raise ValueError('Reaction-site counting has conflicting or missing observations.')
                 pathways.append(dict(id=best['id'], reactant=endpoints[0], product=endpoints[1],
                     reactant_complex=complex_ids.get(('rc', endpoints[0])),
                     product_complex=complex_ids.get(('pc', endpoints[1])),

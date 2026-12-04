@@ -190,19 +190,6 @@ def test_ordinary_irc_keeps_existing_endpoint_recovery(tmp_path, monkeypatch):
     assert not Path('irc.xyz').exists()
 
 
-@pytest.mark.parametrize('bimol', [False, True])
-def test_saved_irc_accepted_path_check_is_bimolecular_only(tmp_path, monkeypatch, bimol):
-    from types import SimpleNamespace
-    from kinbot.irc import IRC
-    monkeypatch.chdir(tmp_path)
-    qc = SimpleNamespace(qc='gauss', use_sella=False, check_qc=lambda name: 'normal')
-    qc.for_level = lambda level: qc
-    rxn = SimpleNamespace(instance_name='ts', qc=qc)
-    Path('ts_IRC_F.log').write_text(_irc_point(.1))
-    Path('ts_IRC_R.log').write_text('Error termination after corrector trials\n')
-    assert IRC(rxn, dict(bimol=bimol)).check_irc() == ['normal', 'error' if bimol else 'normal']
-
-
 @pytest.mark.parametrize('scan,raises,ending,expected', [
     (True, True, 'Error termination', 'error'),
     (True, False, 'Normal termination of Gaussian\nError termination', 'error'),

@@ -898,9 +898,9 @@ class QuantumChemistry:
         values = {
             'label': job,
             'done_file': job + '.done',
-            'atom': list(species.atom),
-            'atom_a': list(species.fragA.atom),
-            'atom_b': list(species.fragB.atom),
+            'atom': plain_symbols(species.atom),
+            'atom_a': plain_symbols(species.fragA.atom),
+            'atom_b': plain_symbols(species.fragB.atom),
             'charge': species.charge,
             'mult': species.mult,
             'charge_a': species.fragA.charge,

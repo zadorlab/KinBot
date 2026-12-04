@@ -62,6 +62,7 @@ def test_generated_worker_accepts_equivalent_transfer(tmp_path, monkeypatch,
 
     monkeypatch.setattr(bimol, 'find_ts_candidates', search)
     source = Path(job + '.py')
+    assert 'np.str_(' not in source.read_text()
     exec(compile(source.read_text(), str(source), 'exec'), {})
     with Path(job + '.pkl').open('rb') as stream:
         result = pickle.load(stream)['data']
@@ -80,7 +81,7 @@ def write_force_input(worker, species, conformers_a=None):
              f'conformers_b = np.array({[species.fragB.geom.tolist()]}, dtype=float)']
     for name, point in [('frag_a', species.fragA), ('frag_b', species.fragB), ('species', species)]:
         lines.append(f'{name} = StationaryPoint({name!r}, {point.charge}, {point.mult}, '
-                     f'atom={list(point.atom)!r})')
+                     f'atom={[str(atom) for atom in point.atom]!r})')
     worker.write_text('\n'.join(lines))
 
 

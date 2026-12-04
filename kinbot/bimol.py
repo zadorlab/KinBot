@@ -143,13 +143,8 @@ def _json(path, data):
 
 
 def _merge_status(record, updates):
-    """Update the result itself, reading older nested status fields if present."""
-    had_nested_status = 'lifecycle' in record
-    previous = record.pop('lifecycle', {})
-    for key, value in previous.items():
-        record.setdefault(key, value)
-    changed = had_nested_status or any(
-        key not in record or record[key] != value for key, value in updates.items())
+    """Return whether any recorded value changed."""
+    changed = any(key not in record or record[key] != value for key, value in updates.items())
     record.update(updates)
     return changed
 
@@ -1851,15 +1846,7 @@ def _check_force_worker_state(call, point, name):
     elements = next((kw.value for kw in call.keywords if kw.arg == 'atom'), None)
     if not isinstance(elements, ast.List):
         raise ValueError(f'The saved input lacks the {name} atom order.')
-    symbols = []
-    for element in elements.elts:
-        # NumPy 2 wrote np.str_('C') in older generated workers.
-        if (isinstance(element, ast.Call) and isinstance(element.func, ast.Attribute)
-                and element.func.attr == 'str_' and isinstance(element.func.value, ast.Name)
-                and element.func.value.id == 'np' and len(element.args) == 1):
-            element = element.args[0]
-        symbols.append(ast.literal_eval(element))
-    if symbols != list(point.atom):
+    if ast.literal_eval(elements) != list(point.atom):
         raise ValueError(f'The {name} atom order differs from the saved input.')
 
 

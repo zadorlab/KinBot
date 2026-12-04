@@ -222,9 +222,7 @@ results remain usable if this option changes on restart.
   IRCs use the selected TS surface. Global submission resources and L3 remain
   unchanged.
 - Include the selected L1/L2 level in final bimolecular IRC job names. An L2
-  refinement with unchanged TS coordinates must not reuse an L1 IRC. Earlier
-  geometry-only IRC files are kept, but restarting requests new IRC jobs with
-  the level in their names, even when the requested level has not changed.
+  refinement with unchanged TS coordinates must not reuse an L1 IRC.
 - Standardize preliminary conformer controls on lowercase `l0_*`, retaining
   all previous input aliases, including `semi_emp_confomer_threshold`.
   Ordinary inputs without profiles keep their existing calculator and command.

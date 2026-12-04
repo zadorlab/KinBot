@@ -82,14 +82,6 @@ def test_repeated_status_does_not_write_but_real_change_does(tmp_path, monkeypat
     assert 'lifecycle' not in saved
 
 
-def test_older_nested_status_is_read_into_the_result_once(tmp_path, monkeypatch):
-    species, _ = prepared_cluster(tmp_path, monkeypatch)
-    result = Path('bimol/search/0/result.json')
-    result.write_text(json.dumps({'lifecycle': {'old_field': 3}}))
-    bimol.update_bimol_status(species.reac_obj[0], final_status='final_exported')
-    assert json.loads(result.read_text()) == {'old_field': 3, 'final_status': 'final_exported'}
-
-
 def test_failed_representative_still_releases_an_alternative(tmp_path, monkeypatch):
     species, par = prepared_cluster(tmp_path, monkeypatch)
     bimol.release_final_ts_clusters(species, par)

@@ -1,4 +1,4 @@
-from kinbot.species_routing import routing_name, RESULT_PUBLICATION_PENDING
+from kinbot.species_routing import routing_name, conformer_name, RESULT_PUBLICATION_PENDING
 import os
 import sys
 import subprocess
@@ -140,7 +140,8 @@ class QuantumChemistry:
 
     def get_qc_arguments(self, job, mult, charge, nel, ts=0, step=0, max_step=0,
                          irc=None, scan=0, high_level=0, hir=0,
-                         start_from_geom=0, rigid=0, aie=0, L3=False, vts=0):
+                         start_from_geom=0, rigid=0, aie=0, L3=False, vts=0,
+                         search_from_product=False):
         '''
         Method to get the argument to pass to ase, which are then passed to the qc codes.
         Job: name of the job
@@ -157,6 +158,7 @@ class QuantumChemistry:
         # The older unimolecular addition search uses a scan theory by name.
         # Bimolecular additions use their assigned L0/L1/L2 calculation theory.
         unimol_addition = not self.par['bimol'] and 'R_Addition_MultipleBond' in job
+        product_scission = bool(self.par['bimol'] and search_from_product)
         if self.qc == 'gauss':
             nproc = max(1, min(nel, self.ppn))
             kwargs = {
@@ -198,8 +200,10 @@ class QuantumChemistry:
                     if self.par['bimol']:
                         kwargs['method'] = self.method
                         kwargs['basis'] = self.basis
-                        kwargs['opt'] = 'QST3,AddRedundant'
-                        kwargs.pop('guess', None)
+                        kwargs['opt'] = ('ModRedun,Loose,CalcFC' if product_scission
+                                         else 'QST3,AddRedundant')
+                        if not product_scission:
+                            kwargs.pop('guess', None)
                 else:
                     kwargs['method'] = self.method
                     kwargs['basis'] = self.basis
@@ -218,7 +222,7 @@ class QuantumChemistry:
                 kwargs.pop('chk', None)
             else:
                 kwargs['freq'] = 'freq'  # ? 
-            if (scan or unimol_addition) and not vts:
+            if (scan or unimol_addition) and not vts and not product_scission:
                 kwargs['method'] = self.scan_method
                 kwargs['basis'] = self.scan_basis
             if irc is not None:
@@ -314,7 +318,7 @@ class QuantumChemistry:
                         kwargs['geom_opt_tol_displacement'] = '6000'
                         kwargs['geom_opt_tol_energy'] = '500'
 
-            if scan or unimol_addition:
+            if (scan or unimol_addition) and not product_scission:
                 kwargs['method'] = self.scan_method
                 kwargs['basis'] = self.scan_basis
             if vts:
@@ -517,13 +521,8 @@ class QuantumChemistry:
         conf_idx: index of ring conformer in the conformer search
         dih_idx: index of the dih for this conformer
         '''
-        if species.wellorts:
-            job = 'conf/' + species.name + '_r' + str(conf_idx).zfill(self.zf) \
-                  + '_' + str(dih_idx).zfill(self.zf)
-        else:
-            job = 'conf/' + routing_name(species) + '_r' \
-                  + str(conf_idx).zfill(self.zf) + '_' \
-                  + str(dih_idx).zfill(self.zf)
+        job = ('conf/' + conformer_name(species, self.par['bimol']) + '_r'
+               + str(conf_idx).zfill(self.zf) + '_' + str(dih_idx).zfill(self.zf))
 
         self._prepare_stereochemistry(species)
 
@@ -595,14 +594,13 @@ class QuantumChemistry:
         wellorts: 0 for wells and 1 for saddle points
         index: >=0 for sampling, each job will get numbered with index
         '''
+        if self.par['bimol'] and not species.wellorts:
+            geom = geometry.perturb_geometry(geom)
         add = ''
         if semi_emp:
             add = 'semi_emp_'
-        if species.wellorts:
-            job = 'conf/' + species.name + '_' + add + str(index).zfill(self.zf)
-        else:
-            job = 'conf/' + routing_name(species) + '_' + add \
-                  + str(index).zfill(self.zf)
+        job = ('conf/' + conformer_name(species, self.par['bimol']) + '_'
+               + add + str(index).zfill(self.zf))
 
         self._prepare_stereochemistry(species)
 
@@ -771,6 +769,8 @@ class QuantumChemistry:
         '''
         Creates a geometry optimization input and runs it.
         '''
+        if self.par['bimol']:
+            geom = geometry.perturb_geometry(geom)
         #if mp2 and (self.qc == 'fc' or self.qc == 'orca'):
         #    return 0
         if do_vdW:
@@ -874,7 +874,7 @@ class QuantumChemistry:
         self.submit_qc(job, min(species.nel, self.ppn))
         return 0
 
-    def _bimol_template_values(self, job, species):
+    def _bimol_template_values(self, job, species, calculator_kwargs=None):
         """Return calculator and convergence settings for both L0 worker types."""
         settings = self.par['bimol_search_kwargs'].copy()
         settings.update({
@@ -882,13 +882,16 @@ class QuantumChemistry:
             'sella_steps': self.par['sella_steps'],
             'optical_population': self.par.get('optical_population', 'specified'),
         })
-        kwargs = self.get_qc_arguments(
-            job, species.mult, species.charge, species.nel)
-        kwargs.pop('freq', None)
-        kwargs.pop('opt', None)
-        if self.qc == 'qchem':
-            kwargs['jobtype'] = None
-        kwargs = self.merge_kwargs(kwargs)
+        if calculator_kwargs is None:
+            kwargs = self.get_qc_arguments(
+                job, species.mult, species.charge, species.nel)
+            kwargs.pop('freq', None)
+            kwargs.pop('opt', None)
+            if self.qc == 'qchem':
+                kwargs['jobtype'] = None
+            kwargs = self.merge_kwargs(kwargs)
+        else:
+            kwargs = calculator_kwargs
         module, code = {
             'gauss': ('kinbot.ase_modules.calculators.gaussian', 'Gaussian'),
             'qchem': ('kinbot.ase_modules.calculators.qchem', 'QChem'),
@@ -901,6 +904,8 @@ class QuantumChemistry:
             'atom': plain_symbols(species.atom),
             'atom_a': plain_symbols(species.fragA.atom),
             'atom_b': plain_symbols(species.fragB.atom),
+            'isotope_labels': [list(map(int, getattr(fragment, 'isotopes', [0] * fragment.natom)))
+                              for fragment in (species.fragA, species.fragB)],
             'charge': species.charge,
             'mult': species.mult,
             'charge_a': species.fragA.charge,
@@ -920,6 +925,23 @@ class QuantumChemistry:
             'search_kwargs': settings,
         }
         return values
+
+    def _bimol_single_point_kwargs(self, job, species):
+        kwargs = self.get_qc_arguments(job, species.mult, species.charge, species.nel)
+        for key in ('charge', 'mult', 'multiplicity'):
+            kwargs.pop(key, None)
+        kwargs = self.merge_kwargs(kwargs)
+        # The pair and its isolated radicals have different spin states.
+        # A calculator override for the pair must not change a fragment.
+        kwargs['charge'] = species.charge
+        kwargs.pop('mult', None)
+        kwargs.pop('multiplicity', None)
+        kwargs['multiplicity' if self.qc == 'qchem' else 'mult'] = species.mult
+        kwargs.pop('freq', None)
+        kwargs.pop('opt', None)
+        if self.qc == 'qchem':
+            kwargs['jobtype'] = None
+        return kwargs
 
     def _write_bimol_job(self, job, template_name, values, species):
         os.makedirs(os.path.dirname(job), exist_ok=True)
@@ -947,6 +969,9 @@ class QuantumChemistry:
         values['search_kwargs']['equivalent_bond_changes'] = values.get('equivalent_bond_changes', [])
         values.update({
             'reaction_name': reaction.instance_name,
+            'pose_directory': (os.path.join('bimol', reaction.instance_name, 'all_poses')
+                               if not sequential and getattr(reaction, 'addition_fallback', False)
+                               else os.path.join('bimol', reaction.instance_name)),
             'reactant_geom': np.asarray(species.geom).tolist(),
             'instance': list(reaction.instance),
             'conformers_a': [np.asarray(species.fragA.geom).tolist()],
@@ -979,6 +1004,135 @@ class QuantumChemistry:
         })
         return self._write_bimol_job(
             job, 'ase_bimol_irc.tpl.py', values, species)
+
+    def _barrierless_calculator_kwargs(self, job, species):
+        if self.qc == 'qchem':
+            # Preserve the job labels used by existing barrierless searches.
+            from kinbot.ase_modules.calculators.qchem import scratch_id
+            job += '_' + scratch_id(job)
+        kwargs = self._bimol_single_point_kwargs(job, species)
+        if self.qc == 'orca':
+            kwargs['directory'] = job + '_orca'
+        elif self.qc in ('gauss', 'qchem'):
+            kwargs['label'] = job
+        return kwargs
+
+    def qc_barrierless_fragments(self, species, previous=None):
+        """Prepare the isolated fragments once before submitting their orientations."""
+        import json
+        from pathlib import Path
+        from kinbot.bimol import _json
+        from kinbot.bimol_association import settings, SEARCH_DIRECTORY, read_report
+        level = getattr(self, 'theory_level', None) or ('l1' if previous else 'l0')
+        options = settings(self.par.get('bimol_barrierless_kwargs', {}))
+        directory = SEARCH_DIRECTORY / level
+        job = str(directory / 'barrierless_fragments')
+        report_file = directory / 'barrierless.json'
+        if report_file.exists():
+            report = read_report(report_file)
+            if report['options']['max_poses'] > options['max_poses']:
+                raise ValueError('Association pose budget was reduced below the saved calculation; use the recorded budget.')
+        values = self._bimol_template_values(job, species,
+            calculator_kwargs=self._barrierless_calculator_kwargs(job, species))
+        a = (previous['conformers_a'] if previous else
+             [species.fragA.geom])
+        b = (previous['conformers_b'] if previous else
+             [species.fragB.geom])
+        payload = dict(conformers_a=np.asarray(a).tolist(), conformers_b=np.asarray(b).tolist(),
+            kind='fragments', overrides={key: value for key, value in options.items() if key != 'max_poses'},
+            directory=str(directory))
+        values.update(payload=payload, reactant_geom=np.asarray(species.geom).tolist())
+        values['fragment_kwargs'] = [self._barrierless_calculator_kwargs(
+            job+f'_fragment_{index}', fragment)
+            for index, fragment in enumerate((species.fragA, species.fragB))]
+        from kinbot.bimol_scission import _fragment_labels
+        from kinbot.profiled_qc import _profile_payload, _backend_parameters
+        from kinbot.theory import resolve_profiles
+        labels = _fragment_labels(species)
+        payload['fragment_labels'] = [{key: [int(value) for value in getattr(fragment, key)]
+            for key in ('isotopes', 'formal_charges') if hasattr(fragment, key)}
+            for fragment in (species.fragA, species.fragB)]
+        values['fragment_labels'] = payload['fragment_labels']
+        profile = getattr(self, 'theory_profile', None)
+        if profile is None:
+            profile = resolve_profiles(self.par)['l1']
+        theory = _profile_payload(profile, self.par)
+        generated = _backend_parameters(self.par, profile)['calc_kwargs']
+        overrides = {key: value for key, value in self.par.get('calc_kwargs', {}).items()
+                     if key not in generated or generated[key] != value}
+        removed = sorted(key for key in profile.calculator_kwargs
+                         if key not in self.par.get('calc_kwargs', {}))
+        if overrides or removed:
+            theory['backend_overrides'] = dict(values=overrides, removed=removed)
+        theory.update(effective_method=self.method, effective_basis=self.basis)
+        record = dict(payload=payload, atom=plain_symbols(species.atom), charge=species.charge,
+                      spin=species.mult, calculator=values['calculator_kwargs'],
+                      model=values['model'], task=values['task'],
+                      fragment_kwargs=values['fragment_kwargs'],
+                      theory=theory, atom_labels=labels)
+        # Reuse the ordinary scientific theory record. Executable paths,
+        # device and generated resource keywords remain worker provenance.
+        search_input = dict(atom=plain_symbols(species.atom), charge=species.charge,
+            spin=species.mult, conformers_a=payload['conformers_a'],
+            conformers_b=payload['conformers_b'],
+            fragment_states=[(fragment.charge, fragment.mult)
+                             for fragment in (species.fragA, species.fragB)],
+            atom_labels=labels,
+            options={key: value for key, value in options.items() if key != 'max_poses'},
+            theory=theory, model=values['model'], task=values['task'])
+        search_input = json.loads(json.dumps(search_input))
+        common = directory / 'search_input.json'
+        if common.exists():
+            saved = json.loads(common.read_text())
+            if 'theory' not in saved:
+                raise ValueError(f'{job}: saved association input lacks the scientific theory record; '
+                                 'preserve its files and use a fresh directory.')
+            if saved != search_input:
+                raise ValueError(f'{job}: association calculation settings changed; use a fresh directory.')
+        common.parent.mkdir(parents=True, exist_ok=True)
+        if not common.exists():
+            if any(directory.glob('fragment_*')) or any(directory.glob('p[0-9]*')):
+                raise ValueError(f'{directory}: existing barrierless calculations lack their scientific theory record.')
+            _json(common, search_input)
+        path = Path(job+'_input.json')
+        record = json.loads(json.dumps(record))
+        if path.exists():
+            saved = json.loads(path.read_text())
+            fields = ('payload', 'atom', 'charge', 'spin', 'theory', 'atom_labels')
+            if any(saved.get(key) != record.get(key) for key in fields):
+                raise ValueError(f'{job}: association input changed; use a fresh calculation directory.')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            _json(path, record)
+        if self.check_qc(job) in ('normal', 'error', 'running'):
+            return job
+        self._write_bimol_job(job, 'ase_bimol_barrierless.tpl.py', values, species)
+        return job
+
+    def qc_barrierless_orientation(self, species, job, payload):
+        """Submit one rigid orientation, with independent calculator files."""
+        from pathlib import Path
+        import json
+        from kinbot.bimol import _json
+
+        path = Path(job + '_input.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            if json.loads(path.read_text()) != payload:
+                raise ValueError(f'{job}: saved barrierless orientation differs from the requested one.')
+        else:
+            if Path(job + '.py').exists() or Path(job + '.done').exists():
+                raise ValueError(f'{job}: worker input is missing; cannot verify the saved orientation.')
+            _json(path, payload)
+        if self.check_qc(job) != 0:
+            return
+        kwargs = self._barrierless_calculator_kwargs(job, species)
+        values = self._bimol_template_values(job, species, calculator_kwargs=kwargs)
+        values.update(payload=payload, reactant_geom=np.asarray(species.geom).tolist(),
+                      fragment_labels=[{key: [int(v) for v in getattr(frag, key)]
+                          for key in ('isotopes', 'formal_charges') if hasattr(frag, key)}
+                          for frag in (species.fragA, species.fragB)], fragment_kwargs=[])
+        self._write_bimol_job(job, 'ase_bimol_barrierless.tpl.py', values, species)
 
     def qc_opt_ts(self, species, geom, high_level=0, ext=None, fdir=None):
         '''Creates a ts optimization input and runs it
@@ -1249,6 +1403,12 @@ class QuantumChemistry:
         self.job_ids.pop(target, None)
         return result
 
+    def _bimolecular_worker(self, job):
+        """Include product-first workers in bimolecular path and failure handling."""
+        return bool(self.par.get('bimol') and (
+            job.startswith(('bimol/', 'product_spin/', 'pi_scission_'))
+            or '_pi_adduct_' in job))
+
     def submit_qc(self, job, nproc, singlejob=1, jobtype=None):
         '''Submit a job to the queue, unless the job:
             * has finished with Normal termination
@@ -1306,7 +1466,7 @@ class QuantumChemistry:
         template_file = f'{kb_path}/tpl/{self.queuing}_python.tpl'
         # These workers keep their inputs and results below the calculation
         # directory, including when a custom queue header changes directory.
-        root_worker = self.par.get('bimol') and job.startswith(('bimol/', 'product_spin/'))
+        root_worker = QuantumChemistry._bimolecular_worker(self, job)
         if self.qc == 'orca' and not root_worker:
             python_file = f'{os.path.basename(job)}.py'
         else:
@@ -1696,8 +1856,8 @@ class QuantumChemistry:
                        'skipping it.')
         return None
 
-    def check_qc(self, job):
-        """Read job status, allowing 60 s for a submitted job's final files."""
+    def check_qc(self, job, *, ts_step=False):
+        """A missing submitted TS step returns 'missing' after its queue and file checks."""
         if self.par.get('bimol') and self.queuing in ('slurm', 'pbs'):
             path_job = job.removesuffix('_prod')
             if (path_job.endswith(('_IRC_F', '_IRC_R'))
@@ -1724,7 +1884,9 @@ class QuantumChemistry:
         # wait, so later checks cannot start another minute for the same job.
         if not hasattr(self, '_completion_deadlines'):
             self._completion_deadlines = {}
-        key = (job, self.job_ids[job])
+        # An ordinary status check can start its wait during a scheduler outage.
+        # A TS step needs a full minute after the scheduler confirms it ended.
+        key = (job, self.job_ids[job], ts_step)
         if status == 'running':
             self._completion_deadlines.pop(key, None)
             return status
@@ -1734,17 +1896,17 @@ class QuantumChemistry:
         if status != 0:
             return status
 
-        bimol_worker = waiting_for_product or (self.par.get('bimol')
-                        and job.startswith(('bimol/', 'product_spin/')))
+        bimol_worker = waiting_for_product or QuantumChemistry._bimolecular_worker(self, job)
+        missing_status = 'error' if bimol_worker else ('missing' if ts_step else 0)
         deadline = self._completion_deadlines.get(key)
         if deadline is None and key in self._completion_deadlines:
-            return 'error' if bimol_worker else status
+            return missing_status
         now = time.monotonic()
         if deadline is not None and now < deadline:
             return 'running'
-        # Before starting or expiring a bimolecular worker's grace period,
+        # Before starting or expiring the wait for a required result,
         # confirm that the scheduler could list its jobs and this ID was absent.
-        if bimol_worker and not self.submitted_job_has_ended(job):
+        if (bimol_worker or ts_step) and not self.submitted_job_has_ended(job):
             self._completion_deadlines.pop(key, None)
             return 'running'
         if deadline is None:
@@ -1759,8 +1921,7 @@ class QuantumChemistry:
         if bimol_worker:
             logger.warning(f'{job}: bimolecular calculation failed. Incomplete '
                            'files were kept; this run will not submit the job again.')
-            return 'error'
-        return status
+        return missing_status
 
     @staticmethod
     def _pbs_job_in_queue(job_id):
@@ -1877,7 +2038,7 @@ class QuantumChemistry:
                 # kinds of job run, so take the Sella log when it is there.
                 if getattr(self, 'use_sella', False) and os.path.exists(job + '_sella.log'):
                     log_file = job + '_sella.log'
-                done_marker = (self.par.get('bimol') and job.startswith(('bimol/', 'product_spin/'))
+                done_marker = (QuantumChemistry._bimolecular_worker(self, job)
                                and os.path.exists(job + '.done'))
                 log_file_exists = os.path.exists(log_file)
                 if log_file_exists and not done_marker:

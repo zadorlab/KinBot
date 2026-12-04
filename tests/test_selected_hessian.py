@@ -206,6 +206,7 @@ class TestSelectedHessian(unittest.TestCase):
                     self.assertAlmostEqual(self.species.energy, -100.)
 
     def test_fairchem_worker_saves_the_model_it_actually_used(self):
+        from kinbot.geometry import perturb_geometry
         self.par['bimol'] = 1
         self.qc.qc = 'fc'
         self.par['sella_kwargs']['internal'] = True
@@ -221,7 +222,8 @@ class TestSelectedHessian(unittest.TestCase):
                 job = self.qc.submit_qc.call_args.args[0]
                 # No model loading, GPU work or optimization is needed to check
                 # the worker -> pickle -> database -> selected-result handoff.
-                calculator = SinglePointCalculator(Atoms(point.atom, positions=point.geom),
+                calculator = SinglePointCalculator(Atoms(point.atom,
+                    positions=perturb_geometry(point.geom)),
                     energy=-10., forces=np.zeros((len(atoms), 3)))
                 raw = [] if len(atoms) == 1 else [500., 1000., 1500.]
                 with patch.dict('sys.modules', {'fairchem.core': SimpleNamespace(

@@ -240,6 +240,8 @@ class ProfiledQuantumChemistry:
         self.legacy = QuantumChemistry(par, profile_backend=True)
         for level, backend in self.backends.items():
             backend.theory_level = level
+            if par.get('bimol'):
+                backend.theory_profile = self.profiles[level]
             backend.optimizer = self.profiles[level].optimizer
             if backend.use_sella or backend.qc == 'fc':
                 backend.par['sella_kwargs'].setdefault('internal', True)
@@ -260,7 +262,7 @@ class ProfiledQuantumChemistry:
             original = backend.submit_qc
             original_check = backend.check_qc
 
-            def check(job, *, _level=level, _check=original_check):
+            def check(job, *, _level=level, _check=original_check, **kwargs):
                 # An existing rotor name does not identify its calculation
                 # level. Refuse it before a backend can read or ingest results.
                 if _rotor_job(job) and job not in self._routes:
@@ -273,7 +275,7 @@ class ProfiledQuantumChemistry:
                 if job in self._routes and self._routes[job]['level'] != _level:
                     raise ValueError(f'{job}: requested {_level.upper()} differs from '
                                      'its recorded theory level.')
-                return _check(job)
+                return _check(job, **kwargs)
 
             backend.record_reference_level = partial(self._record, level=level)
             backend.check_qc = check

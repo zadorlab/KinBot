@@ -84,8 +84,9 @@ class IRC:
                                    self.rxn.species.mult,
                                    atom=self.rxn.species.atom,
                                    geom=geom)
+            if hasattr(self.rxn.species, 'isotopes'):
+                temp.isotopes = list(self.rxn.species.isotopes)
             temp.characterize()
-
             st_pts[i] = temp
             if self.par['bimol']:
                 from kinbot.bimol import _expected_graphs, matches_expected_product
@@ -118,6 +119,7 @@ class IRC:
                                            self.par.get('optical_population', 'specified'))
                 if matches:
                     ini_well_hits += 1
+                    ini_well_hit = i
                 else:
                     prod_hit = i  # this leaves the possibility of a chirality changing reaction
 
@@ -153,6 +155,7 @@ class IRC:
             return 0
         else:
             logger.info('\tIRCs successful for {}'.format(instance_name))
+            self.rxn.irc_reactant = st_pts[ini_well_hit]
             return st_pts[prod_hit]
 
     def problem_in_geom(self, geom):
@@ -245,8 +248,15 @@ class IRC:
                     template_file = f'{kb_path}/tpl/ase_sella_irc.tpl.py'
             else:
                 template_file = f'{kb_path}/tpl/ase_{self.qc.qc}_irc.tpl.py'
+            endpoint_symmetry_breaking = ''
+            if self.par['bimol']:
+                indent = '' if self.qc.qc == 'fc' and not self.qc.use_sella else '    '
+                endpoint_symmetry_breaking = (
+                    f'{indent}from kinbot.geometry import perturb_geometry\n'
+                    f'{indent}mol.positions = perturb_geometry(mol.positions)\n')
             template = open(template_file, 'r').read()
             template = template.format(label=irc_name,
+                                       endpoint_symmetry_breaking=endpoint_symmetry_breaking,
                                        frequency_mode=self.qc.frequency_mode,
                                        optimizer=self.qc.optimizer,
                                        profiled=self.qc.theory_level is not None,

@@ -1,4 +1,4 @@
-from kinbot.species_routing import routing_key, routing_name
+from kinbot.species_routing import routing_key, routing_name, conformer_name
 import os
 import re
 import random
@@ -641,7 +641,7 @@ class Conformers:
                 if self.species.wellorts:
                     *_, l1_last_row = self.db.select(name=self.species.name)
                 else:
-                    *_, l1_last_row = self.db.select(name=f'{routing_name(self.species)}_well')
+                    *_, l1_last_row = self.db.select(name=f'{name}_well')
                 l1energy = l1_last_row.data.get('energy') * constants.EVtoHARTREE
                 l1energy += l1_last_row.data.get('zpe')
                 parent_allowed = configured_geometry_allowed(
@@ -860,10 +860,7 @@ class Conformers:
         r = ''
         if ring:
             r = 'r'
-        if self.species.wellorts:
-            ff = open('conf/' + self.species.name + r + '.xyz', 'w')
-        else:
-            ff = open('conf/' + routing_name(self.species) + r + '.xyz', 'w')
+        ff = open('conf/' + str(self.get_name()) + r + '.xyz', 'w')
         for i, st in enumerate(status):
             s = str(self.species.natom) + '\n'
             s += 'energy = ' + str(energies[i]) + '\n'
@@ -875,11 +872,9 @@ class Conformers:
         ff.close()
 
     def get_name(self):
-        if self.species.wellorts:
-            name = self.species.name
-        else:
-            name = routing_key(self.species)
-        return name
+        if self.bimol and getattr(self.species, 'bimol_product_job', None):
+            return conformer_name(self.species, True)
+        return self.species.name if self.species.wellorts else routing_key(self.species)
 
     def log_ext(self, job):
         """Extension of the output file that marks a finished job of this backend."""

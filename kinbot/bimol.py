@@ -58,6 +58,30 @@ DEFAULTS = {
 }
 
 
+def prepare_reactants(par):
+    """Build the same separated input pair for KinBot and PES startup."""
+    from kinbot.species_routing import routing_name
+    from kinbot.stereo_identity import require_supported_identity
+
+    settings = validate_search_kwargs(par['bimol_search_kwargs'])
+    fragments = []
+    for index, name in enumerate(('frag_a', 'frag_b')):
+        fragment = StationaryPoint(name, par['charge'][index], par['mult'][index],
+                                   structure=par['structure'][index])
+        fragment.characterize()
+        require_supported_identity(fragment)
+        fragment.name = routing_name(fragment)
+        fragments.append(fragment)
+    species = StationaryPoint('bimolecular', par['charge'], par['mult'][2],
+        smiles=par['smiles'], structure=par['structure'], fragA=fragments[0], fragB=fragments[1],
+        bimol_extra_distance=settings['encounter_extra_distance'])
+    species.characterize()
+    species.short_name = 'w1'
+    species.chemid = '_'.join(sorted(str(fragment.chemid) for fragment in fragments))
+    species.name = routing_name(species)
+    return species
+
+
 def same_stereopath(first, second):
     """Compare bimolecular reaction-site classes during candidate clustering.
 
@@ -227,9 +251,13 @@ def build_bimolecular_ts(reaction, qc):
     from kinbot.stereo_identity import canonical_identity
     ts.optical_reference = canonical_identity(species)
     load_calculation_record(ts, qc, reaction.instance_name)
-    endpoints = _l0_endpoint_species(reaction)
+    endpoints = getattr(reaction, 'product_search_endpoints', None)
+    if endpoints is None:
+        endpoints = _l0_endpoint_species(reaction)
+        if not endpoints:
+            raise ValueError(f'Missing configured L0 endpoints for {reaction.instance_name}.')
     if not endpoints:
-        raise ValueError(f'Missing configured L0 endpoints for {reaction.instance_name}.')
+        raise ValueError(f'Missing initial endpoint graphs for {reaction.instance_name}.')
     left, right = endpoints
     ts.optical_reference = canonical_identity(left)
     ts.bond = np.maximum(left.bond, right.bond)
@@ -288,27 +316,8 @@ def update_ts_topology_from_irc(reaction):
     reactant = reaction.irc_reactant
     product = reaction.irc_prod
     ts = reaction.ts
-    reactant_matrices = reactant.bonds or [reactant.bond]
-    product_matrices = product.bonds or [product.bond]
-    ts.bonds = []
-    for reactant_matrix in reactant_matrices:
-        for product_matrix in product_matrices:
-            matrix = np.maximum(reactant_matrix, product_matrix)
-            if not any(np.array_equal(matrix, existing)
-                       for existing in ts.bonds):
-                ts.bonds.append(matrix)
-    ts.bond = np.maximum(reactant.bond, product.bond)
-    ts.bond01 = (ts.bond > 0).astype(int)
-    ts.reac_bond = (np.asarray(product.bond01)
-                    - np.asarray(reactant.bond01))
-    from kinbot.hydrogen_bridges import spectator_bridges, find_bridges
-    ts.hydrogen_bridges = spectator_bridges(reactant, product)
-    ts.distance_mx()
-    ts.hydrogen_bridges = find_bridges(ts, ts.bond)
-    ts.find_cycle()
-    ts.characterize(bond_mx=ts.bond)
-    from kinbot.reaction_path import prepare_stereopath
-    prepare_stereopath(ts, reactant, product)
+    from kinbot.reaction_path import prepare_irc_saddle
+    prepare_irc_saddle(ts, reactant, product)
     reaction.actual_bond_changes = {
         'formed': [[first, second] for first in range(ts.natom)
                    for second in range(first + 1, ts.natom)
@@ -462,7 +471,12 @@ def release_final_ts_clusters(species, par):
 
     indices = [index for index, reaction in enumerate(species.reac_obj)
                if getattr(reaction, 'bimol_search', False)
-               and not getattr(reaction, 'pose_search_template', False)]
+               and not getattr(reaction, 'pose_search_template', False)
+               # A covered site has no saddle to wait for. Earlier promoted
+               # variants still need their final IRC and must remain here.
+               and not (not hasattr(reaction, 'search_parent') and (
+                   getattr(reaction, 'association_covered', None)
+                   or getattr(reaction, 'bimol_final_status', None) == 'covered_by_association'))]
     if not indices:
         return False
     clustered = [index for index in indices if hasattr(
@@ -1069,6 +1083,7 @@ def _endpoint_configuration(atoms):
 
 def _endpoint(atoms, calculator, settings, expected, directory):
     atoms = atoms.copy()
+    atoms.positions = geometry.perturb_geometry(atoms.positions)
     atoms.calc = calculator
     optimizer = Sella(atoms, order=0, internal=False,
                       trajectory=str(directory / 'opt.traj'),
@@ -1330,13 +1345,16 @@ def find_ts_candidates(species, conformers_a, conformers_b, instance,
     summary = {'instance': list(instance), 'attempts': [], 'observations': [],
                'sequential': sequential, 'start_after': start_after,
                'conformer_pair_shape': [len(conformers_a), len(conformers_b)],
-               'sampling_complete': False,
+               'sampling_complete': False, 'calculation_failed': False,
                'sampling_policy': ('first distinct-endpoint IRC-validated pose; TS conformers sampled subsequently'
                                    if sequential else 'all encounter poses')}
-    if sequential and start_after is not None and (workdir / 'search.json').is_file():
-        saved = json.loads((workdir / 'search.json').read_text())
+    if sequential and start_after is not None:
+        record = workdir / 'search.json'
+        saved = json.loads(record.read_text()) if record.is_file() else {}
         # Keep completed IRC checks when a failed L1 calculation reopens the
         # remaining poses. Later saved poses do not belong to this continuation.
+        summary['calculation_failed'] = (saved.get('calculation_failed', True)
+            or any(pose.get('traceback') for pose in saved.get('attempts', [])))
         summary['observations'] = [item for item in saved.get('observations', [])
             if 'cursor' in item and tuple(item['cursor']) <= tuple(start_after)]
     saddles = []
@@ -1384,6 +1402,7 @@ def find_ts_candidates(species, conformers_a, conformers_b, instance,
                                     for item in candidates]})
                         pose['path'] = path['status']
                     except Exception:
+                        summary['calculation_failed'] = True
                         pose.update({'status': 'error',
                                      'traceback': traceback.format_exc()})
                         _json(workdir / 'search.json', summary)
@@ -1399,11 +1418,14 @@ def find_ts_candidates(species, conformers_a, conformers_b, instance,
                                 candidate, species.charge, species.mult,
                                 calculator, settings, candidate_dir)
                         except Exception:
+                            summary['calculation_failed'] = True
                             candidate_dir.mkdir(parents=True, exist_ok=True)
                             result = {'converged': False, 'saddle': False,
                                       'traceback': traceback.format_exc()}
                             _json(candidate_dir / 'result.json', result)
                             continue
+                        if result.get('error'):
+                            summary['calculation_failed'] = True
                         if result['saddle']:
                             observation = {
                                 'conformers': [index_a, index_b],
@@ -1445,6 +1467,10 @@ def find_ts_candidates(species, conformers_a, conformers_b, instance,
                                     validation_source=str(validation_dir), cursor=cursor)
                                 summary['observations'].append(observation)
                                 if not validation.get('valid'):
+                                    if (validation.get('traceback') or any(
+                                            end.get('error') or end.get('irc_error')
+                                            for end in validation.get('endpoints', []))):
+                                        summary['calculation_failed'] = True
                                     continue
                             saddles.append(observation)
                             if sequential:
@@ -1454,6 +1480,7 @@ def find_ts_candidates(species, conformers_a, conformers_b, instance,
                                 return 0, [ts.positions.copy()], summary
                     _json(workdir / 'search.json', summary)
             except Exception:
+                summary['calculation_failed'] = True
                 summary['attempts'].append({
                     'conformers': [index_a, index_b],
                     'status': 'encounter_error',
@@ -1461,8 +1488,8 @@ def find_ts_candidates(species, conformers_a, conformers_b, instance,
                 })
                 _json(workdir / 'search.json', summary)
     summary.update({'status': 'normal' if saddles else 'error',
-                    'candidates': saddles, 'exhausted': True,
-                    'sampling_complete': True})
+                    'candidates': saddles, 'exhausted': not summary['calculation_failed'],
+                    'sampling_complete': not summary['calculation_failed']})
     _json(workdir / 'search.json', summary)
     geometries = [np.asarray(candidate['geometry']) for candidate in saddles]
     return (0 if geometries else -1), geometries, summary
@@ -1660,18 +1687,29 @@ _REACTION_FIELDS = ('reac_type', 'reac_inst', 'reac_step', 'reac_scan_energy',
                     'reac_ts_done', 'reac_ts_geom', 'reac_ts_freq', 'reac_name', 'reac_obj')
 
 
+def add_pose_search(species, index, qc=None):
+    """Start the ordinary forward search for one previously prepared site."""
+    reaction = species.reac_obj[index]
+    _check_force_search_reactants(species, reaction.instance_name, qc)
+    values = {field: getattr(species, field)[index] for field in _REACTION_FIELDS}
+    species.bimol_pose_searches.append(dict(reaction=reaction, values=values,
+        attempt=0, cursor=None, active=None, done=False))
+    reaction.pose_search_template = True
+    species.reac_ts_done[index] = -998
+
+
 def _initialize_pose_searches(species, par, qc=None):
     """Keep one independent continuation for each enumerated reaction site."""
     species.bimol_pose_searches = []
+    from kinbot.bimol_association import has_saved_search
     for index, reaction in enumerate(species.reac_obj):
         if not getattr(reaction, 'bimol_search', False):
             continue
-        _check_force_search_reactants(species, reaction.instance_name, qc)
-        values = {field: getattr(species, field)[index] for field in _REACTION_FIELDS}
-        species.bimol_pose_searches.append(dict(reaction=reaction, values=values,
-            attempt=0, cursor=None, active=None, done=False))
-        reaction.pose_search_template = True
-        species.reac_ts_done[index] = -998
+        if (getattr(reaction, 'product_search_template', False)
+                or (getattr(reaction, 'association_covered', None)
+                    and not has_saved_search(reaction))):
+            continue
+        add_pose_search(species, index, qc)
     if species.bimol_pose_searches:
         logger.info('Bimolecular poses will be tried sequentially for each reaction site. '
                     'One L0 IRC-validated TS starts each TS conformer search; '
@@ -1681,25 +1719,37 @@ def _initialize_pose_searches(species, par, qc=None):
                            'per pathway; other conformers and ring basins are not exhaustively sampled.')
 
 
+def _validated_pose_variant(species, par, qc, representative):
+    parent = representative['reaction']
+    candidate = representative['candidate']
+    name = f'{parent.instance_name}_{representative["unique_id"]}'
+    variant = type(parent)(species, qc, par, parent.instance, name)
+    variant.guess_geom = np.asarray(candidate['geometry'])
+    variant.search_candidate = candidate
+    variant.initial_reactant_connected = representative['validation'].get(
+        'initial_reactant_connected', any(p.get('state') == 'reactant'
+                                          for p in representative['validation'].get('endpoints', ())))
+    variant.l0_validation = representative['validation']
+    variant.search_parent = parent.instance_name
+    variant.l0_ts_id = representative['unique_id']
+    variant.l0_candidate_id = f'candidate_{representative["cluster_id"]}'
+    variant.search_members = representative['members']
+    variant.search_instances = sorted({tuple(member['instance']) for member in representative['members']})
+    variant.prod_done, variant.valid_prod = 0, []
+    for attribute in ('stereopath_id', 'site_degeneracy', 'site_relations',
+                      'site_members', 'site_tuples', 'allow_reflection', 'addition_face'):
+        if hasattr(parent, attribute):
+            setattr(variant, attribute, getattr(parent, attribute))
+    return variant
+
+
 def _promote_pose(species, par, qc, state, candidate):
     parent = state['reaction']
     representative = dict(reaction=parent, candidate=candidate,
         validation=candidate['validation'], validation_source=candidate['validation_source'])
     export_unique_candidates(species, [[representative]], append=True)
     export_validated_l0(species, [representative], append=True)
-    name = f'{parent.instance_name}_{representative["unique_id"]}'
-    variant = type(parent)(species, qc, par, parent.instance, name)
-    variant.guess_geom = np.asarray(candidate['geometry'])
-    variant.search_candidate = candidate
-    variant.initial_reactant_connected = candidate['validation'].get(
-        'initial_reactant_connected', any(p.get('state') == 'reactant'
-                                          for p in candidate['validation']['endpoints']))
-    variant.l0_validation = candidate['validation']
-    variant.search_parent = parent.instance_name
-    variant.l0_ts_id = representative['unique_id']
-    variant.l0_candidate_id = f'candidate_{representative["cluster_id"]}'
-    variant.search_members = representative['members']
-    variant.search_instances = [list(parent.instance)]
+    variant = _validated_pose_variant(species, par, qc, representative)
     variant.sequential_pose_search = True
     variant.pose_search_attempt = state['attempt']
     variant.pose_search_cursor = candidate['cursor']
@@ -1710,13 +1760,8 @@ def _promote_pose(species, par, qc, state, candidate):
         'ts_conformer_search': bool(par.get('conformer_search')),
         'conformer_and_ring_basin_completeness': 'not established',
     }
-    variant.prod_done, variant.valid_prod = 0, []
-    for attribute in ('stereopath_id', 'site_degeneracy', 'site_relations',
-                      'site_members', 'site_tuples', 'allow_reflection', 'addition_face'):
-        if hasattr(parent, attribute):
-            setattr(variant, attribute, getattr(parent, attribute))
     values = dict(state['values'], reac_step=0, reac_ts_done=0, reac_scan_energy=[],
-                  reac_ts_geom=0, reac_ts_freq=0, reac_name=name, reac_obj=variant)
+                  reac_ts_geom=0, reac_ts_freq=0, reac_name=variant.instance_name, reac_obj=variant)
     index = len(species.reac_obj)
     for field in _REACTION_FIELDS:
         getattr(species, field).append(values[field])
@@ -1748,10 +1793,19 @@ def advance_pose_searches(species, par, qc):
                     continue
             if status >= 0:
                 continue
+            if getattr(state['reaction'], 'addition_fallback', False):
+                from kinbot.bimol_scission import (missing_addition_products,
+                                                  intended_addition_products)
+                targets = missing_addition_products(species, state['reaction'])
+                if intended_addition_products(species, state['reaction']) and not targets:
+                    state.update(done=True, outcome='entrance connection found')
+                    continue
             ts_rejected = getattr(previous, 'bimol_final_status', None) in {
                 'final_barrier_rejected', 'ts_frequency_failed'}
             unexpected = (getattr(previous, 'final_irc_processed', False)
                           and not getattr(previous, 'product_matches_expected', True))
+            if getattr(state['reaction'], 'addition_fallback', False) and targets:
+                unexpected = True
             if not unexpected and (status != -999 or (
                     getattr(previous, 'final_irc_processed', False) and not ts_rejected)):
                 # A later fragment/HIR failure does not justify another TS search.
@@ -1766,6 +1820,10 @@ def advance_pose_searches(species, par, qc):
         job = search_job(reaction.instance_name, state['attempt'], sequential=True)
         status = qc.check_qc(job)
         if status == 0:
+            if getattr(reaction, 'association_covered', None):
+                state.update(done=True, outcome='covered by barrierless reaction')
+                continue
+            state['submitted_attempt'] = state['attempt']
             qc.qc_bimol_search(reaction, attempt=state['attempt'],
                                start_after=state['cursor'], sequential=True)
             pending = True
@@ -1776,16 +1834,32 @@ def advance_pose_searches(species, par, qc):
         search = _job_data(qc, job).get('search', {})
         candidates = search.get('candidates', [])
         if status != 'normal' or not candidates:
-            state['done'] = True
-            logger.warning('No further distinct-endpoint TS found for %s (%s).', reaction.instance_name,
-                           'poses exhausted' if search.get('exhausted') else 'search worker failed')
+            exhausted = search.get('exhausted') and not (
+                search.get('calculation_failed') or search.get('traceback')
+                or any(item.get('traceback') for item in search.get('attempts', [])))
+            if getattr(reaction, 'addition_fallback', False) and 'calculation_failed' not in search:
+                # A PST estimate requires confirmation that the force searches ran
+                # without a calculator failure.
+                exhausted = False
+            if (not exhausted and getattr(reaction, 'addition_fallback', False)
+                    and state.get('submitted_attempt') is None):
+                # A restarted controller can retry a broken calculator. Keep the
+                # failed job record and revisit poses that never finished.
+                state.update(attempt=state['attempt'] + 1, cursor=None)
+                pending = True
+                continue
+            outcome = ('pose budget exhausted' if exhausted
+                       else 'force worker failed before exhausting its pose budget')
+            state.update(done=True, outcome=outcome)
+            logger.warning('No further distinct-endpoint TS found for %s (%s).',
+                           reaction.instance_name, outcome)
             continue
         candidate = candidates[0]
         validation = candidate.get('validation', {})
         if not validation.get('valid'):
             logger.warning('Saved pose search %s lacks distinct-endpoint IRC validation; '
                            'this pathway is not promoted. Use a fresh directory for the new policy.', job)
-            state['done'] = True
+            state.update(done=True, outcome='saved force result lacks usable IRC validation')
             continue
         state['cursor'] = candidate['cursor']
         entry = dict(reaction=reaction, candidate=candidate)
@@ -1798,6 +1872,15 @@ def advance_pose_searches(species, par, qc):
     for state, entry, existing in sorted(ready, key=lambda item: item[2] == 0):
         reaction, candidate = entry['reaction'], entry['candidate']
         validation = candidate['validation']
+        from kinbot.bimol_association import candidate_covered
+        if existing == 0 and candidate_covered(species, validation):
+            logger.info('%s: the complete configured products already have a '
+                        'barrierless connection; no new L1 saddle job is needed.',
+                        candidate['directory'])
+            state['attempt'] += 1
+            reaction.bimol_final_status = 'covered_by_association'
+            pending = True
+            continue
         # Compare with previous promotions, including equivalent reacting sites.
         # Different configured products still need their own L1 calculation.
         identity = _l0_endpoint_identities(reaction, validation)
@@ -1904,12 +1987,24 @@ def _check_force_search_reactants(species, reaction_name, qc):
 
 def prepare_bimolecular_reactions(species, par, qc):
     """Run generic L0 search, clustering, validation, and L1 promotion."""
+    from kinbot.bimol_scission import initialize_product_searches
+    initialize_product_searches(species, par, qc)
     if par.get('bimol_search_kwargs', {}).get('sequential', True):
         _initialize_pose_searches(species, par, qc)
         advance_pose_searches(species, par, qc)
         return
+    from kinbot.bimol_association import has_saved_search
     indices = [index for index, reaction in enumerate(species.reac_obj)
-               if getattr(reaction, 'bimol_search', False)]
+               if getattr(reaction, 'bimol_search', False)
+               and not getattr(reaction, 'product_search_template', False)
+               and (not getattr(reaction, 'association_covered', None)
+                    or has_saved_search(reaction))]
+    _search_all_poses(species, par, qc, indices)
+
+
+def _search_all_poses(species, par, qc, indices, *, fallback=False):
+    """Collect every L0 pose, then group, check and promote distinct saddles."""
+    from kinbot.bimol_association import candidate_covered
     if not indices:
         return
 
@@ -1921,6 +2016,8 @@ def prepare_bimolecular_reactions(species, par, qc):
             reaction = species.reac_obj[index]
             status = qc.check_qc(search_job(reaction.instance_name))
             if status == 0:
+                if getattr(reaction, 'association_covered', None):
+                    continue
                 qc.qc_bimol_search(reaction)
                 pending = True
             elif status == 'running':
@@ -1930,14 +2027,18 @@ def prepare_bimolecular_reactions(species, par, qc):
         time.sleep(1)
 
     entries = []
+    complete = {}
     channels_with_candidates = set()
     for index in indices:
         reaction = species.reac_obj[index]
         job = search_job(reaction.instance_name)
-        if qc.check_qc(job) != 'normal':
+        status = qc.check_qc(job)
+        search = _job_data(qc, job).get('search', {})
+        complete[index] = (search.get('sampling_complete') is True
+                           and not search.get('calculation_failed', True))
+        if status != 'normal':
             continue
-        candidates = _job_data(qc, job).get('search', {}).get(
-            'candidates', [])
+        candidates = search.get('candidates', [])
         if candidates:
             channels_with_candidates.add(index)
         entries.extend({'index': index, 'reaction': reaction,
@@ -1947,7 +2048,7 @@ def prepare_bimolecular_reactions(species, par, qc):
     groups = cluster_candidates(
         species, entries, par.get('bimol_ts_rmsd', .1),
         par.get('bimol_energy_tolerance', .25))
-    export_unique_candidates(species, groups)
+    export_unique_candidates(species, groups, append=fallback)
     representatives = [next(entry for entry in group
                             if 'cluster_id' in entry)
                        for group in groups]
@@ -1969,10 +2070,16 @@ def prepare_bimolecular_reactions(species, par, qc):
     validated = []
     candidate_index_file = Path('bimol/unique_candidates/index.json')
     candidate_index = json.loads(candidate_index_file.read_text())
-    for representative in representatives:
+    for group, representative in zip(groups, representatives):
         job = validation_job(representative['validation_directory'])
-        validation = _job_data(qc, job).get(
-            'validation', {'valid': False})
+        validation = _job_data(qc, job).get('validation', {})
+        if (qc.check_qc(job) != 'normal' or 'valid' not in validation
+                or (not validation.get('valid') and (validation.get('traceback') or any(
+                    end.get('error') or end.get('irc_error') for end in validation.get('endpoints', []))))):
+            for entry in group:
+                complete[entry['index']] = False
+        if not validation:
+            validation = {'valid': False}
         representative['validation'] = validation
         metadata_file = Path(
             representative['validation_directory'], 'metadata.json')
@@ -1984,10 +2091,15 @@ def prepare_bimolecular_reactions(species, par, qc):
             if item['id'] == candidate_id:
                 item['validation'] = validation
                 break
-        if validation.get('valid'):
+        covered = (validation.get('valid') and candidate_covered(species, validation)
+                   and qc.check_qc(f'{representative["reaction"].instance_name}_'
+                                   f'l0_ts_{representative["cluster_id"]}') == 0)
+        if covered:
+            representative['association_covered'] = True
+        if validation.get('valid') and not covered:
             validated.append(representative)
     _json(candidate_index_file, candidate_index)
-    export_validated_l0(species, validated)
+    export_validated_l0(species, validated, append=fallback)
 
     promoted = {index: [] for index in indices}
     representative_indices = set()
@@ -1996,42 +2108,19 @@ def prepare_bimolecular_reactions(species, par, qc):
     for representative in validated:
         promoted[representative['index']].append(representative)
 
-    fields = ('reac_type', 'reac_inst', 'reac_step', 'reac_scan_energy',
-              'reac_ts_done', 'reac_ts_geom', 'reac_ts_freq', 'reac_name',
-              'reac_obj')
-    expanded = {field: [] for field in fields}
+    fields = _REACTION_FIELDS
+    # Product-search states store the original reaction indices for later IRC checks.
+    expanded = {field: list(getattr(species, field)) if fallback else [] for field in fields}
     for index, reaction in enumerate(species.reac_obj):
         values = {field: getattr(species, field)[index] for field in fields}
         if index not in indices:
-            for field in fields:
-                expanded[field].append(values[field])
+            if not fallback:
+                for field in fields:
+                    expanded[field].append(values[field])
             continue
         if promoted[index]:
             for representative in promoted[index]:
-                candidate = representative['candidate']
-                name = f'{reaction.instance_name}_{representative["unique_id"]}'
-                variant = type(reaction)(species, qc, par,
-                                         reaction.instance, name)
-                variant.guess_geom = np.asarray(candidate['geometry'])
-                variant.search_candidate = candidate
-                variant.l0_validation = representative['validation']
-                variant.initial_reactant_connected = variant.l0_validation.get(
-                    'initial_reactant_connected', any(p.get('state') == 'reactant'
-                        for p in variant.l0_validation.get('endpoints', [])))
-                variant.search_parent = reaction.instance_name
-                variant.l0_ts_id = representative['unique_id']
-                variant.l0_candidate_id = (
-                    f'candidate_{representative["cluster_id"]}')
-                variant.search_members = representative['members']
-                variant.search_instances = sorted({
-                    tuple(member['instance'])
-                    for member in representative['members']})
-                for attribute in ('stereopath_id', 'site_degeneracy',
-                                  'site_relations', 'site_members', 'site_tuples',
-                                  'allow_reflection', 'addition_face'):
-                    if hasattr(reaction, attribute):
-                        setattr(variant, attribute,
-                                getattr(reaction, attribute))
+                variant = _validated_pose_variant(species, par, qc, representative)
                 candidate_values = values.copy()
                 candidate_values.update({
                     'reac_step': 0,
@@ -2039,16 +2128,21 @@ def prepare_bimolecular_reactions(species, par, qc):
                     'reac_scan_energy': [],
                     'reac_ts_geom': 0,
                     'reac_ts_freq': 0,
-                    'reac_name': name,
+                    'reac_name': variant.instance_name,
                     'reac_obj': variant,
                 })
                 for field in fields:
                     expanded[field].append(candidate_values[field])
-        elif (index not in channels_with_candidates
-              or index in representative_indices):
-            values['reac_ts_done'] = -999
+        elif not fallback and (index not in channels_with_candidates
+                               or index in representative_indices):
+            values['reac_ts_done'] = (-998 if any(
+                entry['index'] == index and entry.get('association_covered')
+                for entry in representatives) else -999)
+            if values['reac_ts_done'] == -998:
+                reaction.bimol_final_status = 'covered_by_association'
             for field in fields:
                 expanded[field].append(values[field])
 
     for field in fields:
         setattr(species, field, expanded[field])
+    return complete

@@ -211,6 +211,7 @@ def test_fairchem_worker_records_endpoint_convergence_without_rejecting_irc(
     from kinbot import kb_path, fairchem_utils, frequencies
 
     monkeypatch.chdir(tmp_path)
+    irc_geometries, minimum_geometries = [], []
     class Calculator:
         def __init__(self, *args, **kwargs):
             self.results = {}
@@ -221,7 +222,7 @@ def test_fairchem_worker_records_endpoint_convergence_without_rejecting_irc(
 
     class Optimizer:
         def __init__(self, *args, **kwargs):
-            pass
+            minimum_geometries.append(args[0].positions.copy())
 
         def run(self, **kwargs):
             if converged == 'error':
@@ -233,18 +234,31 @@ def test_fairchem_worker_records_endpoint_convergence_without_rejecting_irc(
     monkeypatch.setitem(sys.modules, 'fairchem.core', module)
     monkeypatch.setattr(fairchem_utils, 'load_predictor', lambda *args, **kwargs: None)
     irc_run = Mock(return_value=True)
-    monkeypatch.setattr(sella, 'IRC', lambda *args, **kwargs: SimpleNamespace(run=irc_run))
+    def irc_optimizer(atoms, **kwargs):
+        irc_geometries.append(atoms.positions.copy())
+        return SimpleNamespace(run=irc_run)
+    monkeypatch.setattr(sella, 'IRC', irc_optimizer)
     monkeypatch.setattr(sella, 'Sella', Optimizer)
     monkeypatch.setattr(ase.io, 'read', lambda *args, **kwargs: [])
     monkeypatch.setattr(ase.io, 'write', lambda *args, **kwargs: None)
     monkeypatch.setattr(frequencies, 'calc_vibrations', lambda *args: ([4400.], .01, []))
     template = Path(kb_path, 'tpl/ase_fc_irc.tpl.py').read_text()
     script = template.format(label='irc_F', atom=['H', 'H'], geom=[[0., 0., 0.], [.74, 0., 0.]],
+        endpoint_symmetry_breaking=('from kinbot.geometry import perturb_geometry\n'
+            'mol.positions = perturb_geometry(mol.positions)\n' if bimol else ''),
         kwargs=dict(charge=0, mult=1), prod_kwargs={}, fc_model_path='test-model',
         fc_device='cpu', fc_task_name='omol', sella_kwargs={}, fmax=.03, steps=10,
         bimol=bimol, fc_compile=False, irc_maxpoints=30 if bimol else 100)
     exec(compile(script, 'irc_F.py', 'exec'), {})
     irc_run.assert_called_once_with(fmax=.01, steps=30 if bimol else 100, direction='forward')
+    original = np.array([[0., 0., 0.], [.74, 0., 0.]])
+    np.testing.assert_array_equal(irc_geometries[0], original)
+    with Path('irc_F.pkl').open('rb') as handle:
+        np.testing.assert_array_equal(pickle.load(handle)['pos'], original)
+    if bimol:
+        assert not np.array_equal(minimum_geometries[0], original)
+    else:
+        np.testing.assert_array_equal(minimum_geometries[0], original)
     with Path('irc_F_prod.pkl').open('rb') as handle:
         result = pickle.load(handle)['data']
     assert result['status'] == 'normal'

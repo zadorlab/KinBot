@@ -21,6 +21,32 @@ from kinbot.reaction_generator import ReactionGenerator
 from kinbot.stationary_pt import StationaryPoint
 
 
+@pytest.mark.parametrize('calculator', ['gaussian', 'qchem'])
+@pytest.mark.parametrize('bimolecular', [False, True])
+@pytest.mark.parametrize('level', ['l0', 'l1', 'l2'])
+@pytest.mark.parametrize('arguments', [{}, {'ts': 1, 'step': 1, 'max_step': 1},
+    {'ts': 1, 'step': 0, 'max_step': 3}, {'irc': 'forward'}, {'scan': 1}])
+def test_addition_name_preserves_assigned_theory_for_bimol(
+        tmp_path, monkeypatch, calculator, bimolecular, level, arguments):
+    monkeypatch.chdir(tmp_path)
+    settings = {'l0': ('AM1', ''), 'l1': ('cam-b3lyp', '6-31g*'),
+                'l2': ('b3lyp', '6-31g(d)')}
+    profiles = {f'{name}_profile': dict(calculator=calculator, method=method, basis=basis)
+                for name, (method, basis) in settings.items()}
+    Path('input.json').write_text(json.dumps(dict(barrier_threshold=50.,
+        scan_method='mp2', scan_basis='6-31g(d)',
+        guessmix=0, **profiles)))
+    par = Parameters('input.json', show_warnings=False).par
+    par['bimol'] = int(bimolecular)
+    qc = QuantumChemistry(par).for_level(level)
+    kwargs = qc.get_qc_arguments('reactants_R_Addition_MultipleBond_0', 1, 0, 24,
+                                 **arguments)
+    expected = settings[level] if bimolecular and not arguments.get('scan') else ('mp2', '6-31g(d)')
+    assert (kwargs['method'].lower(), kwargs['basis'].lower()) == tuple(s.lower() for s in expected)
+    if calculator == 'gaussian':
+        assert ('Mix' in kwargs.get('guess', '')) == (not bimolecular)
+
+
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])
 @pytest.mark.parametrize('job', ['bimol/ch4_oh/search', 'product_spin/ch3_state'])
 def test_orca_nested_worker_starts_from_calculation_directory(
@@ -134,6 +160,8 @@ def test_qchem_endpoint_worker_publishes_harmonic_properties(
         return optimized.copy()
     monkeypatch.setattr(reader_qchem, 'read_geom', last_geometry)
     script = Path(kb_path, 'tpl/ase_qchem_irc.tpl.py').read_text().format(
+        endpoint_symmetry_breaking=('    from kinbot.geometry import perturb_geometry\n'
+            '    mol.positions = perturb_geometry(mol.positions)\n' if bimol else ''),
         working_dir=str(tmp_path), label='irc_F', atom=['H', 'H'],
         geom=[[0., 0., 0.], [1., 0., 0.]],
         kwargs=dict(label='irc_F', jobtype='freq'),

@@ -127,15 +127,52 @@ def create_summary_file(species, qc, par):
     promoted_parents = {getattr(reaction, 'search_parent', None)
                         for reaction in species.reac_obj} if par.get('bimol') else set()
     if par.get('bimol'):
+        for association in getattr(species, 'bimol_associations', []):
+            product_points = association['products']
+            products = ' + '.join(routing_name(point) for point in product_points)
+            if association.get('warning'):
+                s.append(f'# WARNING: {association["warning"]}')
+            if association.get('declared'):
+                s.append(f'DECLARED_PST {products}; reaction E + ZPE '
+                         f'{association["reaction_energy_kcal"]:.2f} kcal/mol; '
+                         'PST assigned after unsuccessful addition searches.')
+            else:
+                s.append(f'BARRIERLESS {products}; reaction E + ZPE '
+                         f'{association["reaction_energy_kcal"]:.2f} kcal/mol; '
+                         f'{association["start_distance"]:.2f} A minimum starting separation; '
+                         'PST capture approximation (no saddle barrier).')
         promoted_parents.update(member['reaction'] for reaction in species.reac_obj
                                 for member in getattr(reaction, 'search_members', []))
     for index in range(len(species.reac_inst)):
         reaction = species.reac_obj[index]
         if par.get('bimol'):
+            if getattr(reaction, 'association_covered', None):
+                s.append(f'# BARRIERLESS-COVERED {reaction.instance_name}; '
+                         f'product {reaction.association_covered}')
+                continue
+            if getattr(reaction, 'product_search_template', False):
+                from collections import Counter
+                import json
+                states = [state for state in getattr(species, 'bimol_product_searches', [])
+                          if state['reaction'] is reaction]
+                records = [json.loads(state['result_file'].read_text()) for state in states]
+                phases = Counter(record.get('final_status', 'l1_saddle_ready')
+                                 if record['phase'] == 'promoted' else record['phase']
+                                 for record in records)
+                counts = ', '.join(f'{phase}: {count}' for phase, count in sorted(phases.items()))
+                s.append(f'# PRODUCT SEARCH {reaction.instance_name}: {counts or "no usable product guesses"}.')
+                if not getattr(reaction, 'product_enumeration', {}).get('complete', True):
+                    s.append('# Product sampling reached its finite budget; exhaustive coverage is not established.')
+                continue
             # A search that supplied an L1 candidate is not a failed reaction.
             # Keep searches without any candidate visible as failures.
             if (getattr(reaction, 'pose_search_template', False)
                     and reaction.instance_name in promoted_parents):
+                continue
+            if getattr(reaction, 'bimol_final_status', None) == 'covered_by_association':
+                s.append(f'# BARRIERLESS-COVERED {reaction.instance_name}; '
+                         'L0 saddles with an existing barrierless connection '
+                         'did not require new L1 calculations.')
                 continue
             representative = getattr(reaction, 'final_representative', None)
             if species.reac_ts_done[index] == -998 and representative:
@@ -153,6 +190,7 @@ def create_summary_file(species, qc, par):
                           - species.l3energy - species.zpe)
                 energy *= constants.AUtoKCAL
             elif species.reac_type[index] in constants.mp2_list \
+                    and not par.get('bimol') \
                     and not par['high_level'] \
                     and qc.qc != 'fc':
                 mp2_energy = qc.get_qc_energy(routing_name(species)
@@ -315,6 +353,7 @@ def createPESViewerInput(species, qc, par):
             continue
         ts = species.reac_obj[index].ts
         if species.reac_type[index] in constants.mp2_list \
+                and not par.get('bimol') \
                 and not par['high_level'] \
                 and qc.qc != 'fc':
             we_energy = qc.get_qc_energy(routing_name(species) + '_well_mp2')[1]

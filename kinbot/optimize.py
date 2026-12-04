@@ -1,4 +1,4 @@
-from kinbot.species_routing import routing_name
+from kinbot.species_routing import routing_name, conformer_name
 import os
 import copy
 import logging
@@ -55,7 +55,7 @@ class Optimize:
     """
 
     def __init__(self, species, par, qc, wait=0, just_high=False,
-                 defer_hir=False):
+                 defer_hir=False, conformers_only=False):
         """
         just_high: ony do high_level calculation
         """
@@ -91,6 +91,9 @@ class Optimize:
         self.shigh = -1
         self.just_high = just_high
         self.defer_hir = defer_hir
+        self.conformers_only = bool(par.get('bimol') and conformers_only)
+        if self.conformers_only:
+            self.name = conformer_name(species, True)
 
         if not self.just_high:
             # status of the various parts
@@ -339,6 +342,9 @@ class Optimize:
             else:
                 # no conf search necessary, set status to finished
                 self.sconf = 1
+            # Reverse searches open the selected L1 product before L2 or rotor calculations.
+            if getattr(self, 'conformers_only', False):
+                return 0
             if self.sconf == 1:  # conf search is finished
                 # if the conformers were already done in a previous run
                 if (self.par['conformer_search'] == 1 and not self.just_high
@@ -585,7 +591,8 @@ class Optimize:
                         orca = Orca(self.species, self.par)
                         key = self.par['single_point_key']
                         orca.create_orca_input()
-                        orca.create_orca_submit()
+                        if self.par['queuing'] != 'local':
+                            orca.create_orca_submit()
                         status, orca_energy = orca.get_orca_energy(key)
                         if status:
                             self.species.l3energy = orca_energy

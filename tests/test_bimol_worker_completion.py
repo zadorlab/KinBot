@@ -3,22 +3,25 @@ import json
 import pickle
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace as NS
+from types import MethodType, SimpleNamespace as NS
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from ase import Atoms
 from ase.db import connect
 
-from kinbot import bimol
+from kinbot import bimol, reac_family
 from kinbot.parameters import Parameters
 from kinbot.qc import QuantumChemistry
+from tests.test_bimol_addition import enumerate_sites, pair
 
 
 SEARCH = bimol.search_job('ethyl_pair', sequential=True)
 WORKERS = [SEARCH, bimol.search_job('ethyl_pair'),
            bimol.validation_job('bimol/unique_candidates/candidate_1'),
-           'product_spin/ethylidene_m1']
+           'product_spin/ethylidene_m1', 'pi_scission_0123456789abcdef0123',
+           '12345_pi_adduct_0123456789abcdef0123']
 
 
 def stopped_worker(tmp_path, monkeypatch, job=SEARCH, queue='slurm', bimolecular=True):
@@ -124,12 +127,61 @@ def test_grace_starts_after_scheduler_recovers(tmp_path, monkeypatch, queue):
 
 
 @pytest.mark.parametrize('job,bimolecular', [(SEARCH, False),
+    ('pi_scission_0123456789abcdef0123', False),
+    ('12345_pi_adduct_0123456789abcdef0123', False),
     ('ethyl_pair_l0_ts_1', True), ('ethyl_well', False), ('hir/ethyl_hir_0_0', True)])
 def test_existing_non_bimol_worker_status_is_unchanged(tmp_path, monkeypatch, job, bimolecular):
     qc, clock = stopped_worker(tmp_path, monkeypatch, job, bimolecular=bimolecular)
     assert qc.check_qc(job) == 'running'
     clock[0] = 61.
     assert qc.check_qc(job) == 0
+
+
+@pytest.mark.parametrize('queue', ['slurm', 'pbs'])
+def test_stopped_unimolecular_ts_step_ends_the_search(tmp_path, monkeypatch, queue):
+    name = 'hydroxyethyl_radditionmultiplebond_1_2_3'
+    qc, clock = stopped_worker(tmp_path, monkeypatch, name, queue, bimolecular=False)
+    qc.qc_command = ''
+    reaction = NS(instance_name=name, qc=qc)
+    # An unavailable scheduler cannot start the 60 s wait for result files.
+    with monkeypatch.context() as context:
+        context.setattr('kinbot.qc.subprocess.check_output', Mock(side_effect=OSError))
+        assert reac_family.carry_out_reaction(reaction, 1, '') == 1
+        clock[0] = 90.
+        assert reac_family.carry_out_reaction(reaction, 1, '') == 1
+    assert reac_family.carry_out_reaction(reaction, 1, '') == 1
+    clock[0] = 149.
+    assert reac_family.carry_out_reaction(reaction, 1, '') == 1
+    clock[0] = 151.
+    assert reac_family.carry_out_reaction(reaction, 1, '') == -1
+
+
+def test_failed_bond_scan_does_not_read_an_earlier_energy(tmp_path, monkeypatch):
+    from kinbot.reaction_generator import ReactionGenerator
+    from kinbot.reactions.reac_r12_cycloaddition import R12Cycloaddition
+    from tests.test_bimol_addition import point
+
+    name = 'oxirane_r12_cycloaddition_1_2_3'
+    qc, clock = stopped_worker(tmp_path, monkeypatch, name, bimolecular=False)
+    Path('input.json').write_text('{"barrier_threshold":100}')
+    par = Parameters('input.json').par
+    parent = point('C1CO1', 1)
+    rxn = R12Cycloaddition(parent, qc, par, [0, 1, 2], name)
+    parent.reac_obj = [rxn]
+    parent.reac_inst = [rxn.instance]
+    parent.reac_type = [rxn.family_name]
+    parent.reac_ts_done = [0]
+    parent.reac_step = [1]
+    parent.reac_scan_energy = [[-152.]]
+    qc.get_qc_energy = Mock(side_effect=AssertionError('Missing scan step has no energy'))
+    def advance_clock(_):
+        clock[0] += 61.
+        assert clock[0] <= 122., 'The failed scan is still being polled'
+    monkeypatch.setattr('kinbot.reaction_generator.time.sleep', advance_clock)
+    ReactionGenerator(parent, par, qc, 'input.json').generate()
+    assert parent.reac_ts_done == [-999]
+    assert parent.reac_scan_energy == [[-152.]]
+    qc.get_qc_energy.assert_not_called()
 
 
 def test_unsubmitted_search_can_still_start(tmp_path, monkeypatch):
@@ -161,6 +213,113 @@ def test_restart_recognizes_the_interrupted_submission(tmp_path, monkeypatch, jo
     assert restarted.check_qc(job) == 'running'
     clock[0] = 61.
     assert restarted.check_qc(job) == 'error'
+
+
+def completed_search_writer(tmp_path, sequential=False):
+    species = pair('C=C', '[OH]')
+    finder = enumerate_sites(species)
+    par = dict(finder.par, bimol_addition_search='auto',
+               bimol_search_kwargs={'sequential': sequential})
+    database = connect(str(tmp_path / 'kinbot.db'))
+    submissions = []
+
+    def completed(job, template, values, submitted_species):
+        submissions.append((job, values))
+        database.write(Atoms(species.atom, positions=species.geom), name=job,
+            data=dict(status='normal', search=dict(candidates=[], exhausted=True, calculation_failed=False)))
+        return job
+
+    def status(job):
+        rows = list(database.select(name=job))
+        return rows[-1].data['status'] if rows else 0
+
+    qc = NS(db=database, par=par, check_qc=status,
+        _bimol_template_values=lambda *args: {'search_kwargs': {'sequential': sequential}},
+        _write_bimol_job=completed)
+    qc.qc_bimol_search = MethodType(QuantumChemistry.qc_bimol_search, qc)
+    return species, par, qc, submissions
+
+
+def test_explicit_retry_policy_reaches_name_and_worker_without_changing_input(tmp_path):
+    species, par, qc, submissions = completed_search_writer(tmp_path, sequential=False)
+    reaction = species.reac_obj[0]
+    qc.qc_bimol_search(reaction, sequential=True)
+    job, values = submissions[0]
+    assert job == bimol.search_job(reaction.instance_name, sequential=True)
+    assert values['search_kwargs']['sequential'] is True
+    assert par['bimol_search_kwargs']['sequential'] is False
+
+
+def test_default_writer_keeps_explicit_exhaustive_input_policy(tmp_path):
+    species, par, qc, submissions = completed_search_writer(tmp_path, sequential=False)
+    reaction = species.reac_obj[0]
+    qc.qc_bimol_search(reaction)
+    job, values = submissions[0]
+    assert job == bimol.search_job(reaction.instance_name, sequential=False)
+    assert values['search_kwargs']['sequential'] is False
+    assert par['bimol_search_kwargs']['sequential'] is False
+
+
+def test_automatic_retry_reads_the_completed_worker_with_exhaustive_input(tmp_path):
+    species, par, qc, submissions = completed_search_writer(tmp_path, sequential=False)
+    species.bimol_pose_searches = []
+    species.reac_obj[0].addition_fallback = True
+    bimol.add_pose_search(species, 0)
+    assert bimol.advance_pose_searches(species, par, qc)
+    assert not bimol.advance_pose_searches(species, par, qc)
+    assert len(submissions) == 1
+    assert submissions[0][1]['search_kwargs']['sequential'] is True
+    assert species.bimol_pose_searches[0]['done']
+    assert species.bimol_pose_searches[0]['outcome'] == 'pose budget exhausted'
+
+
+@pytest.mark.parametrize('sequential', [True, False])
+def test_reverse_search_fallback_runs_the_requested_worker(tmp_path, monkeypatch, sequential):
+    from kinbot.bimol_scission import advance_addition_fallbacks
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bimol.time, 'sleep', lambda _: None)
+    species, par, qc, submissions = completed_search_writer(tmp_path, sequential=sequential)
+    parent = species.reac_obj[0]
+    parent.product_search_template = True
+    qc.for_level = lambda _: qc
+    # Return an L0 saddle for all-poses mode so the actual controller must
+    # preserve the parent indices, initialize the product search and wait for L1.
+    if not sequential:
+        original_write = qc._write_bimol_job
+
+        def write(job, template, values, point):
+            original_write(job, template, values, point)
+            candidate = dict(directory='one/candidate', geometry=point.geom.tolist(),
+                             result=dict(energy=-10.))
+            qc.db.write(Atoms(point.atom, positions=point.geom), name=job,
+                data=dict(status='normal', search=dict(candidates=[candidate],
+                    sampling_complete=True, calculation_failed=False)))
+            return job
+
+        qc._write_bimol_job = write
+
+        def validate(reaction, entry):
+            qc.db.write(Atoms(species.atom, positions=species.geom),
+                name=bimol.validation_job(entry['validation_directory']),
+                data=dict(status='normal', validation=dict(valid=True,
+                    initial_reactant_connected=False, endpoints=[])))
+
+        qc.qc_bimol_irc = validate
+    originals = list(species.reac_obj)
+    assert advance_addition_fallbacks(species, par, qc)
+    if sequential:
+        bimol.advance_pose_searches(species, par, qc)
+    job, values = submissions[0]
+    assert job == bimol.search_job(parent.instance_name, sequential=sequential)
+    assert values['search_kwargs']['sequential'] is sequential
+    if not sequential:
+        assert values['pose_directory'].endswith('/all_poses')
+        assert species.reac_obj[:len(originals)] == originals
+        variant = species.reac_obj[-1]
+        assert variant.search_parent == parent.instance_name
+        assert (variant.prod_done, variant.valid_prod) == (0, [])
+        assert advance_addition_fallbacks(species, par, qc)
+        assert not getattr(species, 'bimol_associations', [])
 
 
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])

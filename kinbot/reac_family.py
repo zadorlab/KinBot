@@ -36,14 +36,31 @@ def carry_out_reaction(rxn, step, command, bimol=0):
         if status != 'normal':
             raise MissingL1Result(f'{rxn.instance_name}: completed L1 TS result is '
                                     'required by profiled_l1_reuse_only; no job was submitted.')
+    search_options = ({'search_from_product': True}
+                      if worker_par.get('bimol') and getattr(rxn, 'search_from_product', False)
+                      else {})
+    from kinbot.reactions.reac_R_Addition_MultipleBond import RAdditionMultipleBond
+    together = (bool(search_options) and qc.qc == 'fc' and not qc.use_sella
+                and type(rxn) is RAdditionMultipleBond and not reuse_only)
     if step > 0:
-        status = qc.check_qc(rxn.instance_name)
+        status = qc.check_qc(rxn.instance_name, ts_step=True)
+        if search_options and status in (0, 'error'):
+            logger.warning('%s: the submitted reverse-search worker has no usable result.',
+                           rxn.instance_name)
+            return -1
+        if status == 'missing':
+            logger.warning('%s: TS search step %d left the queue without a result.',
+                           rxn.instance_name, step)
+            return -1
         if status != 'normal' and status != 'error':
             return step
   
+    # FairChem stores theory and failure diagnostics for bimolecular jobs.
+    # Constraint handling above/below still follows ordinary beta scission.
+    template_bimol = bimol or (bool(search_options) and qc.qc == 'fc')
     kwargs = qc.get_qc_arguments(rxn.instance_name, rxn.species.mult, rxn.species.charge,
                                      rxn.species.nel, ts=ts, step=step, 
-                                     max_step=rxn.max_step, scan=rxn.scan)
+                                     max_step=rxn.max_step, scan=rxn.scan, **search_options)
     if step == 0 or reuse_only:
         if qc.is_in_database(rxn.instance_name):
             if qc.check_qc(rxn.instance_name) == 'normal':  # log file is present and is in the db
@@ -71,42 +88,9 @@ def carry_out_reaction(rxn, step, command, bimol=0):
     else:
         err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom, allow_error=1)
 
-    step, fix, change, release = rxn.get_constraints(step, geom)
-    logger.debug(f'status of constraints step {step} fix {fix} chage {change} release {release}')
-
+    step, geom, fix, change, release = prepare_constraints(rxn, step, geom)
     if step > rxn.max_step:
         return step
-
-    # apply the geometry changes here and fix the coordinates that changed
-    change_starting_zero = []
-    for c in change:
-        if c[0] == 'L':
-            c_new = [ci - 1 for ci in c[1:-1]]
-            c_new = ['L'] + c_new
-        else:
-            c_new = [ci - 1 for ci in c[:-1]]
-        c_new.append(c[-1])
-        change_starting_zero.append(c_new)
-
-    if len(change_starting_zero) > 0 and "frozen" not in rxn.instance_name:
-        success, geom = modify_geom.modify_coordinates(rxn.species, 
-                                                       rxn.instance_name, geom, 
-                                                       change_starting_zero,
-                                                       rxn.species.bond,
-                                                       write_files=0)
-        for c in change:
-            fix.append(c[:-1])
-        change = []
-        logger.debug(f'status 2  of constraints step {step} fix {fix} chage {change} release {release}')
-    elif "frozen" in rxn.instance_name:
-        if step != 0:
-            tmp_species = rxn.get_frozen_species(distance=rxn.scan_list[step])
-            geom = tmp_species.geom
-        else:
-            geom = rxn.species.geom
-        for c in change:
-            fix.append(c[:-1])
-        change = []
 
     if qc.qc == 'gauss':
         code = 'gaussian'
@@ -156,6 +140,7 @@ def carry_out_reaction(rxn, step, command, bimol=0):
 
     if qc.theory_level is not None and step < rxn.max_step:
         kwargs = qc.merge_kwargs(kwargs)
+    group_steps = together and step == 0
     if step < rxn.max_step:
         if qc.use_sella:
             kwargs.pop('addsec', None)
@@ -166,7 +151,13 @@ def carry_out_reaction(rxn, step, command, bimol=0):
         template = open(template_file,'r').read()
         skw = worker_par['sella_kwargs'].copy()
         skw['internal'] = False
-        template = template.format(label=rxn.instance_name, bimol=bimol,
+        reverse = None
+        if group_steps:
+            reverse = dict(instance=[int(i) for i in rxn.instance],
+                           product_geom=plain_geometry(rxn.species.geom),
+                           bond=rxn.species.bond.tolist(),
+                           fixed_bonds=rxn.species.bonds[0].tolist())
+        template = template.format(reverse=reverse, label=rxn.instance_name, bimol=template_bimol,
                                 frequency_mode=qc.frequency_mode, optimizer=qc.optimizer,
                                 profiled=qc.theory_level is not None,
                                 kwargs=kwargs,
@@ -182,6 +173,7 @@ def carry_out_reaction(rxn, step, command, bimol=0):
                                 code=code,  # Sella
                                 Code=Code,  # Sella
                                 fix=get_unique_list_of_lists(fix),  # Sella
+                                search_from_product=bool(search_options),
                                 sella_kwargs=skw,
                                 fmax=worker_par['sella_fmax'],
                                 steps=worker_par['sella_steps'],
@@ -201,7 +193,7 @@ def carry_out_reaction(rxn, step, command, bimol=0):
             template_file = f'{kb_path}/tpl/ase_{qc.qc}_ts_end.tpl.py'
         template = open(template_file, 'r').read()
     
-        template = template.format(label=rxn.instance_name, bimol=bimol,
+        template = template.format(label=rxn.instance_name, bimol=template_bimol,
                                 frequency_mode=qc.frequency_mode, optimizer=qc.optimizer,
                                 profiled=qc.theory_level is not None,
                                    kwargs=kwargs,
@@ -227,7 +219,49 @@ def carry_out_reaction(rxn, step, command, bimol=0):
 # uncommet if you want intermediate runs to be printed into files, for debugging
 #    with open('{}_{}.py'.format(rxn.instance_name, step),'w') as f_out:
 #        f_out.write(template)
-    step += qc.submit_qc(rxn.instance_name, min(rxn.species.nel, qc.ppn), singlejob=0,
+    submitted = qc.submit_qc(rxn.instance_name, min(rxn.species.nel, qc.ppn), singlejob=0,
                              jobtype=kwargs.pop('method', None))
 
-    return step
+    return rxn.max_step if group_steps and submitted == 1 else step + submitted
+
+
+def prepare_constraints(rxn, step, geom):
+    """Apply the family's coordinate changes before each constrained optimization."""
+    step, fix, change, release = rxn.get_constraints(step, geom)
+    logger.debug(f'status of constraints step {step} fix {fix} chage {change} release {release}')
+
+    if step > rxn.max_step:
+        return step, geom, fix, change, release
+
+    # apply the geometry changes here and fix the coordinates that changed
+    change_starting_zero = []
+    for c in change:
+        if c[0] == 'L':
+            c_new = [ci - 1 for ci in c[1:-1]]
+            c_new = ['L'] + c_new
+        else:
+            c_new = [ci - 1 for ci in c[:-1]]
+        c_new.append(c[-1])
+        change_starting_zero.append(c_new)
+
+    if len(change_starting_zero) > 0 and "frozen" not in rxn.instance_name:
+        success, geom = modify_geom.modify_coordinates(rxn.species,
+                                                       rxn.instance_name, geom,
+                                                       change_starting_zero,
+                                                       rxn.species.bond,
+                                                       write_files=0)
+        for c in change:
+            fix.append(c[:-1])
+        change = []
+        logger.debug(f'status 2  of constraints step {step} fix {fix} chage {change} release {release}')
+    elif "frozen" in rxn.instance_name:
+        if step != 0:
+            tmp_species = rxn.get_frozen_species(distance=rxn.scan_list[step])
+            geom = tmp_species.geom
+        else:
+            geom = rxn.species.geom
+        for c in change:
+            fix.append(c[:-1])
+        change = []
+
+    return step, geom, fix, change, release

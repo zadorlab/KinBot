@@ -22,7 +22,7 @@ from kinbot.reac_General import GeneralReac
 from kinbot.stationary_pt import StationaryPoint
 from kinbot.stereo_identity import (canonical_identity, require_supported_identity,
                                    UnsupportedStereochemistry)
-from kinbot.reaction_path import prepare_stereopath, endpoint_snapshot, is_barrierless
+from kinbot.reaction_path import prepare_irc_saddle, endpoint_snapshot, is_barrierless
 from kinbot.product_states import InvalidDissociation, participating_fragment_states, spin_allowed
 from kinbot.stereo_routing import require_same_configuration, StereoRoutingError
 from kinbot.profiled_qc import MissingL1Result
@@ -520,7 +520,7 @@ class ReactionGenerator:
                                         self._log_bimol_ts_failure(obj)
                                     else:
                                         logger.info(f'\tReaction search failed for {obj.instance_name}: '
-                                                    'Invalid geometry.')
+                                                    'No usable structure.')
 
                         elif obj.scan == 1:  # do a bond scan
 
@@ -551,12 +551,13 @@ class ReactionGenerator:
                                                      .format(obj.instance_name))
                                 # Middle points of the scan
                                 if (self.species.reac_step[index] < self.par['scan_step'] and obj.family_name):
-                                    status = self.qc.check_qc(obj.instance_name)
-                                    if status == 'error':
+                                    backend = self.qc.for_job(obj.instance_name)
+                                    status = backend.check_qc(obj.instance_name, ts_step=True)
+                                    if status in ('error', 'missing'):
                                         logger.info('\tRxn search using scan failed for {} in step {}'
                                                      .format(obj.instance_name, self.species.reac_step[index]))
                                         self.species.reac_ts_done[index] = -999
-                                    else:
+                                    elif status == 'normal':
                                         err, energy = self.qc.get_qc_energy(obj.instance_name)
                                         if err == 0:
                                             self.species.reac_scan_energy[index].append(energy)
@@ -755,6 +756,17 @@ class ReactionGenerator:
                                 source_job,
                                 frag.natom,
                                 reorder=True)
+                            if e < 0 and self.par['bimol'] and initial_product:
+                                from kinbot.bimol_scission import recover_addition_minimum
+                                recovered = recover_addition_minimum(
+                                    self.species, obj, requested_fragment, self.par, self.qc)
+                                if recovered is not None:
+                                    obj.products[fragii], accepted_job = recovered
+                                    self._record_bimol_status(obj, failed_product_job=source_job,
+                                        recovered_product_job=accepted_job)
+                                    logger.info('%s: %s failed; reusing L1 minimum %s.',
+                                                obj.instance_name, source_job, accepted_job)
+                                    continue
                             if e < 0:
                                 logger.info(f'\tProduct optimization failed for {obj.instance_name}, product {frag.chemid}')
                                 if self.species.reac_type[index] == 'h2_elim_barrierless':
@@ -945,24 +957,14 @@ class ReactionGenerator:
                         # Preserve the final bimolecular saddle through product handling.
                         if not self.par['bimol'] and not is_barrierless(self.species.reac_type[index]):
                             endpoint = obj.irc_product_reference
-                            bond_mx = np.maximum(self.species.bond, endpoint.bonds[0])
                             err, geom = self.qc.get_qc_geom(obj.instance_name, self.species.natom)
                             ts = StationaryPoint(obj.instance_name, self.species.charge, self.species.mult,
                                                  atom=self.species.atom, geom=geom, wellorts=1)
-                            from kinbot.hydrogen_bridges import spectator_bridges
-                            ts.hydrogen_bridges = spectator_bridges(self.species, endpoint)
                             ts.optical_reference = canonical_identity(self.species)
                             err, ts.energy = self.qc.get_qc_energy(obj.instance_name)
                             err, ts.zpe = self.qc.get_qc_zpe(obj.instance_name)
                             err, ts.freq = self.qc.get_qc_freq(obj.instance_name, self.species.natom)
-                            ts.distance_mx()
-                            ts.bond_mx()
-                            ts.bond = np.maximum(ts.bond, bond_mx)
-                            # -1: broken, 0: no change, +1: formed
-                            ts.reac_bond = (np.asarray(endpoint.bond) > 0).astype(int) - np.array(self.species.bond01)
-                            ts.find_cycle()
-                            ts.find_conf_dihedral()
-                            prepare_stereopath(ts, self.species, endpoint)
+                            prepare_irc_saddle(ts, getattr(obj, 'irc_reactant', self.species), endpoint)
                             obj.ts = ts
                             # do the ts optimization
                             obj.ts_opt = Optimize(obj.ts, self.par, self.qc)
@@ -1161,38 +1163,12 @@ class ReactionGenerator:
                                     obj, final_status='l2_barrier_rejected',
                                     l2_barrier_excess=float(valid))
                                 continue
-                        # continue to PES search in case a new well was found
-                        if self.par['pes']:
-                            # verify if product is monomolecular, and if it is new
-                            if len(obj.products) == 1:
-                                st_pt = obj.prod_opt[0].species
-                                chemid = routing_key(st_pt)
-                                # if high level was requested, it is L2, otherwise L1
-                                rel_en = (st_pt.energy + st_pt.zpe - self.species.energy - self.species.zpe) * constants.AUtoKCAL
-                                logger.info(f'\tProduct {obj.instance_name} energy is {np.round(rel_en, 2)} kcal/mol.')
-                                if self.par['barrier_threshold_L2'] and self.par['high_level']:
-                                    new_barrier_threshold = None
-                                    new_barrier_threshold_L2 = self.par['barrier_threshold_L2'] - rel_en
-                                else:
-                                    new_barrier_threshold = self.par['barrier_threshold'] - rel_en
-                                    new_barrier_threshold_L2 = None
-                                dirwell = os.path.dirname(os.getcwd())
-                                jobs = open(dirwell + '/chemids', 'r').read().split('\n')
-                                jobs = [ji for ji in jobs]
-                                if not str(chemid) in jobs:
-                                    # this well is new, add it to the jobs
-                                    while 1:
-                                        try:
-                                            # try to open the file and write to it
-                                            logger.info(f'\tLaunching new KinBot as {chemid}')
-                                            pes.write_input(self.inp, obj.products[0], new_barrier_threshold, new_barrier_threshold_L2, dirwell, self.par['me'])
-                                            with open(dirwell + '/chemids', 'a') as f:
-                                                f.write('{}\n'.format(chemid))
-                                            break
-                                        except IOError:
-                                            # wait a second and try again
-                                            time.sleep(1)
-                                            pass
+                        # Continue from an optimized molecular product using
+                        # the same queue as association products without a TS.
+                        if self.par['pes'] and len(obj.products) == 1:
+                            pes.add_well(self.inp, self.species,
+                                         obj.prod_opt[0].species, self.par,
+                                         input_product=obj.products[0])
 
                         # check for wrong number of negative frequencies
                         neg_freq = 0
@@ -1270,6 +1246,12 @@ class ReactionGenerator:
                 from kinbot.bimol import release_final_ts_clusters, advance_pose_searches
                 release_final_ts_clusters(self.species, self.par)
                 pending_pose_search = advance_pose_searches(self.species, self.par, self.qc)
+                from kinbot.bimol_scission import (advance_product_searches,
+                                                  advance_addition_fallbacks)
+                pending_pose_search = (advance_product_searches(
+                    self.species, self.par, self.qc) or pending_pose_search)
+                pending_pose_search = (advance_addition_fallbacks(
+                    self.species, self.par, self.qc) or pending_pose_search)
 
             alldone = 1
             for index, instance in enumerate(self.species.reac_inst):
@@ -1321,6 +1303,12 @@ class ReactionGenerator:
             network.write_json()
             network.write_pesviewer()
             network.write_unique_ts()
+            if self.par.get('pes'):
+                for association in getattr(self.species, 'bimol_associations', []):
+                    products = association['products']
+                    if association.get('validated') and len(products) == 1:
+                        pes.add_well(self.inp, self.species,
+                                     products[0], self.par)
             for index, reaction in enumerate(self.species.reac_obj):
                 if self.species.reac_ts_done[index] == -1:
                     update_bimol_status(reaction, final_status='final_exported')

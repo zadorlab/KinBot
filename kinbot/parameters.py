@@ -77,6 +77,12 @@ class Parameters:
             # and resume remaining poses if refinement fails or finds another product.
             # Set sequential=False to explore all poses before L1 selection.
             'bimol_search_kwargs': {},
+            # Barrierless approaches start at the specified closest interfragment distance.
+            'bimol_barrierless_kwargs': {},
+            # Divide capture among distinct products, independently of how many poses reach each.
+            'bimol_barrierless_branching': 'equal',
+            # Pi additions try beta scission, then forces, then assumed PST.
+            'bimol_addition_search': 'auto',
             # Structural clustering thresholds for bimolecular networks
             'bimol_basin_rmsd': 0.15,
             'bimol_ts_rmsd': 0.10,
@@ -557,9 +563,15 @@ class Parameters:
                 for name, value in assumptions.items()):
             raise ValueError('optical_factor_assumptions requires exact state names with multiplier 1 or 2 and a one-line reason')
         if self.par['bimol']:
+            if self.par['bimol_addition_search'] not in {'auto', 'scission', 'force'}:
+                err = 'bimol_addition_search must be auto, scission or force.'
             from kinbot.bimol import validate_search_kwargs
+            from kinbot.bimol_association import settings as barrierless_settings
             try:
                 validate_search_kwargs(self.par['bimol_search_kwargs'])
+                barrierless_settings(self.par['bimol_barrierless_kwargs'])
+                if self.par['bimol_barrierless_branching'] != 'equal':
+                    raise ValueError('bimol_barrierless_branching must be equal.')
             except (TypeError, ValueError) as exc:
                 err = str(exc)
 

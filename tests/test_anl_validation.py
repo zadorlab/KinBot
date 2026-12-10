@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import hashlib
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -830,12 +831,14 @@ def test_profiled_anl0_assemblers_use_all_required_components(
     ('anl-composite-validation', False),
     ('anl1-f12-non-mrcc-interface-validation', True),
 ])
+@pytest.mark.parametrize('serialized_l2', [False, True])
 @pytest.mark.parametrize('omitted_families', [
     (),
     ('higher_order', 'dboc', 'scalar_relativistic', 'core_valence'),
 ])
 def test_profiled_anl0_f12_assembler_accepts_one_full_run(
-        monkeypatch, workflow_name, explicit_base, omitted_families):
+        monkeypatch, workflow_name, explicit_base, omitted_families,
+        serialized_l2):
     run = Path('/synthetic/composite').resolve()
     spec = {'name': workflow_name,
             'molecule': _molecule(), 'tasks': []}
@@ -843,9 +846,20 @@ def test_profiled_anl0_f12_assembler_accepts_one_full_run(
         validation_module, '_load',
         lambda run_dir: (run, spec, {'tasks': {}}))
     l2_hash, l3_hash = '2' * 64, '3' * 64
+    l2_molecule = _molecule()
+    native_l2_hash = l2_hash
+    if serialized_l2:
+        l2_molecule['positions'][0][0] = 0.123456789123
+        atoms = Atoms(l2_molecule['symbols'], l2_molecule['positions'])
+        l2_hash = _geometry_hash(atoms)
+        buffer = StringIO()
+        write(buffer, atoms, format='extxyz')
+        buffer.seek(0)
+        native_l2_hash = _geometry_hash(read(buffer, format='extxyz'))
+        assert l2_hash != native_l2_hash
     monkeypatch.setattr(
         validation_module, 'molecule_from_completed_run',
-        lambda run_dir, task: {'source': {'geometry_sha256':
+        lambda run_dir, task: {**l2_molecule, 'source': {'geometry_sha256':
                                            l2_hash if task == 'l2_geometry'
                                            else l3_hash}})
 
@@ -879,7 +893,7 @@ def test_profiled_anl0_f12_assembler_accepts_one_full_run(
             quantity=item.quantity, method=item.method, basis=item.basis,
             backend=item.backends[0], state_id='methane-singlet', charge=0,
             multiplicity=1,
-            geometry_sha256=(l2_hash if item.geometry_role == 'l2'
+            geometry_sha256=(native_l2_hash if item.geometry_role == 'l2'
                              else l3_hash),
             source_sha256=hashlib.sha256(item.key.encode()).hexdigest(),
             source=f'{item.key}.out', settings=settings)
@@ -902,12 +916,51 @@ def test_profiled_anl0_f12_assembler_accepts_one_full_run(
         base_run=run if explicit_base else None,
         omitted_families=omitted_families)
     assert result['status'] == 'complete'
-    assert result['geometry_sha256'] == {'l2': l2_hash, 'l3': l3_hash}
+    assert result['geometry_sha256'] == {
+        'l2': l2_hash, 'l3': l3_hash,
+        **({'vpt2': native_l2_hash} if serialized_l2 else {})}
+    if serialized_l2:
+        proof = result['geometry_serialization']['vpt2_correction']
+        assert proof['accepted_geometry_sha256'] == l2_hash
+        assert proof['native_geometry_sha256'] == native_l2_hash
+        assert 0 < proof['maximum_coordinate_change_angstrom'] < 5.e-9
+        assert result['components']['vpt2_correction']['geometry_sha256'] == native_l2_hash
+    else:
+        assert 'geometry_serialization' not in result
     assert set(result['components']) == {
         item.key for item in equation.requirements}
     if omitted_families:
         assert result['reduced_recipe']['omitted_families'] == \
             list(omitted_families)
+
+
+def test_l2_serialization_rejects_changed_source_hash():
+    molecule = _molecule()
+    atoms = Atoms(molecule['symbols'], molecule['positions'])
+    with pytest.raises(ValueError, match='source hash'):
+        validation_module._l2_xyz_serialization(
+            molecule, 'f' * 64, _geometry_hash(atoms))
+
+
+@pytest.mark.parametrize('change', ['tiny_displacement', 'atom_order'])
+def test_l2_serialization_rejects_other_geometries(change):
+    molecule = _molecule()
+    molecule['positions'][0][0] = 0.123456789123
+    atoms = Atoms(molecule['symbols'], molecule['positions'])
+    accepted_hash = _geometry_hash(atoms)
+    buffer = StringIO()
+    write(buffer, atoms, format='extxyz')
+    buffer.seek(0)
+    changed = read(buffer, format='extxyz')
+    if change == 'tiny_displacement':
+        # Even a change smaller than the XYZ rounding error is not the
+        # exact export: a blanket geometric tolerance would accept this.
+        changed.positions[0, 0] += 1.e-10
+    else:
+        changed = changed[list(reversed(range(len(changed))))]
+    with pytest.raises(ValueError, match='geometry differs'):
+        validation_module._l2_xyz_serialization(
+            molecule, accepted_hash, _geometry_hash(changed))
 
 
 def test_profiled_anl0_keeps_all_single_points_when_l3_geometry_fails(

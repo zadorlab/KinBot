@@ -12,6 +12,7 @@ import argparse
 from copy import deepcopy
 from dataclasses import asdict, replace
 import hashlib
+from io import StringIO
 import json
 import math
 from pathlib import Path
@@ -19,7 +20,7 @@ import re
 
 from ase.db import connect
 from ase.data import atomic_numbers
-from ase.io import read
+from ase.io import read, write
 
 from kinbot.anl.dispatch import (_load, _verify_execution, _verify_stage_files,
                                  prepare)
@@ -1695,6 +1696,36 @@ def _dual_f12_reference_component(run_dir, requirement, *, state_id):
         settings=result_settings)
 
 
+def _l2_xyz_serialization(molecule, accepted_hash, native_hash):
+    """Prove an exact dispatcher XYZ round trip, without a distance tolerance.
+
+    Accepted automatic L2 records retain full-precision coordinates, whereas
+    the dispatcher writes and rereads an ASE extended XYZ before rendering QC
+    input. Keep both identities: this is a serialization link, not permission
+    to replace an accepted geometry with another nearby structure.
+    """
+    from kinbot.anl.dispatch import _atoms, _geometry_hash
+
+    atoms = _atoms(molecule)
+    if _geometry_hash(atoms) != accepted_hash:
+        raise ValueError('Accepted L2 coordinates do not match their source hash.')
+    buffer = StringIO()
+    write(buffer, atoms, format='extxyz')
+    buffer.seek(0)
+    serialized = read(buffer, format='extxyz')
+    if _geometry_hash(serialized) != native_hash:
+        raise ValueError(
+            'vpt2_correction: geometry differs from the accepted L2 XYZ '
+            'serialization.')
+    return {
+        'format': 'ASE extxyz write/read',
+        'accepted_geometry_sha256': accepted_hash,
+        'native_geometry_sha256': native_hash,
+        'maximum_coordinate_change_angstrom': float(
+            abs(atoms.positions - serialized.positions).max()),
+    }
+
+
 def _assemble_profiled_anl(
         recipe_name, interface_run, higher_order_run, corrections_run, *, state_id,
         spin_orbit_hartree, spin_orbit_source, spin_orbit_backend='manual',
@@ -1946,6 +1977,18 @@ def _assemble_profiled_anl(
         geometry_hashes['harmonic'] = components['harmonic_zpe'].geometry_sha256
     if vpt2_cbs:
         geometry_hashes['vpt2'] = components['vpt2_correction'].geometry_sha256
+    serialization = None
+    if (not harmonic_only and not atomic and not vpt2_cbs
+            and required['vpt2_correction'].geometry_role == 'l2'
+            and components['vpt2_correction'].geometry_sha256 != l2_hash):
+        native_hash = components['vpt2_correction'].geometry_sha256
+        serialization = _l2_xyz_serialization(l2, l2_hash, native_hash)
+        # The component retains its verified native hash. Bind its separate
+        # geometry role only after proving the exact accepted-coordinate export.
+        equation = replace(equation, requirements=tuple(
+            replace(r, geometry_role='vpt2') if r.key == 'vpt2_correction' else r
+            for r in equation.requirements))
+        geometry_hashes['vpt2'] = native_hash
     result = equation.evaluate(
         components, state_id=state_id, charge=charge,
         multiplicity=multiplicity,
@@ -1991,6 +2034,8 @@ def _assemble_profiled_anl(
         }
     if base_spec.get('intent', {}).get('live_protocol'):
         record['user_protocol'] = deepcopy(base_spec['intent']['live_protocol'])
+    if serialization is not None:
+        record['geometry_serialization'] = {'vpt2_correction': serialization}
     return record
 
 

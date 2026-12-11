@@ -1,3 +1,5 @@
+> Historical implementation record. On 2026-12-11 the additional ANL force-difference Hessian and its mode-descent loop were removed. Native frequency validation remains; see [current behavior](ANL_NATIVE_FREQUENCY_ONLY.md).
+
 # DFT preset restart and automatic recovery of rejected minima
 
 ## Native evidence and decision

@@ -138,6 +138,7 @@ def test_generated_minimum_recovers_or_rejects_with_fresh_hessian(
     class ModelOptimizer:
         def __init__(self, atoms, trajectory, logfile, **kwargs):
             self.atoms, self.trajectory, self.logfile = atoms, trajectory, logfile
+            self.ord, self.pes = kwargs.get("order", 0), None
 
         def run(self, **kwargs):
             optimization_starts.append(self.atoms.positions.copy())

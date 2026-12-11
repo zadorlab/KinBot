@@ -56,6 +56,8 @@ def task_component(run_dir, task_id, *, key, state_id):
     """
     run_dir, spec, task, execution, native, parsed = _verified_task_result(
         run_dir, task_id)
+    from kinbot.anl.native_minimum import require_validated
+    require_validated(run_dir, spec, geometry=task.get('geometry_from', 'initial'))
     request = task['result_parser']
     kind = parsed['kind']
     settings = {}

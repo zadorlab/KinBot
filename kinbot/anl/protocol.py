@@ -94,6 +94,7 @@ def _rename(value, mapping):
 def _meaning(task):
     from kinbot.manual_fallback import logical_task
     task = deepcopy(logical_task(task))
+    task.get('optimizer', {}).pop('minimum_recovery', None)
     for k in ('resources', 'runtime_setup', 'setup'):
         task.pop(k, None)
     return task
@@ -166,7 +167,8 @@ def replacement(spec, options):
                 if (previous.get('kind') == 'ase_optimize' and
                         previous.get('geometry_from') == t.get('geometry_from') and
                         previous.get('profile') == t.get('profile') and
-                        previous.get('optimizer') == t.get('optimizer')):
+                        {k:v for k,v in previous.get('optimizer', {}).items() if k != 'minimum_recovery'} ==
+                        {k:v for k,v in t.get('optimizer', {}).items() if k != 'minimum_recovery'}):
                     mapping[t['id']] = n
                     break
         # A lower tier's primary TZ ID can be reused by the new TZ task;
@@ -298,6 +300,14 @@ def replacement(spec, options):
     for n in list(explicit):
         explicit.update(descendants(result, n))
     selected -= explicit
+    if 'native_minimum_validation' in result['intent']:
+        from kinbot.anl.native_minimum import matching_harmonics
+        geometry_ids = {primary} | {tasks[n].get('geometry_from') for n in harmonic}
+        validation = matching_harmonics(result, geometry_ids)
+        if explicit & set(validation.values()):
+            raise ValueError('A selected geometry requires its native minimum frequency validation.')
+        selected.update(validation.values())
+        result['intent']['native_minimum_validation'] = validation
     result['intent']['live_protocol'] = dict(schema=1, options=chosen, **defaults, geometry_task=primary,
         harmonic_tasks=harmonic, omitted_tasks=sorted(tasks.keys() - selected))
     result['intent']['require_l3_geometry'] = primary != 'initial'

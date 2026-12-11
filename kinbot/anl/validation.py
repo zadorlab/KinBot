@@ -1084,9 +1084,6 @@ def automatic_composite_spec(molecule, *, highest_tier='ANL0-F12',
     for task in tasks:
         if task.get('kind') == 'ase_optimize':
             task['optimizer']['fmax'] = geometry_fmax
-            if (not task['optimizer'].get('order', 0)
-                    and not task['optimizer'].get('constraints')):
-                task['optimizer']['minimum_recovery'] = dict(recovery)
         configure_task_convergence(
             task, scf_convergence=scf_convergence,
             cc_convergence=cc_convergence)
@@ -1123,6 +1120,8 @@ def automatic_composite_spec(molecule, *, highest_tier='ANL0-F12',
 
     if require_l3_geometry:
         require_primary_geometries(spec)
+    from kinbot.anl.native_minimum import matching_harmonics
+    spec['intent']['native_minimum_validation'] = matching_harmonics(spec)
     if type(anharmonic_qz) is not bool:
         raise ValueError('anharmonic_qz must be boolean.')
     if anharmonic_qz:

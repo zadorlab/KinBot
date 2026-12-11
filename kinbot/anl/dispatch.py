@@ -1431,12 +1431,7 @@ def _run_ase_optimize_owned(directory, record):
                              used=used_chunks, report=directory/'optimization_budget.json',
                              remaining_steps=progress.remaining(),used_steps=progress.steps)
 
-    recovery_files = []
-    if 'minimum_recovery' in options:
-        from kinbot.minimum_recovery import optimize_anl_minimum
-        recovery_files = optimize_anl_minimum(
-            atoms, optimize, directory, options['minimum_recovery'])
-    elif not optimize():
+    if not optimize():
         raise RuntimeError('ASE geometry optimization did not converge.')
     energy_ev = float(atoms.get_potential_energy())
     write(directory / 'final.xyz', atoms)
@@ -1446,8 +1441,7 @@ def _run_ase_optimize_owned(directory, record):
         'order': options.get('order', 0),
         'optimization_restart': dict(checkpoint=progress.loaded,steps_used=progress.steps,
                                     step_limit=progress.limit,scope='geometry_only'),
-        'generated_files': [*getattr(atoms.calc, 'generated_files', []),
-                            *recovery_files],
+        'generated_files': list(getattr(atoms.calc, 'generated_files', [])),
     }
     checkpoint = getattr(atoms.calc, 'orbital_checkpoint_model', None)
     if checkpoint is not None:

@@ -870,6 +870,8 @@ def assemble_available_profiles(run_dir, source_record, destination, *,
                         if state['tasks'].get(ident, {}).get('status') != 'complete']
     if missing_geometry:
         raise ValueError('Required L3 geometry is not complete: ' + ', '.join(missing_geometry))
+    from kinbot.anl.native_minimum import require_validated
+    require_validated(run_dir, spec)
     molecule = spec['molecule']
     # SO is a post-QC additive component. Resolve current input data also for
     # cached L2 reference models, without changing their native QC provenance.

@@ -34,6 +34,7 @@ from ase.atoms import Atoms
 from kinbot import kb_path
 from kinbot.exceptions import is_proton
 from kinbot import constants
+from kinbot.calculation import single_point_energy
 from kinbot import license_message
 from kinbot import pp_settings
 from kinbot.parameters import Parameters
@@ -1758,6 +1759,7 @@ def _l3_geometry_matches(lines, code, atoms, *, input_file=False):
                    'orca': ('coordinates:',), 'molpro': ('atomic coordinates',)}
         starts = (i for i, line in enumerate(lines)
                   if line.strip().lower() in headers[code])
+    columns = 4 if input_file else {'gauss': 6, 'orca': 5, 'molpro': 6}[code]
     matched = None
     for i in starts:
         if not input_file:
@@ -1774,6 +1776,9 @@ def _l3_geometry_matches(lines, code, atoms, *, input_file=False):
             numbers, positions = [], []
             for line in lines[i:i + len(atoms)]:
                 fields = line.split()
+                # An incomplete last row leaves fewer atoms than the selected geometry.
+                if len(fields) < columns:
+                    break
                 if input_file:
                     number = atomic_numbers[fields[0]]
                 elif code == 'gauss':
@@ -1784,7 +1789,7 @@ def _l3_geometry_matches(lines, code, atoms, *, input_file=False):
                     number = int(float(fields[2]))
                 numbers.append(number)
                 positions.append([float(v) for v in fields[-3:]])
-        except (KeyError, IndexError, ValueError):
+        except (KeyError, IndexError, ValueError, OverflowError):
             if not input_file:
                 return False
             continue
@@ -1823,28 +1828,13 @@ def get_l3energy(job, par, well=None, atoms=None, ambiguous=False, batch_jobs=No
                     logger.warning('Skipping %s: cannot match its coordinates to %s/%s.',
                                    path, well, job)
                     continue
-            for line in reversed(lines):
-                if (('SETTING ' + key) if code == 'molpro' else key) not in line:
-                    continue
-                fields = line.split()
-                try:
-                    if code == 'molpro':
-                        value = fields[3]
-                    elif code == 'orca':
-                        value = fields[-1]
-                    else:
-                        value = fields[fields.index(key) + 2]
-                    energy = float(value.replace('D', 'E'))
-                except (ValueError, IndexError):
-                    # A running worker can have printed only part of the line.
-                    break
-                if np.isfinite(energy):
-                    if directory != root and not (root / name).exists():
-                        root.mkdir(exist_ok=True)
-                        shutil.copyfile(path, root / name)
-                    logger.info('L3 electronic energy from %s is %s Hartree.', path, energy)
-                    return 1, energy
-                break
+            energy = single_point_energy(lines, code, key)
+            if energy is not None:
+                if directory != root and not (root / name).exists():
+                    root.mkdir(exist_ok=True)
+                    shutil.copyfile(path, root / name)
+                logger.info('L3 electronic energy from %s is %s Hartree.', path, energy)
+                return 1, energy
     if batch_jobs is not None:
         # Manual runs also need the selected input. Queued runs additionally
         # need its script; fetch both from the worker that supplied this geometry.

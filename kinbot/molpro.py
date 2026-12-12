@@ -1,4 +1,5 @@
 from kinbot.species_routing import routing_name
+from kinbot.calculation import single_point_energy
 import os
 import logging
 import numpy as np
@@ -141,7 +142,7 @@ class Molpro:
         key is the keyword for the energy we want to read
         returns 1, energy if successful
         returns 0, -1 if the energy or the file was not there
-        A non-object-oriented version is used in pes.py
+        PES reads the same energy from the selected well directory.
         """
         fname = self.get_name(name, do_vdW)
         if not VTS:
@@ -162,9 +163,9 @@ class Molpro:
         if status:
             with open(f"{molpro_dir}{fname}.out") as f:
                 lines = f.readlines()
-            for line in reversed(lines):
-                if ('SETTING ' + key) in line:
-                    return 1, float(line.split()[3])
+            energy = single_point_energy(lines, 'molpro', key)
+            if energy is not None:
+                return 1, energy
         return 0, -1
 
     def create_molpro_submit(self, name='', do_vdW=False, VTS=False):

@@ -1,4 +1,5 @@
 from kinbot.species_routing import routing_name
+from kinbot.calculation import single_point_energy
 import os
 
 from kinbot import kb_path
@@ -47,20 +48,16 @@ class Orca:
         key is the keyword for the energy we want to read
         returns 1, energy if successful
         returns 0, -1 if the energy or the file was not there
-        A non-object-oriented version is used in pes.py
+        PES reads the same energy from the selected well directory.
         """
         fname = self.get_name(name)
         status = os.path.exists(f'orca/{fname}_property.txt')
         if status:
             with open(f'orca/{fname}_property.txt') as f:
                 lines = f.readlines()
-            for index, line in enumerate(reversed(lines)):
-                # in log file
-                # E(CCSD(T))                                 ...    -75.637732066
-                # in property file (used)
-                # Total MDCI Energy:                                                -75.6377320661
-                if (key) in line:
-                    return 1, float(line.split()[-1])
+            energy = single_point_energy(lines, 'orca', key)
+            if energy is not None:
+                return 1, energy
         return 0, -1
 
     def create_orca_submit(self, name=''):

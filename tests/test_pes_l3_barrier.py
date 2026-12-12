@@ -207,3 +207,40 @@ def test_batch_reads_selected_input_from_another_directory(tmp_path, monkeypatch
                        env=dict(os.environ, PATH=f'{binaries}:{os.environ["PATH"]}',
                                 HOME=str(binaries), CAPTURE=str(capture)))
         assert capture.read_text() == coords
+
+
+def test_gaussian_l3_waits_for_the_last_atom(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    path = Path('gauss/hcn.log')
+    path.parent.mkdir()
+    atoms = Atoms('HCN', positions=[[-1.06, 0, 0], [0, 0, 0], [1.16, 0, 0]])
+    par = dict(single_point_qc='gauss', single_point_key='ENERGY')
+    table = (' Standard orientation:\n -----\n Center Atomic Atomic Coordinates\n'
+             ' Number Number Type X Y Z\n -----\n'
+             ' 1 1 0 -1.06 0 0\n 2 6 0 0 0 0\n 3 7')
+    path.write_text(table)
+    assert pes.get_l3energy('hcn', par, atoms=atoms) == (0, -1)
+    path.write_text(table + ' 0 1.16 0 0\n ENERGY = -94.0\n')
+    assert pes.get_l3energy('hcn', par, atoms=atoms) == (1, -94.)
+
+
+@pytest.mark.parametrize('code,file,key', [
+    ('molpro', 'hcn.out', ' SETTING ENERGY ='),
+    ('orca', 'hcn_property.txt', ' ENERGY'),
+])
+def test_incomplete_l3_energy_is_unavailable_in_both_readers(
+        tmp_path, monkeypatch, code, file, key):
+    from kinbot.molpro import Molpro
+    from kinbot.orca import Orca
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    par = dict(single_point_qc=code, single_point_key='ENERGY')
+    read = (Molpro(None, par).get_molpro_energy if code == 'molpro'
+            else Orca(None, par).get_orca_energy)
+    path = Path(code) / file
+    path.parent.mkdir()
+    for last, expected in [('', (0, -1)), ('NaN', (0, -1)), ('-9.40D+01', (1, -94.))]:
+        path.write_text(f'{key} -93.0\n{key} {last}\n')
+        assert read('ENERGY', name='hcn') == expected
+        assert pes.get_l3energy('hcn', par) == expected

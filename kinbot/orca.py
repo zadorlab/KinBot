@@ -76,6 +76,8 @@ class Orca:
             orca_head = self.par['queue_template'] 
         with open(orca_head) as f:
             tpl_head = f.read()
+        if self.par['queuing'] == 'pbs' and not self.par['queue_template']:
+            tpl_head += '\ncd "$PBS_O_WORKDIR" || exit 1\n'
         orca_tpl = f'{kb_path}/tpl/{self.par["queuing"]}_orca.tpl'
         with open(orca_tpl) as f:
             tpl = f.read()

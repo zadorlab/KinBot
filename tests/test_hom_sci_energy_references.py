@@ -96,8 +96,6 @@ def test_lowestpath_uses_fragment_energy_for_scission(output_directory, monkeypa
     monkeypatch.setattr(pes, 'ensure_current_run', lambda *args: None)
     monkeypatch.setattr(pes, 'validate_theory_restart', lambda *args: None)
     monkeypatch.setattr(pes, 'get_energy', energy_reader)
-    monkeypatch.setattr(pes, 'get_zpe', lambda well, job, *args: energies[job][1])
-    monkeypatch.setattr(pes, 'get_l3energy', l3_energy)
     monkeypatch.setattr(pes, 'copy_from_kinbot', lambda *args: None)
     monkeypatch.setattr(pes, 'create_rotdpy_inputs', lambda *args: None)
 

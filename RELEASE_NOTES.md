@@ -23,6 +23,10 @@ saddle conformers and saddles whose scans all failed use the geometry check.
 Hydrogen bridges keep their dedicated symmetry rules. Internal rotor and
 optical factors are evaluated separately.
 
+PES workers export competing products and encounter complexes for global
+path selection. Regenerate worker MESS inputs for disconnected wells so
+different fragment pairs with the same ChemID have distinct population keys.
+
 ## Breaking changes in 2.5.0
 
 Start new KinBot and PES calculations in fresh directories. Results written

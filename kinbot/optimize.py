@@ -72,13 +72,11 @@ class Optimize:
                          f"to delete")
         if self.species.wellorts or par['cluster']:
             self.species.characterize(bond_mx=self.species.bond)
-            self.name = str(self.species.name)
         else:
             self.species.characterize()
-            # qc_opt submits every vdW complex under its IRC name, since
-            # different reactions can yield complexes with the same fragments.
-            self.name = (str(self.species.name) if just_high
-                         else routing_name(self.species))
+        # qc_opt submits every vdW complex under its IRC name, since
+        # different reactions can yield complexes with the same fragments.
+        self.name = str(self.species.name) if just_high else routing_name(self.species)
         if not self.species.wellorts:
             optical_scope(self.species, self.species.optical_population)
         from kinbot.optical import bind_assumption
@@ -670,7 +668,7 @@ class Optimize:
         if conf >= 0 and high:
             return f'{self.name}_{str(conf).zfill(4)}_high'  # running in the main dir
         if conf >= 0:
-            return f'conf/{self.name}_{str(conf).zfill(4)}'
+            return f'conf/{self.name}_{str(conf).zfill(self.par["zf"])}'
 
         name = str(self.name)
         if not self.species.wellorts and not self.just_high:

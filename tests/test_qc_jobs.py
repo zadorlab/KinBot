@@ -270,3 +270,32 @@ def test_incomplete_last_row_cannot_reuse_older_saddle_frequencies(tmp_path, mon
     qc.db.write(Atoms('HCN'), name=job, data=dict(status='normal', energy=-2.))
     Path(job + '.log').write_text('done\n')
     assert qc.get_qc_freq(job, 3) == (-1, [])
+
+
+@pytest.mark.parametrize('cluster', [0, 1])
+@pytest.mark.parametrize('saddle', [0, 1])
+def test_optimizer_tracks_job_names_with_custom_label_and_padding(
+        tmp_path, monkeypatch, cluster, saddle):
+    from ase.build import molecule
+    from kinbot.optimize import Optimize
+
+    monkeypatch.chdir(tmp_path)
+    Path('conf').mkdir()
+    Path('input.json').write_text('{"barrier_threshold":100, "zf":6}')
+    par = Parameters('input.json').par
+    par.update(cluster=cluster, high_level=1)
+    qc = QuantumChemistry(par)
+    calls = Mock(return_value=1)
+    monkeypatch.setattr(QuantumChemistry, 'submit_qc', calls)
+    atoms = molecule('CH3OH')
+    point = StationaryPoint('methanol', 0, 1, atom=atoms.get_chemical_symbols(),
+                            geom=atoms.positions)
+    point.characterize()
+    point.wellorts = saddle
+    opt = Optimize(point, par, qc)
+    submit = qc.qc_opt_ts if saddle else qc.qc_opt
+    for level in (0, 1):
+        submit(point, point.geom, high_level=level)
+        assert calls.call_args.args[0] == opt.log_name(level)
+    qc.qc_conf(point, point.geom, 7)
+    assert calls.call_args.args[0] == opt.log_name(0, conf=7)

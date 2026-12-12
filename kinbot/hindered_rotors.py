@@ -172,13 +172,9 @@ def recover_hir_model(species, qc, par, *, allow_qc=False, wait=0):
         return True
     hir.projection_status = []
     hir.__dict__.pop('projection_failure', None)
-    try:
-        species.kinbot_freqs, species.reduced_freqs = frequencies.get_frequencies(
-            species, hessian, np.asarray(species.geom),
-            massweighted=hessian_reference['hessian_massweighted'])
-    except np.linalg.LinAlgError as error:
-        use_harmonic_model(species, par, f'HIR frequency projection failed: {error}')
-        return True
+    species.kinbot_freqs, species.reduced_freqs = frequencies.get_frequencies(
+        species, hessian, np.asarray(species.geom),
+        massweighted=hessian_reference['hessian_massweighted'])
     for attr in ('kinbot_freqs', 'reduced_freqs'):
         setattr(species, attr, frequencies.thermochemical_frequencies(
             getattr(species, attr), species.wellorts, par.get('imagfreq_threshold', 50.)))

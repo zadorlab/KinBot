@@ -1,5 +1,12 @@
 # Unreleased
 
+Vibrational projection now uses a deterministic mass-weighted basis. Invalid
+rotor definitions stop optimization or export so the input can be corrected.
+A missing Hessian or unusable scan still allows harmonic treatment. MESS uses
+full-precision coordinates for explicit rotational constants. If a 3N−6
+spectrum requires three rotations but the geometry has a vanishing moment,
+KinBot reports the inconsistent record before writing infinite constants.
+
 ## Breaking changes in 2.5.0
 
 Start new KinBot and PES calculations in fresh directories. Results written

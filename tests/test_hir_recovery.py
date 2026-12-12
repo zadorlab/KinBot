@@ -86,6 +86,38 @@ def test_changed_input_recomputes_then_preserves_modes_and_stops_retrying(
     assert qc.qc_hir.call_count == 12
 
 
+def optimization(tmp_path, monkeypatch):
+    from kinbot.parameters import Parameters
+
+    species, qc, par = model(tmp_path, monkeypatch)
+    Path('input.json').write_text('{"barrier_threshold": 100}')
+    par = dict(Parameters('input.json').par, **par)
+    par.update(conformer_search=0, high_level=0, L3_calc=0)
+    opt = Optimize(species, par, qc, wait=0)
+    opt.shigh, opt.shir = 1, 1
+    monkeypatch.setattr(opt, '_ensure_selected_hessian', lambda: True)
+    return opt, species, qc
+
+
+@pytest.mark.parametrize('reproject', [False, True])
+def test_invalid_projection_stops_before_publication(tmp_path, monkeypatch, reproject):
+    opt, species, qc = optimization(tmp_path, monkeypatch)
+    opt._projection_source = species.source_job
+    qc.hessian_is_massweighted = lambda job: False
+    if reproject:
+        species.rotor_projection['internal_rank'] = 99  # force recovery of a stale projection
+    publish = Mock()
+    monkeypatch.setattr('kinbot.optimize.publish_optimization_result', publish)
+    project = Mock(side_effect=np.linalg.LinAlgError('dependent rotors'))
+    monkeypatch.setattr(frequencies, 'get_frequencies', project)
+    with pytest.raises(np.linalg.LinAlgError, match='dependent rotors'):
+        opt.do_optimization()
+    project.assert_called_once()
+    publish.assert_not_called()
+    assert species.hir.hir_status == [[0] * 12]
+    qc.qc_hir.assert_not_called()
+
+
 def test_missing_hessian_keeps_full_harmonic_spectrum(tmp_path, monkeypatch):
     species, qc, par = model(tmp_path, monkeypatch)
     species.hess = []
@@ -234,15 +266,7 @@ def test_one_invalid_rotor_retains_other_partial_scan(tmp_path, monkeypatch, fai
 
 
 def test_optimization_polls_replacement_without_blocking_or_publishing(tmp_path, monkeypatch):
-    from kinbot.parameters import Parameters
-
-    species, qc, par = model(tmp_path, monkeypatch)
-    Path('input.json').write_text('{"barrier_threshold": 100}')
-    par = dict(Parameters('input.json').par, **par)
-    par.update(conformer_search=0, high_level=0, L3_calc=0)
-    opt = Optimize(species, par, qc, wait=0)
-    opt.shigh, opt.shir = 1, 1
-    monkeypatch.setattr(opt, '_ensure_selected_hessian', lambda: True)
+    opt, species, qc = optimization(tmp_path, monkeypatch)
     species.geom[2, 0] += .01
     species.optical_hessian_reference.update(geometry_reference(species))
     qc.get_qc_geom.side_effect = lambda *args: (1, None)

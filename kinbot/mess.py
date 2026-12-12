@@ -992,7 +992,7 @@ class MESS:
         exchange = pst_exchange_divisor(products)
         models = []
         for combination in product(*choices):
-            geometries, modes, rotors = [], [], []
+            fragments, modes, rotors = [], [], []
             offset = 0.
             divisor = symmetry_factor * exchange
             for species, record in zip(products, combination):
@@ -1007,9 +1007,8 @@ class MESS:
                     divisor *= record.sigma_ext / record.remaining_optical_weight
                     offset += (record.zero_energy_hartree - species.energy - species.zpe) * constants.AUtoKCAL
                 modes.extend(freq)
-                geometries.append(self.pstfragmenttpl.format(chemid=routing_name(species),
-                    smi=species.smiles, natom=species.natom,
-                    geom=self.rotor_geom(species, geom, freq)))
+                fragments.append((species, geom, freq, routing_name(species)))
+            geometries = self._pst_fragments(fragments)
             zero = ('{ground_energy}' + (f' ! {offset}' if offset else '') if self.par['pes']
                     else round(float(ground_energy) - reference_shift + offset, 2))
             models.append(self.pstrrhotpl.format(stoich=stoich,
@@ -1298,21 +1297,25 @@ class MESS:
         geom = species.geom if geom is None else geom
         if freqs is None:
             freqs = getattr(species, 'reduced_freqs', None) or species.freq
+        xyz, note = self._rotor_geometry(species, geom, freqs)
+        return self.make_geom(xyz, species.atom) + note
+
+    @staticmethod
+    def _rotor_geometry(species, geom, freqs):
         natom = len(species.atom)
-        block = self.make_geom(geom, species.atom)
         if natom < 3 or freqs is None or len(freqs) != 3 * natom - 5:
-            return block
+            return geom, ''
         deviation = frequencies.max_bend_deviation(geom, species.bond)
         if deviation > frequencies.LINEAR_ANGLE_TOLERANCE:
             logger.warning(f'{species.name}: carries 3N-5 frequencies but its geometry deviates '
                            f'{deviation:.1f} deg from linear; written to MESS as calculated.')
-            return block + (f'\n        ! WARNING: 3N-5 frequencies but the geometry deviates '
-                            f'{deviation:.1f} deg from linear; written as calculated')
+            return geom, (f'\n        ! WARNING: 3N-5 frequencies but the geometry deviates '
+                          f'{deviation:.1f} deg from linear; written as calculated')
         logger.info(f'{species.name}: written to MESS as an exactly linear rotor '
                     f'(max bend deviation {deviation:.2f} deg).')
-        return (self.make_geom(frequencies.linearize(geom, species.atom), species.atom)
-                + f'\n        ! geometry linearised for the rigid-rotor model '
-                  f'(max bend deviation {deviation:.2f} deg, 3N-5 frequencies)')
+        return (frequencies.linearize(geom, species.atom),
+                f'\n        ! geometry linearised for the rigid-rotor model '
+                f'(max bend deviation {deviation:.2f} deg, 3N-5 frequencies)')
 
     def rotor_core_line(self, species, geom=None, freqs=None):
         """Extra line for the RigidRotor core, normally empty.
@@ -1327,20 +1330,58 @@ class MESS:
         geom = species.geom if geom is None else geom
         if freqs is None:
             freqs = getattr(species, 'reduced_freqs', None) or species.freq
-        natom = len(species.atom)
-        if natom < 3 or freqs is None or len(freqs) != 3 * natom - 6:
+        explicit = self._quasi_linear_constants(species, geom, freqs)
+        if explicit is None:
             return ''
-        ratio = frequencies.moment_ratio(geom, species.atom)
-        if ratio >= frequencies.MESS_LINEAR_MOMENT_RATIO:
-            return ''
-        constants_cm = frequencies.rotational_constants(geom, species.atom)
-        logger.warning(f'{species.name}: quasi-linear species (I_min/I_mid = {ratio:.1e}) with '
-                       '3N-6 frequencies; explicit rotational constants written so MESS keeps a '
-                       'non-linear rotor. RRHO is unreliable for this species.')
+        ratio, constants_cm = explicit
         return ('          RotationalConstants[1/cm]   '
                 + ' '.join(f'{b:.6f}' for b in constants_cm)
                 + f'\n          ! quasi-linear species (I_min/I_mid = {ratio:.1e}): constants '
                   'given explicitly to keep a non-linear rotor consistent with 3N-6 frequencies')
+
+    @staticmethod
+    def _quasi_linear_constants(species, geom, freqs):
+        natom = len(species.atom)
+        if natom < 3 or freqs is None or len(freqs) != 3 * natom - 6:
+            return None
+        ratio = frequencies.moment_ratio(geom, species.atom)
+        if ratio >= frequencies.MESS_LINEAR_MOMENT_RATIO:
+            return None
+        constants_cm = frequencies.rotational_constants(geom, species.atom)
+        if not np.all(np.isfinite(constants_cm)):
+            raise ValueError(f'{species.name}: 3N-6 frequencies require three finite rotational '
+                             'constants. Check the geometry and harmonic mode count.')
+        logger.warning(f'{species.name}: quasi-linear species (I_min/I_mid = {ratio:.1e}) with '
+                       '3N-6 frequencies; explicit rotational constants written so MESS keeps a '
+                       'non-linear rotor. RRHO is unreliable for this species.')
+        return ratio, constants_cm
+
+    def _pst_fragments(self, fragments):
+        """MESS accepts either two geometries or masses and constants for both."""
+        forced = [self._quasi_linear_constants(p, geom, modes) for p, geom, modes, _ in fragments]
+        if not any(forced):
+            return [self.pstfragmenttpl.format(chemid=label, smi=getattr(p, 'smiles', ''),
+                    natom=p.natom, geom=self.rotor_geom(p, geom, modes))
+                    for p, geom, modes, label in fragments]
+
+        # Never infer moments from six-decimal MESS text. Rounding can erase a bend.
+        masses, rotations = [], []
+        for (point, geom, modes, _), explicit in zip(fragments, forced):
+            masses.append(sum(constants.exact_mass[a] for a in point.atom))
+            if point.natom == 1:
+                continue
+            if explicit is not None:
+                rotations.extend(explicit[1])
+                continue
+            xyz, _ = self._rotor_geometry(point, geom, modes)
+            rc = frequencies.rotational_constants(xyz, point.atom)
+            if frequencies.moment_ratio(xyz, point.atom) < frequencies.MESS_LINEAR_MOMENT_RATIO:
+                rc = [rc[1]] * 2
+            if not np.all(np.isfinite(rc)):
+                raise ValueError(f'{point.name}: non-finite PST rotational constants.')
+            rotations.extend(rc)
+        return ['FragmentMasses[amu] ' + ' '.join(map(str, masses)) +
+                '\nRotationalConstants[1/cm] ' + ' '.join(map(str, rotations)), '']
 
     def make_geom(self, g, a):
         geom = ''

@@ -224,6 +224,13 @@ class TestReverseMismatch(unittest.TestCase):
         self.assertGreater(values[0], 1e4)                  # the near-axis rotation is frozen out
         self.assertIn('! quasi-linear species', line)
 
+    def test_singular_inertia_cannot_supply_three_rotations(self):
+        for angle in (180., 179.999999):
+            point = species_from('OCO', co2(angle), name='co2')
+            point.reduced_freqs = [667., 1333., 2349.]
+            with self.assertRaisesRegex(ValueError, 'co2.*three finite rotational constants'):
+                writer().rotor_core_line(point)
+
     def test_ordinary_species_get_no_extra_line(self):
         cases = [(('O', 'C', 'O'), co2(179.), [667., 1333., 2349.]),          # bent, MESS also says non-linear
                  (('O', 'C', 'O'), co2(179.9), [667., 667., 1333., 2349.]),   # linear for both
@@ -239,7 +246,11 @@ class TestReverseMismatch(unittest.TestCase):
         symbols = atoms.get_chemical_symbols()
         r = np.linalg.norm(atoms.positions[1] - atoms.positions[0])
         expected = frequencies.ROTATIONAL_CONSTANT_FACTOR / (2 * 15.994915 * r ** 2)
-        b = frequencies.rotational_constants(atoms.positions, symbols)
+        with np.errstate(divide="raise"):
+            b = frequencies.rotational_constants(atoms.positions, symbols)
+            atoms.rotate(42, (1., -1., .5))
+            np.testing.assert_allclose(frequencies.rotational_constants(atoms.positions, symbols), b)
+        self.assertEqual(b[0], np.inf)
         self.assertAlmostEqual(b[1], expected, places=4)
         self.assertAlmostEqual(b[2], expected, places=4)
         self.assertAlmostEqual(b[1], 0.379, places=2)   # 0.390 cm-1 experimentally, at r = 1.162 A

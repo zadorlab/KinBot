@@ -75,9 +75,9 @@ class Optimize:
             self.name = str(self.species.name)
         else:
             self.species.characterize()
-            # Bimolecular IRC complexes retain their endpoint job names.
-            # Their L2 jobs are submitted from species.name as well.
-            self.name = (str(self.species.name) if bimol_endpoint
+            # qc_opt submits every vdW complex under its IRC name, since
+            # different reactions can yield complexes with the same fragments.
+            self.name = (str(self.species.name) if just_high
                          else routing_name(self.species))
         if not self.species.wellorts:
             optical_scope(self.species, self.species.optical_population)

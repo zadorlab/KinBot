@@ -159,7 +159,7 @@ class TestEndpointCalculationNames(unittest.TestCase):
         self.assertEqual(normal.log_name(0), routing_name(point) + '_well')
         self.assertEqual(normal.log_name(1), routing_name(point) + '_well_high')
         complex_opt = Optimize(point, self.par, self.qc, just_high=True)
-        self.assertEqual(complex_opt.log_name(1), routing_name(point) + '_high')
+        self.assertEqual(complex_opt.log_name(1), point.name + '_high')
         point.wellorts = 1
         saddle = Optimize(point, self.par, self.qc)
         self.assertEqual(saddle.log_name(0), point.name)
@@ -186,6 +186,41 @@ class TestEndpointCalculationNames(unittest.TestCase):
             self.assertIsNone(evidence['conformer_counting_error'])
             self.assertEqual(evidence['optical_counting']['representation'], 'RRHO')
             self.assertEqual(evidence['optical_counting']['remaining_multiplier'], 1)
+
+
+@pytest.mark.parametrize('direction', ['F', 'R'])
+@pytest.mark.parametrize('status', ['normal', 'error'])
+def test_unimolecular_complex_reads_its_own_l2_result(tmp_path, monkeypatch, direction, status):
+    from ase.build import molecule
+
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text(
+        '{"barrier_threshold": 100, "bimol": 0, "high_level": 1, '
+        '"conformer_search": 1, "rotor_scan": 0, "queuing": "local"}')
+    par = Parameters('input.json').par
+    qc = QuantumChemistry(par)
+    ethene, water = molecule('C2H4'), molecule('H2O')
+    water.translate([3.15, 0., 0.])
+    atoms = ethene + water
+    name = f'ethanol_dehydration_IRC_{direction}_prod'
+    point = StationaryPoint(name, 0, 1, atom=atoms.get_chemical_symbols(),
+                            geom=atoms.positions.copy())
+    point.characterize()
+    point.freq = [500.] * (3 * len(atoms) - 6)
+
+    # Replay a completed job through KinBot's local queue and database readers.
+    job = name + '_high'
+    qc.db.write(atoms, name=job, data=dict(status=status,
+        energy=-155.2 / constants.EVtoHARTREE, zpe=.07, frequencies=point.freq))
+    Path(job + '.log').write_text('done\n')
+    opt = Optimize(point, par, qc, just_high=True)
+    opt.do_optimization()
+    if status == 'normal':
+        assert opt.shigh == 1
+        assert point.source_job == name + '_high'
+        assert point.energy == pytest.approx(-155.2)
+    else:
+        assert opt.shigh == -999
 
 
 @pytest.mark.parametrize('converged', [None, False, True])

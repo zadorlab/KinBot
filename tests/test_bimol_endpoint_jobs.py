@@ -291,3 +291,78 @@ def test_fairchem_worker_records_endpoint_convergence_without_rejecting_irc(
 
 if __name__ == '__main__':
     unittest.main()
+
+@pytest.mark.parametrize('code', ['molpro', 'orca'])
+@pytest.mark.parametrize('queue', ['local', 'slurm', 'pbs'])
+@pytest.mark.parametrize('high', [0, 1])
+def test_complex_single_point_uses_accepted_geometry_and_irc_name(
+        tmp_path, monkeypatch, code, queue, high):
+    """Two potential wells with the same fragments need separate single points."""
+    from ase.build import molecule
+
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold": 100}')
+    par = Parameters('input.json').par
+    par.update(bimol=0, high_level=high, conformer_search=0, rotor_scan=0,
+               L3_calc=1, single_point_qc=code, single_point_key='ENERGY',
+               single_point_template='energy.tpl', queuing=queue)
+    Path('energy.tpl').write_text('{geom}')
+    folder = Path(code)
+    folder.mkdir()
+    qc = QuantumChemistry(par)
+    monkeypatch.setattr(QuantumChemistry, 'submit_qc', Mock(return_value=0))
+    state = Mock(return_value='running')
+    monkeypatch.setattr(QuantumChemistry, 'check_qc', state)
+    for direction, distance, energy in [('F', 3.1, -156.), ('R', 3.2, -155.99)]:
+        name = f'ethanol_dehydration_IRC_{direction}_prod'
+        atoms = molecule('C2H4') + molecule('H2O')
+        atoms.positions[-3:, 0] += distance
+        point = StationaryPoint(name, 0, 1, atom=atoms.get_chemical_symbols(),
+                                geom=atoms.positions.copy())
+        point.characterize()
+        point.energy, point.zpe, point.freq = -154., .05, [500.] * 21
+        opt = Optimize(point, par, qc, just_high=True)
+        if high:
+            state.return_value = 'running'
+            before = set(folder.iterdir())
+            opt.do_optimization()
+            assert opt.shigh == 0
+            assert set(folder.iterdir()) == before
+            atoms.positions[-3:, 0] += .03
+            qc.db.write(atoms, name=name + '_high', data=dict(status='normal',
+                energy=-155.2 / constants.EVtoHARTREE, zpe=.07, frequencies=point.freq))
+        if code == 'molpro':
+            (folder / (name + '.out')).write_text(f' SETTING ENERGY = {energy}\n')
+        else:
+            (folder / (name + '_property.txt')).write_text(f'ENERGY {energy}\n')
+        state.return_value = 'normal'
+        opt.do_optimization()
+        assert opt.shigh == 1
+        if high:
+            assert point.conformer_zeroenergy == pytest.approx([-155.2 + .07])
+        assert point.l3energy == energy
+        deck = folder / (name + '.inp')
+        assert f'O {atoms.positions[-3, 0]:.8f}' in deck.read_text()
+        if queue != 'local':
+            assert deck.name in (folder / f'{name}.{queue}').read_text()
+    assert len(list(folder.glob('*.inp'))) == 2
+
+
+def test_failed_complex_never_writes_l3_input(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold": 100}')
+    par = Parameters('input.json').par
+    par.update(bimol=0, high_level=1, conformer_search=0, rotor_scan=0,
+               L3_calc=1, single_point_qc='molpro', queuing='local')
+    Path('molpro').mkdir()
+    qc = QuantumChemistry(par)
+    monkeypatch.setattr(QuantumChemistry, 'submit_qc', Mock(return_value=0))
+    monkeypatch.setattr(QuantumChemistry, 'check_qc', Mock(return_value='error'))
+    point = StationaryPoint('rxn_IRC_R_prod', 0, 1, atom=['H', 'H'],
+                            geom=np.array([[0., 0., 0.], [3., 0., 0.]]))
+    point.characterize()
+    point.energy, point.zpe, point.freq = -1., .001, [120.]
+    opt = Optimize(point, par, qc, just_high=True)
+    opt.do_optimization()
+    assert opt.shigh == -999
+    assert not list(Path('molpro').iterdir())

@@ -389,8 +389,6 @@ class Optimize:
                                 if self.just_high:
                                     name = self.species.name
                                     self.qc.qc_opt(self.species, self.species.geom, high_level=1, do_vdW=True)
-                                    #Set conformer_zeroenergy to the species zero-energy if no conformer analysis has been done
-                                    self.species.conformer_zeroenergy = [self.species.energy + self.qc.get_qc_zpe(f"{self.species.name}_high", wait=0)[1]]
                                 else:
                                     name = routing_name(self.species)
                                     self.qc.qc_opt(self.species, self.species.geom, high_level=1)
@@ -524,16 +522,15 @@ class Optimize:
                             self.shir = 1
                             if self.par['multi_conf_tst'] == 1:
                                 logger.debug('No rotor scans performed because multi conformer TST is requested.')
-                    if not self.wait or self.shir == 1 or self.shigh == -999:
+                    if not self.wait or (self.shigh == 1 and self.shir == 1) or self.shigh == -999:
                         # break the loop if no waiting is required or
                         # if the hir calcs are done or
                         # if the high level calc failed
                         break
                     else:
                         time.sleep(1)
-            if self.shir == 1:
-                # finalize if no waiting is required or if the hir calcs are done
-                # calculate the symmetry numbers
+            # Complexes skip rotor scans, so shir alone can be 1 throughout L2.
+            if self.shigh == 1 and self.shir == 1:
                 symmetry.calculate_symmetry(self.species)
 
                 # calculate the new frequencies with the internal rotations projected out
@@ -584,17 +581,19 @@ class Optimize:
                     elif self.par['single_point_qc'] == 'orca':
                         orca = Orca(self.species, self.par)
                         key = self.par['single_point_key']
-                        orca.create_orca_input()
+                        # Keep two complexes with identical fragments separate.
+                        name = self.name if self.just_high else ''
+                        orca.create_orca_input(name=name)
                         if self.par['queuing'] != 'local':
-                            orca.create_orca_submit()
-                        status, orca_energy = orca.get_orca_energy(key)
+                            orca.create_orca_submit(name=name)
+                        status, orca_energy = orca.get_orca_energy(key, name=name)
                         if status:
                             self.species.l3energy = orca_energy
 
                     self.delete_files()
 
             if self.wait:
-                if self.shir == 1 or self.shigh == -999:
+                if (self.shigh == 1 and self.shir == 1) or self.shigh == -999:
                     return 0
                 time.sleep(1)
             else:
@@ -788,6 +787,8 @@ class Optimize:
             if same_geom and freq_ok:
                 load_calculation_record(self.species, self.qc, job)
                 self.selected_job = job
+                if self.just_high:
+                    self.species.conformer_zeroenergy = [self.species.energy + self.species.zpe]
                 if self.par['multi_conf_tst'] == 0:
                     self.shigh = 1
                 else:

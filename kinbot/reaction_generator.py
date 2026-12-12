@@ -87,7 +87,8 @@ class ReactionGenerator:
             return
         reaction.irc = IRC(reaction, self.par)
         irc_status = reaction.irc.check_irc()
-        if 0 in irc_status:
+        failed_irc = ('missing' in irc_status or (self.par['bimol'] and 'error' in irc_status))
+        if 0 in irc_status and not failed_irc:
             level = reaction.irc.qc.theory_level.upper() if self.par['bimol'] else 'L1'
             quantity = ('TS energy relative to the input reactants'
                         if self.par['bimol'] and not getattr(reaction, 'initial_reactant_connected', True)
@@ -104,9 +105,8 @@ class ReactionGenerator:
                     if self.par['bimol'] and not getattr(reaction, 'initial_reactant_connected', True)
                     else 'Rxn barrier')
         logger.info('\t%s is %.2f kcal/mol for %s', quantity, barrier, reaction.instance_name)
-        # A stale endpoint optimization must not rescue a failed IRC.
-        result = (0 if self.par['bimol'] and 'error' in irc_status
-                  else reaction.irc.irc2stationary_pt())
+        # A previous product geometry must not rescue an interrupted IRC.
+        result = 0 if failed_irc else reaction.irc.irc2stationary_pt()
         if result == 0:
             if self.par['bimol']:
                 logger.info('\tIRC did not identify two distinct endpoints for %s',

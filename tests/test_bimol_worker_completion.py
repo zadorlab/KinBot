@@ -213,9 +213,10 @@ def test_restart_recognizes_the_interrupted_submission(tmp_path, monkeypatch, jo
 
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])
 @pytest.mark.parametrize('arrives', [True, False])
-def test_irc_waits_for_its_product_geometry(tmp_path, monkeypatch, queue, arrives):
+@pytest.mark.parametrize('bimolecular', [True, False])
+def test_irc_waits_for_its_product_geometry(tmp_path, monkeypatch, queue, arrives, bimolecular):
     job = 'abstraction_final_l1_abc_IRC_R'
-    qc, clock = stopped_worker(tmp_path, monkeypatch, job, queue=queue)
+    qc, clock = stopped_worker(tmp_path, monkeypatch, job, queue=queue, bimolecular=bimolecular)
     atoms = Atoms('OH', positions=[[0., 0., 0.], [0., 0., .97]])
     qc.db.write(atoms, name=job, data={'status': 'normal'})
     Path(job + '.log').write_text('done\n')
@@ -230,4 +231,34 @@ def test_irc_waits_for_its_product_geometry(tmp_path, monkeypatch, queue, arrive
     if arrives:
         qc.db.write(atoms, name=product, data={'status': 'normal'})
     clock[0] = 61.
-    assert qc.check_qc(job) == ('normal' if arrives else 'error')
+    failure = 'error' if bimolecular else 'missing'
+    assert qc.check_qc(job) == ('normal' if arrives else failure)
+
+
+@pytest.mark.parametrize('queue', ['slurm', 'pbs'])
+@pytest.mark.parametrize('direction', ['F', 'R'])
+def test_missing_irc_does_not_restart_both_directions(tmp_path, monkeypatch, queue, direction):
+    from kinbot.irc import IRC
+    from kinbot.reaction_generator import ReactionGenerator
+
+    name = 'ethanol_H2OElim_1_2_3_9'
+    job = name + '_IRC_' + direction
+    qc, clock = stopped_worker(tmp_path, monkeypatch, job, queue, bimolecular=False)
+    other = name + ('_IRC_F' if direction == 'R' else '_IRC_R')
+    for finished in (other, other + '_prod'):
+        qc.db.write(Atoms('H2O'), name=finished, data={'status': 'normal'})
+        Path(finished + '.log').write_text('done\n')
+    reaction = NS(instance_name=name, qc=qc)
+    parent = NS(reac_ts_done=[1])
+    runner = ReactionGenerator(parent, qc.par, qc, 'input.json')
+    submit = Mock()
+    stale = Mock(return_value=0)
+    monkeypatch.setattr(IRC, 'do_irc_calculations', submit)
+    monkeypatch.setattr(IRC, 'irc2stationary_pt', stale)
+    runner._advance_irc(0, reaction, 50.)
+    assert parent.reac_ts_done == [1]
+    clock[0] = 61.
+    runner._advance_irc(0, reaction, 50.)
+    submit.assert_not_called()
+    stale.assert_not_called()
+    assert parent.reac_ts_done == [-999]

@@ -1340,7 +1340,7 @@ class QuantumChemistry:
         # Count before launching: most backends write their row from inside
         # the job, and a fast one can finish before the submission returns.
         rows_before = sum(1 for _ in self.db.select(name=job))
-        irc_product = self.par.get('bimol') and job.endswith(('_IRC_F', '_IRC_R'))
+        irc_product = job.endswith(('_IRC_F', '_IRC_R'))
         if irc_product:
             product_rows_before = self.db.count(name=job + '_prod')
         process = subprocess.Popen(command, shell=False, stdout=subprocess.PIPE, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1697,8 +1697,8 @@ class QuantumChemistry:
         return None
 
     def check_qc(self, job, *, ts_step=False):
-        """A missing submitted TS step returns 'missing' after its queue and file checks."""
-        if self.par.get('bimol') and self.queuing in ('slurm', 'pbs'):
+        """Distinguish a lost TS or IRC step from an error with a usable geometry."""
+        if self.queuing in ('slurm', 'pbs'):
             path_job = job.removesuffix('_prod')
             if (path_job.endswith(('_IRC_F', '_IRC_R'))
                     and job not in getattr(self, '_rows_at_submit', {})):
@@ -1714,11 +1714,12 @@ class QuantumChemistry:
 
         # The IRC and its product optimization run in one queue submission.
         # A visible path alone does not mean the optimized geometry has arrived.
-        waiting_for_product = (status == 'normal' and self.par.get('bimol')
-                               and job.endswith(('_IRC_F', '_IRC_R'))
-                               and QuantumChemistry._check_qc(self, job + '_prod') == 0)
-        if waiting_for_product:
-            status = 0
+        irc = job.endswith(('_IRC_F', '_IRC_R'))
+        if irc and status == 'normal':
+            # Keep the existing recovery of a geometry saved on an optimization
+            # error. Only a missing result needs more time to arrive.
+            if QuantumChemistry._check_qc(self, job + '_prod') == 0:
+                status = 0
 
         # Each submission gets one deadline. None marks a completed or expired
         # wait, so later checks cannot start another minute for the same job.
@@ -1736,9 +1737,13 @@ class QuantumChemistry:
         if status != 0:
             return status
 
-        bimol_worker = waiting_for_product or (self.par.get('bimol')
+        bimol_worker = (self.par.get('bimol')
                         and job.startswith(('bimol/', 'product_spin/')))
-        missing_status = 'error' if bimol_worker else ('missing' if ts_step else 0)
+        if ts_step or (irc and not self.par.get('bimol')):
+            # An ordinary QC error can still include a recoverable geometry.
+            missing_status = 'missing'
+        else:
+            missing_status = 'error' if irc or bimol_worker else 0
         deadline = self._completion_deadlines.get(key)
         if deadline is None and key in self._completion_deadlines:
             return missing_status
@@ -1747,7 +1752,7 @@ class QuantumChemistry:
             return 'running'
         # Before starting or expiring the wait for a required result,
         # confirm that the scheduler could list its jobs and this ID was absent.
-        if (bimol_worker or ts_step) and not self.submitted_job_has_ended(job):
+        if (irc or bimol_worker or ts_step) and not self.submitted_job_has_ended(job):
             self._completion_deadlines.pop(key, None)
             return 'running'
         if deadline is None:

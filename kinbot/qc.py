@@ -1360,6 +1360,14 @@ class QuantumChemistry:
             logger.error(msg)
             sys.exit()
         self.job_ids[job] = pid
+        # Product and frequency calculations call submit_qc on every poll.
+        # A lost job must not look like a request to start a fresh calculation.
+        if not hasattr(self, '_single_job_ids'):
+            self._single_job_ids = {}
+        if singlejob:
+            self._single_job_ids[job] = pid
+        else:
+            self._single_job_ids.pop(job, None)
         if not hasattr(self, '_rows_at_submit'):
             self._rows_at_submit = {}
         self._rows_at_submit[job] = rows_before
@@ -1739,11 +1747,13 @@ class QuantumChemistry:
 
         bimol_worker = (self.par.get('bimol')
                         and job.startswith(('bimol/', 'product_spin/')))
+        single = getattr(self, '_single_job_ids', {}).get(job) == self.job_ids[job]
+        required = irc or bimol_worker or single
         if ts_step or (irc and not self.par.get('bimol')):
             # An ordinary QC error can still include a recoverable geometry.
             missing_status = 'missing'
         else:
-            missing_status = 'error' if irc or bimol_worker else 0
+            missing_status = 'error' if required else 0
         deadline = self._completion_deadlines.get(key)
         if deadline is None and key in self._completion_deadlines:
             return missing_status
@@ -1752,7 +1762,7 @@ class QuantumChemistry:
             return 'running'
         # Before starting or expiring the wait for a required result,
         # confirm that the scheduler could list its jobs and this ID was absent.
-        if (irc or bimol_worker or ts_step) and not self.submitted_job_has_ended(job):
+        if (required or ts_step) and not self.submitted_job_has_ended(job):
             self._completion_deadlines.pop(key, None)
             return 'running'
         if deadline is None:

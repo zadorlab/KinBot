@@ -200,3 +200,49 @@ class TestVRCJobs(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@pytest.mark.parametrize('queue', ['pbs', 'slurm'])
+@pytest.mark.parametrize('name', ['ethene_product', 'ethene_well', 'ethene_well_high',
+                                  'ethene_well_freq_recovery_3', 'conf/ethene_0001'])
+def test_polling_a_lost_optimization_does_not_resubmit_it(tmp_path, monkeypatch, queue, name):
+    """Like the product loop, call submit_qc again to check for unfinished work."""
+    from ase import Atoms
+
+    monkeypatch.chdir(tmp_path)
+    Path('conf').mkdir()
+    Path('input.json').write_text(json.dumps(dict(
+        barrier_threshold=100., queuing=queue, queue_job_limit=0)))
+    qc = QuantumChemistry(Parameters('input.json').par).for_level('l1')
+    now = [0.]
+    submitted = []
+    def scheduler(command, **kwargs):
+        process = Mock()
+        output = b'JOBID NAME\n'
+        if command[0] in ('qsub', 'sbatch'):
+            submitted.append(command)
+            output = b'23.server\n' if queue == 'pbs' else b'Submitted batch job 23\n'
+        process.communicate.return_value = (output, b'')
+        return process
+
+    listing = Mock(return_value='')
+    monkeypatch.setattr('kinbot.qc.subprocess.Popen', scheduler)
+    monkeypatch.setattr('kinbot.qc.subprocess.check_output', listing)
+    monkeypatch.setattr('kinbot.qc.time.monotonic', lambda: now[0])
+    assert qc.submit_qc(name, 1) == 1
+    listing.side_effect = OSError
+    assert qc.check_qc(name) == 'running'
+    now[0] = 90.
+    listing.side_effect = None
+    assert qc.submit_qc(name, 1) == 0
+    now[0] = 149.
+    assert qc.check_qc(name) == 'running'
+    now[0] = 151.
+    assert qc.submit_qc(name, 1) == 0
+    assert qc.check_qc(name) == 'error'
+    assert len(submitted) == 1
+    assert qc.db.count(name=name) == 0
+    # Allow a late result. No artificial failure row is written.
+    qc.db.write(Atoms('C2H4'), name=name, data={'status': 'normal'})
+    Path(name + '.log').write_text('done\n')
+    assert qc.check_qc(name) == 'normal'

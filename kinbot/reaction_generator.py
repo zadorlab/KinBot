@@ -559,7 +559,11 @@ class ReactionGenerator:
                                         self.species.reac_ts_done[index] = -999
                                     elif status == 'normal':
                                         err, energy = self.qc.get_qc_energy(obj.instance_name)
-                                        if err == 0:
+                                        if err < 0:
+                                            logger.warning('%s: scan step %d has no energy.',
+                                                           obj.instance_name, self.species.reac_step[index])
+                                            self.species.reac_ts_done[index] = -999
+                                        elif err == 0:
                                             self.species.reac_scan_energy[index].append(energy)
                                             logger.debug(f'Scan energy for {obj.instance_name} in step {self.species.reac_step[index]}:')
                                             logger.debug(f'{self.species.reac_scan_energy[index][-1]} Hartree.')

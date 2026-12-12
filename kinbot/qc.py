@@ -1436,31 +1436,14 @@ class QuantumChemistry:
                     else:
                         return -1, geom
 
-        # open the database
-        rows = self.db.select(name=job)
-
-        found_entry = 0
-        # take the last entry
-        for row in rows:
-            if found_entry:
-                prev_geom = geom  # saves the previous 
-            mol = row.toatoms()
-            geom = mol.positions
-            atoms = mol.symbols
-            found_entry = 1
-
-        if found_entry and previous == 0:
-            if reorder:
-                return status, geom, atoms
-            else:
-                return status, geom
-        elif found_entry and previous == 1:
-            return status, prev_geom
-        else:
-            if reorder:
-                return -1, geom, atoms
-            else:
-                return -1, geom
+        # A failed IRC can supply its last geometry. A row from a previous
+        # submission cannot stand in for an interrupted attempt.
+        rows = list(self.db.select(name=job))
+        before = getattr(self, '_rows_at_submit', {}).get(job, 0)
+        if len(rows) <= previous or (allow_error and len(rows) <= before):
+            return (-1, geom, atoms) if reorder else (-1, geom)
+        mol = rows[-1 - previous].toatoms()
+        return (status, mol.positions, mol.symbols) if reorder else (status, mol.positions)
 
     def _completed_properties(self, job, wait):
         """Return status (0 complete, 1 pending, -1 failed) and the latest row's data."""
@@ -1494,8 +1477,8 @@ class QuantumChemistry:
         if status:
             return status, 0.
         energy = data.get('energy')
-        if energy is None:
-            logger.warning('No energy found in the database for %s.', job)
+        if energy is None or not np.isfinite(energy):
+            logger.warning('No finite energy found in the database for %s.', job)
             return -1, 0.
         return 0, energy * constants.EVtoHARTREE
 

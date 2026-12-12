@@ -69,11 +69,14 @@ def carry_out_reaction(rxn, step, command, bimol=0):
             step = 12
         geom = rxn.species.geom
 
-    elif step == rxn.max_step and rxn.scan:
-        err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom,
-                                       allow_error=1, previous=1)
     else:
-        err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom, allow_error=1)
+        previous = int(step == rxn.max_step and rxn.scan)
+        err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom,
+                                   allow_error=1, previous=previous)
+        if err:
+            logger.warning('%s: missing geometry for TS search step %d.',
+                           rxn.instance_name, step)
+            return -1
 
     step, fix, change, release = rxn.get_constraints(step, geom)
     logger.debug(f'status of constraints step {step} fix {fix} chage {change} release {release}')

@@ -299,3 +299,16 @@ def test_optimizer_tracks_job_names_with_custom_label_and_padding(
         assert calls.call_args.args[0] == opt.log_name(level)
     qc.qc_conf(point, point.geom, 7)
     assert calls.call_args.args[0] == opt.log_name(0, conf=7)
+
+
+def test_early_scan_failure_has_no_previous_geometry(tmp_path, monkeypatch):
+    from ase import Atoms
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold":100, "queuing":"local"}')
+    qc = QuantumChemistry(Parameters('input.json').par)
+    job = 'oxirane_r12_cycloaddition_1_2_3'
+    qc.db.write(Atoms('C2H4O'), name=job, data={'status': 'normal'})
+    Path(job + '.log').write_text('done\n')
+    assert qc.get_qc_geom(job, 7, previous=1)[0] == -1
+    qc.db.write(Atoms('C2H4O'), name=job, data={'status': 'normal'})
+    assert qc.get_qc_geom(job, 7, previous=1)[0] == 0

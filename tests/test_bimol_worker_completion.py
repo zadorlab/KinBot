@@ -151,7 +151,8 @@ def test_stopped_unimolecular_ts_step_ends_the_search(tmp_path, monkeypatch, que
     assert reac_family.carry_out_reaction(reaction, 1, '') == -1
 
 
-def test_failed_bond_scan_does_not_read_an_earlier_energy(tmp_path, monkeypatch):
+@pytest.mark.parametrize('incomplete', [False, True])
+def test_failed_bond_scan_does_not_read_an_earlier_energy(tmp_path, monkeypatch, incomplete):
     from kinbot.reaction_generator import ReactionGenerator
     from kinbot.reactions.reac_r12_cycloaddition import R12Cycloaddition
     from kinbot.stationary_pt import StationaryPoint
@@ -169,7 +170,11 @@ def test_failed_bond_scan_does_not_read_an_earlier_energy(tmp_path, monkeypatch)
     parent.reac_ts_done = [0]
     parent.reac_step = [1]
     parent.reac_scan_energy = [[-152.]]
-    qc.get_qc_energy = Mock(side_effect=AssertionError('Missing scan step has no energy'))
+    if incomplete:
+        qc.db.write(Atoms(parent.atom, positions=parent.geom), name=name, data={'status': 'normal'})
+        Path(name + '.log').write_text('done\n')
+    else:
+        qc.get_qc_energy = Mock(side_effect=AssertionError('Missing scan step has no energy'))
     def advance_clock(_):
         clock[0] += 61.
         assert clock[0] <= 122., 'The failed scan is still being polled'
@@ -177,7 +182,8 @@ def test_failed_bond_scan_does_not_read_an_earlier_energy(tmp_path, monkeypatch)
     ReactionGenerator(parent, par, qc, 'input.json').generate()
     assert parent.reac_ts_done == [-999]
     assert parent.reac_scan_energy == [[-152.]]
-    qc.get_qc_energy.assert_not_called()
+    if not incomplete:
+        qc.get_qc_energy.assert_not_called()
 
 
 def test_unsubmitted_search_can_still_start(tmp_path, monkeypatch):

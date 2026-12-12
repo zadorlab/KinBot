@@ -145,7 +145,7 @@ def thermochemistry_evidence(species):
         'electronic_energy_hartree': species.energy,
         'zpe_hartree': species.zpe,
         'sigma_ext': getattr(species, 'sigma_ext', None),
-        'sigma_ext_source': 'KinBot graph symmetry rules',
+        'sigma_ext_source': getattr(species, 'sigma_ext_source', 'KinBot graph symmetry rules'),
         'legacy_nopt': getattr(species, 'nopt', None),
         'zpe_semantics': 'harmonic ZPE of the selected calculation; not rotor corrected',
         'raw_harmonic_frequencies_cm-1': [float(f) for f in getattr(species, 'freq', [])],

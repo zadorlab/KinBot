@@ -10,7 +10,7 @@ import numpy as np
 import networkx as nx
 
 from kinbot import constants
-from kinbot.molecular_symmetry import (chemical_graph, _physical_role_graphs,
+from kinbot.molecular_symmetry import (chemical_graph, _physical_role_graphs, proper_fit_errors,
                                       _preserves_resonance, OPTICAL_RMSD_TOLERANCE)
 from kinbot.stereo_identity import optical_scope, canonical_identity, configured_geometry_allowed
 
@@ -77,17 +77,8 @@ def unresolved_optical_default(result):
     return result
 
 
-def _fit_errors(left, right):
-    left = left - left.mean(axis=0)
-    right = right - right.mean(axis=0)
-    u, _, vt = np.linalg.svd(left.T @ right)
-    correction = np.eye(3)
-    correction[-1, -1] = np.linalg.det(u @ vt)
-    return np.linalg.norm(left @ u @ correction @ vt - right, axis=1)
-
-
 def _fit(left, right):
-    errors = _fit_errors(left, right)
+    errors = proper_fit_errors(left, right)
     return float(np.sqrt(np.mean(errors**2))), float(max(errors, default=0.))
 
 
@@ -225,7 +216,7 @@ class _Parts:
                     continue
                 maximum, local_error = 0., 0.
                 for block in self.blocks:
-                    errors = _fit_errors(left[list(block)], right[[mapping[i] for i in block]])
+                    errors = proper_fit_errors(left[list(block)], right[[mapping[i] for i in block]])
                     maximum = max(maximum, float(max(errors)))
                     local_error = max(local_error, float(np.sqrt(np.mean(errors**2))))
                     for local in self.neighborhoods[block]:

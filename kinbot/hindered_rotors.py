@@ -5,7 +5,7 @@ import logging
 import numpy as np
 import matplotlib.pyplot as plt
 from kinbot import constants
-from kinbot import geometry
+from kinbot import geometry, symmetry
 from kinbot import zmatrix
 from kinbot.frequencies import skip_rotor
 from kinbot.stationary_pt import StationaryPoint
@@ -35,11 +35,13 @@ def use_harmonic_model(species, par, reason):
                                       par.get('imagfreq_threshold', 50.))
     species.kinbot_freqs = list(modes)
     species.reduced_freqs = list(modes)
-    reference = copy.deepcopy((getattr(species, 'rotor_projection', None) or {}).get('reference'))
+    previous = getattr(species, 'rotor_projection', None) or {}
     species.rotor_projection = dict(method='harmonic_fallback', internal_rank=0,
-        reference=reference,
+        reference=copy.deepcopy(previous.get('reference')),
         reason=reason, rotors=[dict(rotor_index=i, projected=False, reason=reason)
                              for i in range(len(species.dihed))])
+    if species.wellorts and previous.get('internal_rank'):
+        symmetry.calculate_symmetry(species)
 
 
 def recover_hir_model(species, qc, par, *, allow_qc=False, wait=0):
@@ -178,6 +180,9 @@ def recover_hir_model(species, qc, par, *, allow_qc=False, wait=0):
     for attr in ('kinbot_freqs', 'reduced_freqs'):
         setattr(species, attr, frequencies.thermochemical_frequencies(
             getattr(species, attr), species.wellorts, par.get('imagfreq_threshold', 50.)))
+    if species.wellorts and not allow_qc:
+        # Export can reproject a saved scan without revisiting Optimize.
+        symmetry.calculate_symmetry(species)
     summary = hir.demoted_rotor_summary()
     if summary:
         logger.warning('%s', summary)

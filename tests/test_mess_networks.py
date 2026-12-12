@@ -1,13 +1,15 @@
 """Network selection tests; simple blocks test grouping, not molecular physics."""
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
-from kinbot.mess_mirrors import complete_mirror_channels
+from kinbot.mess_mirrors import complete_mirror_channels, population_keys
 from kinbot.mess_networks import connected_models, write_network_inputs
+from kinbot.species_routing import routing_name
+from kinbot.stationary_pt import StationaryPoint
 
 
 def population(name, own, mirror, kind='Well'):
@@ -62,6 +64,31 @@ def test_achiral_well_still_produces_both_configured_product_mirrors():
     assert len(models) == 1
     assert models[0]['wells'] == ['a']
     assert len(models[0]['products']) == len(models[0]['barriers']) == 2
+
+
+def test_distinct_encounter_wells_with_equal_chemid_keep_their_own_routes():
+    # CH2 + HO2 and HCO + H2O share the same connectivity number.
+    def encounter(symbols, third, fifth):
+        xyz = [[0, 0, 0], [.76, .76, 0], third, [5, 0, 0], fifth, [4.75, .94, 0]]
+        point = StationaryPoint('complex', 0, 2, atom=list(symbols), geom=np.array(xyz))
+        point.characterize()
+        return point
+
+    first = encounter('CHHOOH', [-.76, .76, 0], [6.34, 0, 0])
+    second = encounter('CHOOHH', [-.92, .8, 0], [5.94, .2, 0])
+    assert routing_name(first) == routing_name(second)
+    a, b = population_keys([first]), population_keys([second])
+    text = network(population('r', *a), population('s', *b),
+                   population('p', 'R', 'S', 'Bimolecular'),
+                   route('tr', 'r', 'p', (*a, 'R', 'S')),
+                   route('ts', 's', 'p', (*b, 'R', 'S')))
+    completed = complete_mirror_channels(text)
+    assert complete_mirror_channels(completed) == completed
+    models = connected_models(completed)
+    assert [m['wells'] for m in models] == [['r'], ['s']]
+    for model, key in zip(models, [a, b]):
+        assert len(model['barriers']) == len(model['products']) == 2
+        assert key[0] in model['contents']
 
 
 def test_separate_requested_wells_sharing_products_become_separate_calculations():
@@ -158,7 +185,6 @@ def test_actual_pes_assembly_preserves_disconnected_selected_wells(tmp_path, mon
     from kinbot import pes
     from kinbot.parameters import Parameters
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
     Path('input.json').write_text(json.dumps(dict(barrier_threshold=100., smiles='O',
         high_level=0, me=0, epsilon=100., sigma=3., rotor_scan=0)))
     par = Parameters('input.json', show_warnings=False).par
@@ -181,7 +207,6 @@ def test_pes_passes_all_active_groups_and_uq_samples_to_runner(tmp_path, monkeyp
     from kinbot.mess import MESS
     from kinbot.parameters import Parameters
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
     Path('input.json').write_text(json.dumps(dict(barrier_threshold=100., smiles='O',
         high_level=0, me=0, epsilon=100., sigma=3., rotor_scan=0,
         multi_conf_tst=mc, conformer_search=1)))

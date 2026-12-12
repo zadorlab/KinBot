@@ -1,7 +1,7 @@
 from kinbot.species_routing import (routing_key, routing_name, same_species,
                                    matches_name,
                                    register_optimized_product, prepare_initial_product)
-import os, sys
+import os
 import shutil
 import time
 import logging
@@ -52,7 +52,8 @@ class ReactionGenerator:
         """A recovered IRC structure can identify fragments without a usable binding energy."""
         product = reaction.irc_prod
         err, energy = self.qc.get_qc_energy(product.name)
-        if err:
+        zpe_err, zpe = self.qc.get_qc_zpe(product.name)
+        if err or zpe_err:
             logger.warning('%s: no completed product energy. Keeping the separated '
                            'products without a vdW well.', product.name)
             reaction.do_vdW = False
@@ -62,8 +63,7 @@ class ReactionGenerator:
             logger.warning('%s: no completed product geometry for the vdW well.', product.name)
             reaction.do_vdW = False
             return
-        product.energy, product.geom = energy, geom
-        _, product.zpe = self.qc.get_qc_zpe(product.name)
+        product.energy, product.geom, product.zpe = energy, geom, zpe
         _, product.freq = self.qc.get_qc_freq(product.name, product.natom)
         reaction.vdW_depth = (separated_energy - (energy + product.zpe)) * constants.AUtoKCAL
         reaction.do_vdW = reaction.vdW_depth > self.par['vdW_detection']
@@ -652,8 +652,8 @@ class ReactionGenerator:
                                 self._advance_bimol_ts_selection(index, obj)
                                 continue
                             # check the barrier height:
-                            ts_energy = self.qc.get_qc_energy(obj.instance_name)[1]
-                            ts_zpe = self.qc.get_qc_zpe(obj.instance_name)[1]
+                            ts_status, ts_energy = self.qc.get_qc_energy(obj.instance_name)
+                            ts_zpe_status, ts_zpe = self.qc.get_qc_zpe(obj.instance_name)
                             if self.species.reac_type[index] in constants.mp2_list \
                                     and self.qc.qc != 'fc':
                                 ending = 'well_mp2'
@@ -661,13 +661,18 @@ class ReactionGenerator:
                             else:
                                 ending = 'well'
                                 thresh = self.par['barrier_threshold']
-                            sp_energy = self.qc.get_qc_energy('{}_{}'.format(routing_name(self.species), ending))[1]
-                            sp_zpe = self.qc.get_qc_zpe('{}_{}'.format(routing_name(self.species), ending))[1]
-                            try:
-                                barrier = (ts_energy + ts_zpe - sp_energy - sp_zpe) * constants.AUtoKCAL
-                            except TypeError:
-                                logger.error(f'Faulty calculations, check or delete files for {obj.instance_name}.')
-                                sys.exit(-1)
+                            well = f'{routing_name(self.species)}_{ending}'
+                            sp_status, sp_energy = self.qc.get_qc_energy(well)
+                            sp_zpe_status, sp_zpe = self.qc.get_qc_zpe(well)
+                            results = (ts_status, ts_zpe_status, sp_status, sp_zpe_status)
+                            if -1 in results:
+                                logger.warning('%s: cannot compute the L1 barrier relative to %s. '
+                                               'Skipping this reaction.', obj.instance_name, well)
+                                self.species.reac_ts_done[index] = -999
+                                continue
+                            if 1 in results:
+                                continue
+                            barrier = (ts_energy + ts_zpe - sp_energy - sp_zpe) * constants.AUtoKCAL
                             if barrier > thresh:
                                 logger.info('\tRxn barrier too high ({0:.2f} kcal/mol) at L1 for {1}'
                                              .format(barrier, obj.instance_name))

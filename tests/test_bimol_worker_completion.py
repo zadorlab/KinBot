@@ -368,3 +368,47 @@ def test_irc_already_submitted_can_finish_if_restart_file_write_fails(
         qc.db.write(Atoms('C2H6O'), name=label, data={'status': 'normal'})
         Path(label + '.log').write_text('done\n')
     assert qc.check_qc(job) == 'normal'
+
+
+@pytest.mark.parametrize('field,invalid', [('energy', 'broken'), ('zpe', 'broken'),
+                                            ('energy', None), ('zpe', float('nan'))])
+def test_bad_l1_barrier_does_not_stop_an_independent_irc(
+        tmp_path, monkeypatch, field, invalid):
+    from ase.build import molecule
+    from kinbot import constants
+    from kinbot.reaction_generator import ReactionGenerator
+    from kinbot.stationary_pt import StationaryPoint
+    from kinbot.species_routing import routing_name
+
+    qc, _ = stopped_worker(tmp_path, monkeypatch, 'other', bimolecular=False)
+    Path('input.json').write_text('{"barrier_threshold": 100}')
+    par = Parameters('input.json').par
+    atoms = molecule('CH3CH2OH')
+    parent = StationaryPoint.from_ase_atoms(atoms, charge=0, mult=1)
+    parent.characterize()
+    name = routing_name(parent)
+    parent.reac_type = ['intra_H_migration', 'H2OElim']
+    parent.reac_obj = [NS(instance_name=name + '_' + family) for family in parent.reac_type]
+    parent.reac_inst = [[0, 1, 2], [0, 1, 2, 8]]
+    parent.reac_ts_done = [1, 1]
+    parent.reac_step = [5, 5]
+    for suffix in ('well', 'well_mp2'):
+        label = name + '_' + suffix
+        qc.db.write(atoms, name=label, data=dict(status='normal', energy=-4200., zpe=.07))
+        Path(label + '.log').write_text('done\n')
+    for i, rxn in enumerate(parent.reac_obj):
+        data = dict(status='normal', energy=-4199., zpe=.07)
+        if i == 0:
+            data[field] = invalid
+        qc.db.write(atoms, name=rxn.instance_name, data=data)
+        Path(rxn.instance_name + '.log').write_text('done\n')
+    def reached_irc(index, rxn, barrier):
+        assert index == 1
+        assert barrier == pytest.approx(constants.EVtoHARTREE * constants.AUtoKCAL)
+        rxn.products = []
+        parent.reac_ts_done[index] = -1
+    driver = ReactionGenerator(parent, par, qc, 'input.json')
+    monkeypatch.setattr(driver, '_advance_irc', reached_irc)
+    monkeypatch.setattr('kinbot.reaction_generator.time.sleep', lambda _: None)
+    driver.generate()
+    assert parent.reac_ts_done == [-999, -1]

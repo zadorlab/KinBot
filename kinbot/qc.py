@@ -1478,22 +1478,29 @@ class QuantumChemistry:
             return -1, []
         return 0, freq
 
-    def get_qc_energy(self, job, wait=0):
-        """Return the electronic energy in hartree for the completed calculation."""
+    def _energy_property(self, job, wait, field):
+        from kinbot.conformer_records import ConformerDataError, finite_energy
+
         status, data = self._completed_properties(job, wait)
         if status:
             return status, 0.
-        energy = data.get('energy')
-        if energy is None or not np.isfinite(energy):
-            logger.warning('No finite energy found in the database for %s.', job)
+        value = data.get(field)
+        if field == 'zpe' and value is None:
+            return 0, 0.  # Energy-only calculations have no zero-point correction.
+        try:
+            return 0, finite_energy(value, job, field)
+        except ConformerDataError as exc:
+            logger.warning('%s', exc)
             return -1, 0.
-        return 0, energy * constants.EVtoHARTREE
+
+    def get_qc_energy(self, job, wait=0):
+        """Return the electronic energy in hartree for the completed calculation."""
+        status, energy = self._energy_property(job, wait, 'energy')
+        return status, energy * constants.EVtoHARTREE
 
     def get_qc_zpe(self, job, wait=1):
         """Read the zero point energy, retaining zero for energy-only calculations."""
-        status, data = self._completed_properties(job, wait)
-        zpe = data.get('zpe')
-        return status, 0. if zpe is None else zpe
+        return self._energy_property(job, wait, 'zpe')
 
     def hessian_is_massweighted(self, job=None):
         """Native QChem Hessians are weighted; ASE/Sella Hessians are not."""

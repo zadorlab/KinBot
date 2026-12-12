@@ -48,6 +48,28 @@ class ReactionGenerator:
         self.qc = qc
 
 
+    def _check_unimolecular_complex(self, reaction, separated_energy):
+        """A recovered IRC structure can identify fragments without a usable binding energy."""
+        product = reaction.irc_prod
+        err, energy = self.qc.get_qc_energy(product.name)
+        if err:
+            logger.warning('%s: no completed product energy. Keeping the separated '
+                           'products without a vdW well.', product.name)
+            reaction.do_vdW = False
+            return
+        err, geom = self.qc.get_qc_geom(product.name, product.natom)
+        if err:
+            logger.warning('%s: no completed product geometry for the vdW well.', product.name)
+            reaction.do_vdW = False
+            return
+        product.energy, product.geom = energy, geom
+        _, product.zpe = self.qc.get_qc_zpe(product.name)
+        _, product.freq = self.qc.get_qc_freq(product.name, product.natom)
+        reaction.vdW_depth = (separated_energy - (energy + product.zpe)) * constants.AUtoKCAL
+        reaction.do_vdW = reaction.vdW_depth > self.par['vdW_detection']
+        logger.info('%s: vdW well depth %.2f kcal/mol. Well retained: %s.',
+                    product.name, reaction.vdW_depth, reaction.do_vdW)
+
     def _record_bimol_status(self, reaction, **updates):
         """Save calculation progress only for promoted bimolecular candidates."""
         if self.par['bimol'] and hasattr(reaction, 'search_parent'):
@@ -900,23 +922,12 @@ class ReactionGenerator:
                                 logger.info('\tChecking vdW well for {}.'.format(obj.instance_name))
                                 obj.irc_prod.characterize()
                                 if not self.par['bimol']:
-                                    e, obj.irc_prod.energy = self.qc.get_qc_energy(f'{obj.irc_prod.name}')  # e is the error code: should be 0 (success) at this point.
-                                    e, obj.irc_prod.zpe = self.qc.get_qc_zpe(f'{obj.irc_prod.name}')
-                                    e, obj.irc_prod.geom = self.qc.get_qc_geom(obj.irc_prod.name, obj.irc_prod.natom)
-                                    e, obj.irc_prod.freq = self.qc.get_qc_freq(obj.irc_prod.name, obj.irc_prod.natom)
+                                    self._check_unimolecular_complex(obj, prods_energy)
                                 self._debug_fragment_freqs(f"{obj.instance_name}:irc_prod_after_get_qc_freq", obj.irc_prod)
                                 for this_frag in obj.irc_fragments:
                                     self._debug_fragment_freqs(f"{obj.instance_name}:frag_after_get_qc_freq", this_frag)
                                     e, this_frag.freq = self.qc.get_qc_freq(f'{this_frag.name}_well', this_frag.natom)
                                     logger.debug(f'{this_frag.freq}')
-                                if not self.par['bimol']:
-                                    fragments_energies = sum([(this_frag.energy + this_frag.zpe) for this_frag in obj.irc_fragments ])
-                                    obj.vdW_depth = (fragments_energies - (obj.irc_prod.energy + obj.irc_prod.zpe)) * constants.AUtoKCAL
-                                    if obj.vdW_depth > self.par['vdW_detection']:
-                                        logger.info(f'\tvdW well detected for {obj.irc_prod.name}. Depth: {np.round(obj.vdW_depth, 2)} kcal/mol.')
-                                        obj.do_vdW = True
-                                    else:
-                                        logger.info(f'\t{obj.irc_prod.name} was not succesfully identified as a vdW well. Well depth is {np.round(obj.vdW_depth, 2)} kcal/mol.')
 
                             if self.par['bimol']:
                                 reactant = obj.irc_reactant

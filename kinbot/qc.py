@@ -1376,8 +1376,13 @@ class QuantumChemistry:
             # One queued worker writes both rows. A restarted controller must
             # distinguish its new product from the previous IRC's minimum.
             from kinbot.bimol import _json
-            _json(Path(job + '.submission.json'), dict(job_id=pid,
-                  path_rows=rows_before, product_rows=product_rows_before))
+            try:
+                _json(Path(job + '.submission.json'), dict(job_id=pid,
+                      path_rows=rows_before, product_rows=product_rows_before))
+            except OSError as exc:
+                # Submission already succeeded. This process still knows both row counts.
+                logger.warning('%s: could not save IRC restart information for job %s. '
+                               'Check the files before restarting KinBot. %s', job, pid, exc)
 
         now = datetime.now()
         logger.debug(f'SUBMITTED {job} on {now.ctime()}')
@@ -1428,6 +1433,8 @@ class QuantumChemistry:
                         return 1, geom
             else:
                 break
+        if check == 'missing':
+            return (-1, geom, atoms) if reorder else (-1, geom)
         if check != 'normal':
             if not allow_error:
                 if wait != 2:
@@ -1619,18 +1626,34 @@ class QuantumChemistry:
                        'skipping it.')
         return None
 
+    def _restore_irc_submission(self, path_job):
+        """Match both IRC records to one submission before reusing either geometry."""
+        saved = Path(path_job + '.submission.json')
+        try:
+            record = json.loads(saved.read_text())
+            pid = record['job_id']
+            counts = (record['path_rows'], record['product_rows'])
+            if not isinstance(pid, str) or not pid.strip() or any(
+                    type(count) is not int or count < 0 for count in counts):
+                raise ValueError('invalid job ID or row counts')
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning('Cannot identify the current IRC from %s (%s). '
+                           'Skipping this reaction to avoid reusing a previous product.', saved, exc)
+            return False
+        self.job_ids[path_job] = pid
+        self._rows_at_submit[path_job], self._rows_at_submit[path_job + '_prod'] = counts
+        return True
+
     def check_qc(self, job, *, ts_step=False):
         """Distinguish a lost TS or IRC step from an error with a usable geometry."""
         if self.queuing in ('slurm', 'pbs'):
             path_job = job.removesuffix('_prod')
             if (path_job.endswith(('_IRC_F', '_IRC_R'))
                     and job not in getattr(self, '_rows_at_submit', {})):
-                saved = Path(path_job + '.submission.json')
-                if saved.is_file():
-                    record = json.loads(saved.read_text())
-                    self.job_ids[path_job] = record['job_id']
-                    self._rows_at_submit[path_job] = record['path_rows']
-                    self._rows_at_submit[path_job + '_prod'] = record['product_rows']
+                if not self._restore_irc_submission(path_job):
+                    return 'error' if self.par.get('bimol') else 'missing'
         status = QuantumChemistry._check_qc(self, job)
         if self.queuing not in ('slurm', 'pbs') or job not in self.job_ids:
             return status
@@ -1638,11 +1661,10 @@ class QuantumChemistry:
         # The IRC and its product optimization run in one queue submission.
         # A visible path alone does not mean the optimized geometry has arrived.
         irc = job.endswith(('_IRC_F', '_IRC_R'))
-        if irc and status == 'normal':
-            # Keep the existing recovery of a geometry saved on an optimization
-            # error. Only a missing result needs more time to arrive.
-            if QuantumChemistry._check_qc(self, job + '_prod') == 0:
-                status = 0
+        waiting_for_product = (irc and status == 'normal'
+                               and QuantumChemistry._check_qc(self, job + '_prod') == 0)
+        if waiting_for_product:
+            status = 0
 
         # Each submission gets one deadline. None marks a completed or expired
         # wait, so later checks cannot start another minute for the same job.
@@ -1664,7 +1686,15 @@ class QuantumChemistry:
                         and job.startswith(('bimol/', 'product_spin/')))
         single = getattr(self, '_single_job_ids', {}).get(job) == self.job_ids[job]
         required = irc or bimol_worker or single
-        if ts_step or (irc and not self.par.get('bimol')):
+        if waiting_for_product and not self.par.get('bimol'):
+            # A worker may write the product geometry and then die before the
+            # log stamp. After the wait, allow the ordinary IRC geometry check
+            # only for a new row. The product energy still needs its own stamp.
+            product = job + '_prod'
+            before = getattr(self, '_rows_at_submit', {}).get(product)
+            missing_status = ('normal' if before is not None and
+                              self.db.count(name=product) > before else 'missing')
+        elif ts_step or (irc and not self.par.get('bimol')):
             # An ordinary QC error can still include a recoverable geometry.
             missing_status = 'missing'
         else:
@@ -1687,8 +1717,12 @@ class QuantumChemistry:
             return 'running'
 
         self._completion_deadlines[key] = None
-        logger.warning(f'{job}: complete result is still unavailable '
-                       '60 s after the job left the queue.')
+        if missing_status == 'normal':
+            logger.warning('%s: product log unfinished after 60 s. Checking the '
+                           'product geometry saved by this IRC.', job)
+        else:
+            logger.warning(f'{job}: complete result is still unavailable '
+                           '60 s after the job left the queue.')
         if bimol_worker:
             logger.warning(f'{job}: bimolecular calculation failed. Incomplete '
                            'files were kept; this run will not submit the job again.')

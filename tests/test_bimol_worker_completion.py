@@ -268,3 +268,103 @@ def test_missing_irc_does_not_restart_both_directions(tmp_path, monkeypatch, que
     submit.assert_not_called()
     stale.assert_not_called()
     assert parent.reac_ts_done == [-999]
+
+
+@pytest.mark.parametrize('queue', ['slurm', 'pbs'])
+@pytest.mark.parametrize('product_status', ['normal', 'error'])
+def test_recover_current_irc_geometry_if_product_log_is_unfinished(
+        tmp_path, monkeypatch, queue, product_status):
+    """A worker can save the IRC product just before it stops writing the log."""
+    from ase.build import molecule
+    from kinbot.reaction_generator import ReactionGenerator
+    from kinbot.stationary_pt import StationaryPoint
+
+    name = 'ethanol_H2OElim_1_2_3_9'
+    job = name + '_IRC_F'
+    product = job + '_prod'
+    qc, clock = stopped_worker(tmp_path, monkeypatch, job, queue, bimolecular=False)
+    ethanol = molecule('CH3CH2OH')
+    products = ethanol.copy()
+    products.positions[[0, 1, 6, 7, 4, 5]] = molecule('C2H4').positions
+    products.positions[[2, 3, 8]] = molecule('H2O').positions + [3.15, 0, 0]
+    parent = StationaryPoint.from_ase_atoms(ethanol, charge=0, mult=1)
+    parent.characterize()
+    parent.reac_ts_done = [1]
+    rxn = NS(qc=qc, species=parent, instance_name=name)
+    for label in (name + '_IRC_R', name + '_IRC_R_prod', job):
+        qc.db.write(ethanol, name=label, data={'status': 'normal'})
+        Path(label + '.log').write_text('done\n')
+    qc.db.write(ethanol, name=product, data={'status': 'normal'})
+    qc._rows_at_submit = {job: 0, product: 1}
+    qc.db.write(products, name=product, data={'status': product_status})
+    Path(product + '.log').write_text('unfinished\n')
+    driver = ReactionGenerator(parent, qc.par, qc, 'input.json')
+    driver._advance_irc(0, rxn, 50.)
+    assert parent.reac_ts_done == [1]
+    clock[0] = 61.
+    driver._advance_irc(0, rxn, 50.)
+    assert parent.reac_ts_done == [2]
+    assert rxn.irc_prod.geom == pytest.approx(products.positions)
+    # Recover only the structure. This is not a completed energy calculation.
+    assert qc.get_qc_energy(product)[0] == -1
+    driver._check_unimolecular_complex(rxn, -153.)
+    assert not rxn.do_vdW
+    assert rxn.irc_prod.geom == pytest.approx(products.positions)
+    assert parent.reac_ts_done == [2]
+
+
+def test_completed_irc_keeps_its_product_well(tmp_path, monkeypatch):
+    from kinbot import constants
+    from kinbot.reaction_generator import ReactionGenerator
+
+    job = 'ethanol_H2OElim_1_2_3_9_IRC_F_prod'
+    qc, _ = stopped_worker(tmp_path, monkeypatch, job, bimolecular=False)
+    qc.par['vdW_detection'] = 0.5
+    qc.db.write(Atoms('C2H6O'), name=job, data=dict(status='normal',
+                energy=-154.12 / constants.EVtoHARTREE, zpe=.11, frequencies=[100.] * 21))
+    Path(job + '.log').write_text('done\n')
+    rxn = NS(irc_prod=NS(name=job, natom=9))
+    ReactionGenerator(NS(), qc.par, qc, 'input.json')._check_unimolecular_complex(rxn, -154.)
+    assert rxn.do_vdW
+    assert rxn.vdW_depth == pytest.approx(.01 * constants.AUtoKCAL)
+    assert len(rxn.irc_prod.freq) == 21
+
+
+@pytest.mark.parametrize('contents', ['{', '{}', 'null',
+    '{"job_id":"123","path_rows":1,"product_rows":"0"}',
+    '{"job_id":"123","path_rows":0,"product_rows":-1}'])
+def test_damaged_irc_restart_does_not_abort_other_reactions(tmp_path, monkeypatch, contents):
+    job = 'ethanol_H2OElim_1_2_3_9_IRC_F'
+    qc, _ = stopped_worker(tmp_path, monkeypatch, job, bimolecular=False)
+    qc.job_ids = {}
+    qc._rows_at_submit = {}
+    Path(job + '.submission.json').write_text(contents)
+    for label in (job, job + '_prod', 'other_well'):
+        qc.db.write(Atoms('OH'), name=label, data={'status': 'normal'})
+        Path(label + '.log').write_text('done\n')
+    assert qc.check_qc(job) == 'missing'
+    assert qc.get_qc_geom(job + '_prod', 2, allow_error=1)[0] == -1
+    assert qc.check_qc('other_well') == 'normal'
+    assert not qc.job_ids and not qc._rows_at_submit
+
+
+def test_irc_already_submitted_can_finish_if_restart_file_write_fails(
+        tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold": 50, "queuing": "slurm", "queue_job_limit": 0}')
+    qc = QuantumChemistry(Parameters('input.json').par).for_level('l1')
+    job = 'ethanol_H2OElim_1_2_3_9_IRC_F'
+    def process(cmd, **kwargs):
+        result = Mock()
+        output = b'Submitted batch job 123\n' if cmd[0] == 'sbatch' else b'JOBID NAME\n'
+        result.communicate.return_value = (output, b'')
+        return result
+    monkeypatch.setattr('kinbot.qc.subprocess.Popen', process)
+    monkeypatch.setattr(bimol, '_json', Mock(side_effect=PermissionError))
+    assert qc.submit_qc(job, 1, singlejob=0) == 1
+    assert 'could not save IRC restart information' in caplog.text
+    assert qc.job_ids[job] == '123'
+    for label in (job, job + '_prod'):
+        qc.db.write(Atoms('C2H6O'), name=label, data={'status': 'normal'})
+        Path(label + '.log').write_text('done\n')
+    assert qc.check_qc(job) == 'normal'

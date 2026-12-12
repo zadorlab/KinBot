@@ -408,11 +408,8 @@ def postprocess(par, jobs, task, names, mass):
     stereopaths = {}
     network_warnings = []
 
-    # list of the parents for each calculation
-    # the key is the name of the calculation
-    # the value is the parent directory,
-    # i.e. the well kinbot started from to find
-    # this calculation
+    # Complexes and fragment pairs belong to a reaction. For ordinary wells
+    # get_energy supplies the directory of the selected conformer below.
     parent = {}
 
     wells = []
@@ -485,14 +482,11 @@ def postprocess(par, jobs, task, names, mass):
                     barrier *= constants.AUtoKCAL
                 if reactant not in wells:
                     wells.append(reactant)
-                    parent[reactant] = reactant
                     do_vdW.append(False)
                 
                 if len(products) == 1:
                     product = products[0]
                     if product not in wells:
-                        if product not in parent:
-                            parent[product] = reactant
                         wells.append(product)
                         do_vdW.append(False)
                 else:
@@ -525,8 +519,10 @@ def postprocess(par, jobs, task, names, mass):
     well_energies = {}
     well_l3energies = {}
     for index, well in enumerate(wells):
-        energy, zpe, (status, l3energy) = get_energy(jobs, well, do_vdW[index], par['high_level'],
-                            conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par, with_l3=True, batch_jobs=batch_jobs)
+        energy, zpe, (status, l3energy) = get_energy(
+            jobs, well, do_vdW[index], par['high_level'], conf=par['conformer_search'],
+            rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'),
+            par=par, with_l3=True, batch_jobs=batch_jobs, well_sources=parent)
         well_energies[well] = ((energy + zpe) - (base_energy + base_zpe)) * constants.AUtoKCAL
         if not status:
             l3done = 0  # not all L3 calculations are done
@@ -1173,14 +1169,15 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
             if well not in wells:
                 continue
             name = well_short[well] + ' ! ' + well
-            # if 'IRC' not in well:
-            with open(parent[well] + '/' + well + '_' + mess_iter + '.mess', 'r') as f:
-                s.append(f.read().format(name=name, zeroenergy=round(energy, 2)))
+            path = Path(parent[well]) / f'{well}_{mess_iter}.mess'
+            try:
+                block = path.read_text()
+            except FileNotFoundError:
+                logger.error('Missing MESS model for the selected well at %s. '
+                             'Skipping MESS to avoid using a different conformer.', path)
+                return
+            s.append(block.format(name=name, zeroenergy=round(energy, 2)))
             s.append(divider)
-            # else:
-                # with open(parent[well] + '/' + parent[well] + '_' + mess_iter + '.mess', 'r') as f:
-                    # s.append(f.read().format(name=name, zeroenergy=round(energy, 2)))
-                # s.append(divider)
 
         # write the products and barrierless reactions
         s.append(frame + '# BIMOLECULAR PRODUCTS\n' + frame)
@@ -1648,8 +1645,9 @@ def create_pesviewer_input(par, wells, products, reactions, barrierless, vdW,
 
 
 def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
-               rotor_scan=None, optical_population=None, par=None, with_l3=False, batch_jobs=None):
-    """Read the selected energy and ZPE, optionally with its L3 electronic energy."""
+               rotor_scan=None, optical_population=None, par=None, with_l3=False, batch_jobs=None,
+               well_sources=None):
+    """Read the selected energy and ZPE and optionally record the well's MESS directory."""
     if ts:
         j = job
         wells = [job.split('_')[0]]
@@ -1731,6 +1729,11 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
             break
     if np.isinf(energy) or np.isinf(zpe):
         raise PESInputError(f'Unable to find an energy for {j}.')
+
+    if well_sources is not None and not ts:
+        # The first reaction producing a well can give a different conformer.
+        # Take its geometry, frequencies and rotors from the same run as its ZPE.
+        well_sources[job] = selected_well
 
     if with_l3:
         if not read_l3:

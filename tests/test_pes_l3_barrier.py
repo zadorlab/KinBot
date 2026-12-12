@@ -5,9 +5,12 @@ from pathlib import Path
 
 import pytest
 from ase import Atoms
+from ase.build import molecule
 from ase.db import connect
 
-from kinbot import constants, pes
+from kinbot import constants, pes, symmetry
+from kinbot.mess import MESS
+from kinbot.mess_networks import split_model
 from kinbot.parameters import Parameters
 from kinbot.run_format import ensure_current_run
 from kinbot.stationary_pt import StationaryPoint
@@ -59,6 +62,95 @@ def test_pes_first_and_second_pass_use_same_selected_zpe(tmp_path, monkeypatch, 
         line = next(row for row in Path('pesviewer.inp').read_text().splitlines()
                     if row.startswith(saddle + ' '))
         assert float(line.split()[1]) == pytest.approx(expected, abs=.005)
+
+
+def butane_wells(tmp_path, monkeypatch, high, conf, l3):
+    """The first directory finds gauche butane. The second has the lower E + ZPE."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    Path('input.json').write_text(json.dumps(dict(
+        smiles='CC(C)C', barrier_threshold=100., conformer_search=conf, high_level=high,
+        rotor_scan=0, pes=1, me=2, epsilon=100., sigma=3., L3_calc=l3,
+        single_point_qc='orca', single_point_key='SCF Energy', queuing='local')))
+    par = Parameters('input.json', show_warnings=False).par
+    iso = molecule('isobutane')
+    anti = molecule('trans-butane')
+    gauche = anti.copy()
+    # Rotate the terminal ethyl group, including its five H atoms.
+    gauche.set_dihedral(0, 1, 2, 3, 60., indices=[3, 5, 8, 9, 12, 13])
+
+    def save(atoms, directory, energy, zpe, single_point, frequency):
+        point = StationaryPoint.from_ase_atoms(atoms, charge=0, mult=1)
+        point.characterize()
+        point.name = str(point.chemid)
+        symmetry.calculate_symmetry(point)
+        point.energy, point.zpe = energy, zpe
+        point.freq = point.reduced_freqs = [frequency] + [1000.] * 35
+        directory = directory or point.name
+        ensure_current_run(directory, create=True)
+        Path(directory, 'xyz').mkdir(exist_ok=True)
+        job = point.name + ('_well_high' if high else '_well')
+        if conf and not high:
+            job = f'conf/{point.name}_low'
+        connect(f'{directory}/kinbot.db').write(atoms, name=job, data=dict(
+            status='normal', energy=energy / constants.EVtoHARTREE, zpe=zpe))
+        if l3:
+            Path(directory, 'orca').mkdir(exist_ok=True)
+            Path(directory, 'orca', point.name + '_property.txt').write_text(
+                f'SCF Energy {single_point}\n')
+        with monkeypatch.context() as context:
+            context.chdir(directory)
+            MESS(par, point).write_well(point, 0., 1., 0)
+        return point.name
+
+    # Gauche has lower electronic energy at both levels but a larger ZPE.
+    base = save(iso, None, -158.010, .120, -159.010, 333.)
+    product = save(gauche, base, -158.002, .122, -159.002, 111.)
+    second = save(anti, None, -158.001, .1199, -159.000, 222.)
+    assert second == product
+    saddle = base + '_intra_R_migration_1_2_3'
+    record = dict(schema='kinbot.stereopath.v1', id='ordinary', reaction=saddle)
+    Path(base, f'summary_{base}.out').write_text(
+        '\n' * 5 + '# kinbot_stereopath ' + json.dumps(record)
+        + f'\nSUCCESS 12.0 {saddle} {product}\n')
+    Path(product, f'summary_{product}.out').write_text('\n' * 5)
+    job = saddle + '_high' if high else (f'conf/{saddle}_low' if conf else saddle)
+    connect(base + '/kinbot.db').write(iso, name=job, data=dict(
+        status='normal', energy=-157.98 / constants.EVtoHARTREE, zpe=.118))
+    if l3:
+        Path(base, 'orca', saddle + '_property.txt').write_text('SCF Energy -158.98\n')
+    Path(base, saddle + '_0000.mess').write_text(
+        '  Barrier {name}\n    RRHO\n      ZeroEnergy[kcal/mol] {zeroenergy}\n    End\n  End\n')
+    return par, base, product
+
+
+@pytest.mark.parametrize('high,conf,l3', [
+    (0, 0, 0), (0, 1, 0), (1, 1, 0), (0, 1, 1), (1, 1, 1),
+])
+def test_pes_mess_uses_the_selected_butane_conformer(tmp_path, monkeypatch, high, conf, l3):
+    par, base, product = butane_wells(tmp_path, monkeypatch, high, conf, l3)
+    monkeypatch.setattr(MESS, 'run', lambda self: None)
+
+    pes.postprocess(par, [base, product], 'all', [], 58.)
+    _, blocks, _ = split_model(Path('me/mess_0000.inp').read_text())
+    well, = [block for block in blocks if f'! {product} !' in block]
+    coords = well.split('Geometry[angstrom]')[1].splitlines()[1:15]
+    atoms = Atoms('C4H10', positions=[line.split()[1:] for line in coords])
+    assert atoms.get_dihedral(0, 1, 2, 3) == pytest.approx(180., abs=.001)
+    assert float(well.split('Frequencies[1/cm]')[1].split()[1]) == 222.
+    expected = ((.010 if l3 else .009) + .1199 - .120) * constants.AUtoKCAL
+    assert float(well.split('ZeroEnergy[kcal/mol]')[1].split()[0]) == pytest.approx(expected, abs=.005)
+
+
+def test_missing_selected_model_cannot_substitute_gauche_butane(tmp_path, monkeypatch, caplog):
+    par, base, product = butane_wells(tmp_path, monkeypatch, high=0, conf=1, l3=1)
+    monkeypatch.setattr(MESS, 'run', lambda self: pytest.fail('Wrong well in MESS'))
+    missing = Path(product, product + '_0000.mess')
+    missing.unlink()
+    pes.postprocess(par, [base, product], 'all', [], 58.)
+    assert str(missing) in caplog.text
+    assert not Path('me/mess_0000.inp').exists()
+    assert product in Path('pesviewer.inp').read_text()
 
 
 @pytest.mark.parametrize('code,filename,line', [

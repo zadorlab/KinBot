@@ -145,6 +145,53 @@ molecule. This affected reaction filtering and path selection; retained MESS
 PST energies were calculated separately. Summaries and PES also use the
 corresponding reactant and product energies when L3 results are available.
 
+## PES conformer selection and L3 single points
+
+Different reactions can yield different conformers of the same molecule.
+PES still selects the saved structure with the lowest electronic energy plus
+zero-point energy (ZPE) at L2, or at L1 when L2 is off. The combined MESS
+input now takes that well's geometry, frequencies, rotor scans and any
+multi-conformer model from the same directory. Previously, it could use
+the first conformer found with the energy of a different conformer. If the
+selected well's `.mess` file is missing, PES logs its path and skips MESS.
+The PESViewer input remains available.
+
+With `L3_calc: 1`, PES looks for the single point in the selected directory
+first. When several geometries exist, a result in the main PES directory
+must contain matching coordinates. For missing single points, PES copies
+the corresponding inputs and submission scripts from the selected
+directory. L3 does not repeat the conformer search or change which
+conformer wins.
+
+In `summary_<chemid>.out`, a saddle and its van der Waals complex now use
+the same electronic structure level. KinBot writes the summary immediately
+at L1 or L2 if a required L3 result is missing. PES separately checks the
+whole network before using L3 energies in MESS and PESViewer. After the
+single points finish, run `pes input.json no-kinbot` with the original
+input file to update those files without repeating the reaction searches.
+
+## Incomplete optimizations and reaction searches
+
+For a unimolecular reaction such as ethanol dehydration, KinBot now checks
+the L2 ethene–water complex using the reaction name and intrinsic reaction
+coordinate (IRC) direction used to submit the optimization. Previously it
+could wait indefinitely for a job named after the fragments. KinBot prepares
+the complex's L3 input only after optimization succeeds. Two complexes with
+the same fragments now have separate ORCA single-point files.
+
+KinBot checks both the IRC and the product optimization from the current
+submission. If the worker saved the new product geometry but omitted the
+final log entry, KinBot can still identify the fragments. A missing complex
+energy prevents use of that complex as a well.
+
+After Slurm or PBS confirms that a saddle search finished, KinBot allows
+60 seconds for missing results to appear. It also avoids repeatedly
+submitting a lost optimization or frequency calculation. An incomplete
+bond scan, unreadable barrier or missing vibrational data can stop the
+affected search while other reactions continue. KinBot no longer borrows
+frequencies from an older calculation. Cluster and numbered conformer
+lookups now use the same names as their submitted jobs.
+
 ## H-abstraction encounter and product handling
 
 Keep the two input fragments separated during initial assembly, including

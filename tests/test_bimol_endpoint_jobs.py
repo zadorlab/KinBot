@@ -366,3 +366,25 @@ def test_failed_complex_never_writes_l3_input(tmp_path, monkeypatch):
     opt.do_optimization()
     assert opt.shigh == -999
     assert not list(Path('molpro').iterdir())
+
+
+@pytest.mark.parametrize('field', ['frequencies', 'energy', 'zpe'])
+def test_incomplete_l2_result_rejects_only_that_complex(tmp_path, monkeypatch, field):
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold": 100, "high_level": 1, '
+                                  '"conformer_search": 1, "rotor_scan": 0, "queuing": "local"}')
+    par = Parameters('input.json').par
+    qc = QuantumChemistry(par)
+    point = StationaryPoint('rxn_IRC_F_prod', 0, 1, atom=['H', 'H'],
+                            geom=np.array([[0., 0., 0.], [3., 0., 0.]]))
+    point.characterize()
+    point.energy, point.zpe, point.freq = -1., .001, [120.]
+    job = point.name + '_high'
+    data = dict(status='normal', energy=-28., zpe=.002, frequencies=[100.])
+    del data[field]
+    qc.db.write(Atoms(point.atom, positions=point.geom), name=job, data=data)
+    Path(job + '.log').write_text('done\n')
+    opt = Optimize(point, par, qc, just_high=True)
+    opt.do_optimization()
+    assert opt.shigh == -999
+    assert point.energy == -1.

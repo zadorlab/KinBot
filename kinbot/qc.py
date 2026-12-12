@@ -1462,116 +1462,48 @@ class QuantumChemistry:
             else:
                 return -1, geom
 
+    def _completed_properties(self, job, wait):
+        """Return status (0 complete, 1 pending, -1 failed) and the latest row's data."""
+        status = self.check_qc(job)
+        while status == 'running' and wait == 1:
+            time.sleep(1)
+            status = self.check_qc(job)
+        if status != 'normal':
+            return (1 if status == 'running' else -1), {}
+        # Several steps can use one job name. Never fill a missing property
+        # with a value from another geometry earlier in the search.
+        row = next(self.db.select(name=job, sort='-id', limit=1), None)
+        if row is None:
+            logger.warning('%s finished without a database record.', job)
+            return -1, {}
+        return 0, row.data
+
     def get_qc_freq(self, job, natom, wait=0, allow_error=0):
-        '''
-        Get the frequencies from the ase database file
-        If wait is set to 1, it will wait for the job to finish.
-        '''
-
-        check = self.check_qc(job)
-        if check == 'error':
-            return -1, [0]
-        while 1:
-            check = self.check_qc(job)
-            if check == 'running':
-                if wait == 1:
-                    time.sleep(1)
-                else:
-                    return 1, []
-            else:
-                break
-
-        if check != 'normal':
-            return -1, [0]
-
-        freq = []
-
-        # open the database
-        rows = self.db.select(name=job)
-
-        # take the last entry
-        for row in rows:
-            if hasattr(row, 'data'):
-                if not row.data.get('frequencies') is None:
-                    freq = list(row.data.get('frequencies'))
-
-        if len(freq) == 0 and natom > 1:
-            return -1, freq
-
+        status, data = self._completed_properties(job, wait)
+        if status:
+            return status, [] if status == 1 else [0]
+        values = data.get('frequencies')
+        freq = list(values) if values is not None else []
+        if not freq and natom > 1:
+            return -1, []
         return 0, freq
 
     def get_qc_energy(self, job, wait=0):
-        '''
-        Read the last energy from the db for job.
-        For Gaussian currently works for DFT and HF only.
-        If wait is set to 1, it will wait for the job to finish, otherwise
-        just reads the last energy in the file.
-        Returns the error code and the energy
-        Error codes:
-        -1: error
-         0: normal and done
-         1: running
-        '''
-
-        check = self.check_qc(job)
-        if check == 'error':
+        """Return the electronic energy in hartree for the completed calculation."""
+        status, data = self._completed_properties(job, wait)
+        if status:
+            return status, 0.
+        energy = data.get('energy')
+        if energy is None:
+            logger.warning('No energy found in the database for %s.', job)
             return -1, 0.
-        while 1:
-            check = self.check_qc(job)
-            if check == 'running':
-                if wait == 1:
-                    time.sleep(1)
-                else:
-                    return 1, 0.
-            else:
-                break
-
-        # Get last entry
-        *_, last_row = self.db.select(name=job)
-        if hasattr(last_row, 'data') and 'energy' in last_row.data:
-            energy = last_row.data.get('energy')
-        else:
-            logger.warning(f'No energy found in the database for {job}. '
-                           'This will lead to erroneous energies.')
-            energy = 0
-
-        energy *= constants.EVtoHARTREE
-
-        return 0, energy
+        return 0, energy * constants.EVtoHARTREE
 
     def get_qc_zpe(self, job, wait=1):
-        '''
-        Read the zero point energy from the db for job.
-        If wait is set to 1 (default), it will wait for the job to finish.
-        '''
-
-        check = self.check_qc(job)
-        if check == 'error':
-            return -1, 0.
-        while 1:
-            check = self.check_qc(job)
-            if check == 'running':
-                if wait == 1:
-                    time.sleep(1)
-                else:
-                    return 0, 0.
-            else:
-                break
-        zpe = 0.0  # set as default
-        # open the database
-        *_, last_row = self.db.select(name=job)
-        # take the last entry
-        
-        if hasattr(last_row, 'data'):
-            zpe = last_row.data.get('zpe')
-        else:
-            zpe = 0.0
-            logger.warning('{} has no zpe in database. ZPE SET TO 0.0'.format(job))
-
-        if zpe is None:
-            zpe = 0.00
-
-        return 0, zpe
+        """Read the zero point energy, retaining zero for energy-only calculations."""
+        status, data = self._completed_properties(job, wait)
+        zpe = data.get('zpe')
+        return status, 0. if zpe is None else zpe
 
     def hessian_is_massweighted(self, job=None):
         """Native QChem Hessians are weighted; ASE/Sella Hessians are not."""

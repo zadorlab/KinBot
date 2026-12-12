@@ -35,23 +35,26 @@ def calculation_details(row):
 
 def load_calculation_record(species, qc, job):
     """Load geometry and molecular properties from one calculation record."""
+    from kinbot.conformer_records import ConformerDataError, finite_energy
     rows = list(qc.db.select(name=job))
     if not rows:
-        raise ValueError(f'No database record found for selected job {job}.')
+        raise ConformerDataError(f'No database record found for selected job {job}.')
     row = rows[-1]
     data = row.data
     missing = [key for key in ('energy', 'zpe', 'frequencies')
                if data.get(key) is None]
     if missing:
-        raise ValueError(
+        raise ConformerDataError(
             f'Selected job {job} is missing properties: {missing}.')
     from kinbot.stereo_identity import configured_geometry_allowed
     if not configured_geometry_allowed(species, row.positions):
         from kinbot.stereo_routing import StereoRoutingError
         raise StereoRoutingError(f'Selected job {job} has a different configured stereoisomer.')
+    energy = finite_energy(data['energy'], job)
+    zpe = finite_energy(data['zpe'], job, 'zpe')
     species.geom = np.asarray(row.positions, dtype=float)
-    species.energy = float(data['energy']) * constants.EVtoHARTREE
-    species.zpe = float(data['zpe'])
+    species.energy = energy * constants.EVtoHARTREE
+    species.zpe = zpe
     species.freq = [float(value) for value in data['frequencies']]
     species.kinbot_freqs = list(species.freq)
     species.reduced_freqs = list(species.freq)

@@ -690,6 +690,8 @@ class Optimize:
         # creating a species for the L2
         job = self.log_name(1, conf=conf) if job is None else job
         err, new_geom = self.qc.get_qc_geom(job, self.species.natom, wait=self.wait)
+        if err:
+            raise ConformerDataError(f'{job} has no completed geometry.')
         dummy = StationaryPoint('dummy',
                                 self.species.charge,
                                 self.species.mult,
@@ -761,6 +763,8 @@ class Optimize:
 
         # checking if L2 frequencies are okay
         err, freq = self.qc.get_qc_freq(job, self.species.natom)
+        if err or (len(freq) == 0 and self.species.natom > 1):
+            raise ConformerDataError(f'{job} has no completed frequencies.')
         if self.species.natom == 1:
             freq_ok = 1
         elif len(freq) == 1 and freq[0] == 0:

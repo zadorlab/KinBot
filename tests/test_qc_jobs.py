@@ -246,3 +246,27 @@ def test_polling_a_lost_optimization_does_not_resubmit_it(tmp_path, monkeypatch,
     qc.db.write(Atoms('C2H4'), name=name, data={'status': 'normal'})
     Path(name + '.log').write_text('done\n')
     assert qc.check_qc(name) == 'normal'
+
+
+@pytest.mark.parametrize('prop', ['energy', 'zpe'])
+def test_job_disappears_while_waiting_for_energy(tmp_path, monkeypatch, prop):
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold": 100}')
+    qc = QuantumChemistry(Parameters('input.json').par).for_level('l1')
+    qc.check_qc = Mock(side_effect=['running', 'error'])
+    monkeypatch.setattr('kinbot.qc.time.sleep', lambda _: None)
+    reader = getattr(qc, 'get_qc_' + prop)
+    assert reader('lost_well', wait=1) == (-1, 0.)
+
+
+def test_incomplete_last_row_cannot_reuse_older_saddle_frequencies(tmp_path, monkeypatch):
+    from ase import Atoms
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold": 100, "queuing": "local"}')
+    qc = QuantumChemistry(Parameters('input.json').par)
+    job = 'hcn_intra_H_migration_1_2_3'
+    qc.db.write(Atoms('HCN'), name=job, data=dict(
+        status='normal', energy=-1., frequencies=[-300., 120., 360.]))
+    qc.db.write(Atoms('HCN'), name=job, data=dict(status='normal', energy=-2.))
+    Path(job + '.log').write_text('done\n')
+    assert qc.get_qc_freq(job, 3) == (-1, [])

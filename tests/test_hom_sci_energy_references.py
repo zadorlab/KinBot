@@ -110,3 +110,25 @@ def test_lowestpath_uses_fragment_energy_for_scission(output_directory, monkeypa
     assert captured['barrierless'][0][:3] == [reactant, name, products]
     assert captured['barrierless'][0][3] == pytest.approx(expected, abs=.01)
     assert [saddle[1] for saddle in captured['saddles']] == [isomerization]
+
+
+@pytest.mark.parametrize('complete', [False, True])
+def test_summary_uses_one_level_for_the_saddle_and_vdw_complex(output_directory, complete):
+    parent, reactions = complex_output.TestComplexMESS().reactions()
+    parent.reac_inst = [[0], [1]]
+    parent.reac_name = [r.instance_name for r in reactions]
+    parent.l3energy = parent.energy - .4
+    for r in reactions:
+        r.ts.l3energy = r.ts.energy - .39
+        r.irc_prod.l3energy = r.irc_prod.energy - .41
+        for product in r.products:
+            product.l3energy = product.energy - .2
+    if not complete:
+        del reactions[-1].irc_prod.l3energy
+    postprocess.create_summary_file(parent, SimpleNamespace(qc='fc'), output_directory)
+    text = Path(f'summary_{routing_key(parent)}.out').read_text()
+    rows = [line.split() for line in text.splitlines() if line.startswith('SUCCESS')]
+    assert len(rows) == 2
+    shift = .01 * constants.AUtoKCAL if complete else 0.
+    assert float(rows[0][1]) == pytest.approx(35. + shift, abs=.005)
+    assert float(rows[0][-2]) == pytest.approx(-1. - shift, abs=.005)

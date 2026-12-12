@@ -520,7 +520,7 @@ class ReactionGenerator:
                                         self._log_bimol_ts_failure(obj)
                                     else:
                                         logger.info(f'\tReaction search failed for {obj.instance_name}: '
-                                                    'Invalid geometry.')
+                                                    'No usable structure.')
 
                         elif obj.scan == 1:  # do a bond scan
 
@@ -551,12 +551,13 @@ class ReactionGenerator:
                                                      .format(obj.instance_name))
                                 # Middle points of the scan
                                 if (self.species.reac_step[index] < self.par['scan_step'] and obj.family_name):
-                                    status = self.qc.check_qc(obj.instance_name)
-                                    if status == 'error':
+                                    backend = self.qc.for_job(obj.instance_name)
+                                    status = backend.check_qc(obj.instance_name, ts_step=True)
+                                    if status in ('error', 'missing'):
                                         logger.info('\tRxn search using scan failed for {} in step {}'
                                                      .format(obj.instance_name, self.species.reac_step[index]))
                                         self.species.reac_ts_done[index] = -999
-                                    else:
+                                    elif status == 'normal':
                                         err, energy = self.qc.get_qc_energy(obj.instance_name)
                                         if err == 0:
                                             self.species.reac_scan_energy[index].append(energy)

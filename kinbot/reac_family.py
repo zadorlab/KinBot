@@ -37,7 +37,11 @@ def carry_out_reaction(rxn, step, command, bimol=0):
             raise MissingL1Result(f'{rxn.instance_name}: completed L1 TS result is '
                                     'required by profiled_l1_reuse_only; no job was submitted.')
     if step > 0:
-        status = qc.check_qc(rxn.instance_name)
+        status = qc.check_qc(rxn.instance_name, ts_step=True)
+        if status == 'missing':
+            logger.warning('%s: TS search step %d left the queue without a result.',
+                           rxn.instance_name, step)
+            return -1
         if status != 'normal' and status != 'error':
             return step
   

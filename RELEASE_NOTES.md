@@ -156,6 +156,13 @@ and energy come from the same directory. If no complete model exists for
 a required well, PES writes the PESViewer input and skips MESS. With
 `me: 0`, missing MESS files do not affect energy selection.
 
+For separated products, PES selects the complete fragment pair with
+the lowest sum of electronic energies and ZPE. If a reaction requires
+phase-space theory, that directory must also supply the PST model.
+Each route keeps its originating well and spin multiplicity. Previously,
+an isolated lower-energy fragment in another directory could change the
+dissociation threshold without changing the geometry or frequencies.
+
 With `L3_calc: 1`, PES looks for the single point in the selected directory
 first. When several geometries exist, a result in the main PES directory
 must contain matching coordinates. For missing single points, PES copies

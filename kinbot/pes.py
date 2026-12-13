@@ -10,6 +10,7 @@ a full PES instead of only the reactions of one well
 import sys
 import logging
 import os
+import re
 import stat
 import shutil
 import datetime
@@ -18,6 +19,7 @@ import subprocess
 import json
 import itertools
 from pathlib import Path
+from dataclasses import dataclass
 from typing import Any
 import networkx as nx
 import numpy as np
@@ -529,13 +531,14 @@ def postprocess(par, jobs, task, names, mass):
             well_l3energies[well] = ((l3energy + zpe) - (base_l3energy + base_zpe)) * constants.AUtoKCAL
     prod_energies = {}
     prod_l3energies = {}
+    pst_products = {'_'.join(sorted(r[2])) for r in reactions
+                    if is_barrierless(r[1]) or (len(r) == 6 and not par.get('me_skip_vdW'))}
     for prods in bimol_products:
         energy = 0. - (base_energy + base_zpe)
         l3energy = 0. - (base_l3energy + base_zpe)
         difference = 0.
-        for pr in prods.split('_'):
-            pr_energy, pr_zpe, (status, l3e) = get_energy(jobs, pr, 0, par['high_level'],
-                                           conf=par['conformer_search'], rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'), par=par, with_l3=True, batch_jobs=batch_jobs)
+        fragments = _fragment_energies(jobs, prods, par, parent, prods in pst_products, batch_jobs)
+        for pr_energy, pr_zpe, (status, l3e) in fragments:
             energy += pr_energy + pr_zpe
             if not status:
                 l3done = 0  # not all L3 calculations are done
@@ -1050,7 +1053,7 @@ def create_short_names(wells, products, reactions, barrierless, vdW):
     n = 1
     for rxn in barrierless:
         nobar_name = 'nobar_' + str(n)
-        key = f'{rxn[0]}_{rxn[2][0]}_{rxn[2][1]}'
+        key = rxn[0] + '_' + '_'.join(sorted(rxn[2]))
         nobar_short[key] = nobar_name
         n = n + 1
     
@@ -1059,7 +1062,7 @@ def create_short_names(wells, products, reactions, barrierless, vdW):
             short_name = 'w_' + str(len(well_short) + 1)
             well_short[f"{vdw[1]}{vdw[5].split('vdW')[1]}"] = short_name
         nobar_name = 'nobar_' + str(n)
-        key = f"{vdw[1]}{vdw[5].split('vdW')[1]}_{vdw[2][0]}_{vdw[2][1]}"
+        key = vdw[1] + vdw[5].split('vdW')[1] + '_' + '_'.join(sorted(vdw[2]))
         nobar_short[key] = nobar_name
         n = n + 1
         
@@ -1067,28 +1070,41 @@ def create_short_names(wells, products, reactions, barrierless, vdW):
     return well_short, pr_short, fr_short, ts_short, nobar_short
 
 
-def _missing_mess_file(directory, name, count, kind):
+def _missing_mess_file(directory, name, count, kind, need_pst=False):
     """Return the first missing or incomplete sample of a worker's model."""
     for index in range(count):
-        path = Path(directory) / f'{name}_{index:04d}.mess'
+        filename = mess_filename(name, index) if kind == 'Bimolecular' else f'{name}_{index:04d}.mess'
+        path = Path(directory) / filename
         try:
             text = path.read_text()
         except (OSError, UnicodeError):
             return path
-        header = _HEADER.search(text)
-        if not header or header[1] != kind:
+        headers = list(_HEADER.finditer(text))
+        if not headers or headers[0][1] != kind:
             return path
-        if kind == 'Well' and ('{zeroenergy}' not in text
-                               or not text.rstrip().splitlines()[-1].strip().startswith('End')):
+        if kind in ('Well', 'Barrier') and ('{zeroenergy}' not in text
+                or not text.rstrip().splitlines()[-1].strip().startswith('End')):
             return path
+        if kind == 'Bimolecular' and len(name.split('_')) == 2:
+            pair = text[:headers[1].start()] if len(headers) > 1 else text
+            if '{ground_energy}' not in pair or any(
+                    f'{{fr_name_{fr}}}' not in pair for fr in name.split('_')):
+                return path
+            if need_pst:
+                if len(headers) != 2 or headers[1][1] != 'Barrier':
+                    return path
+                pst = text[headers[1].start():]
+                if any(key not in pst for key in ('{blessname}', '{wellname}', '{prodname}',
+                                                  'Core PhaseSpaceTheory', '{ground_energy}', 'End ! RRHO')):
+                    return path
     return None
 
 
-def _mess_source(energies, name, count):
+def _mess_source(energies, name, count, kind, need_pst=False):
     """Prefer the lowest E + ZPE for which the worker wrote every MESS sample."""
     ordered = sorted(energies, key=energies.get)
     for directory in ordered:
-        missing = _missing_mess_file(directory, name, count, 'Well')
+        missing = _missing_mess_file(directory, name, count, kind, need_pst)
         if missing is None:
             if directory != ordered[0]:
                 delta = (energies[directory] - energies[ordered[0]]) * constants.AUtoKCAL
@@ -1096,22 +1112,44 @@ def _mess_source(energies, name, count):
                                'above the lowest saved energy including ZPE.', name, directory, delta)
             return directory
         logger.debug('Missing or incomplete MESS model at %s.', missing)
-    # PESViewer can still use the lowest energy. Check for missing files only
-    # for species retained by the requested path filter before running MESS.
-    return ordered[0]
+    return None
+
+
+def _pst_routes(barrierless, complexes, min_vdW):
+    """Keep one PST exit per originating well and separated pair."""
+    routes = {}
+    for reaction in itertools.chain(barrierless, complexes):
+        reactant, name, fragments = reaction[:3]
+        product = '_'.join(sorted(fragments))
+        if len(reaction) == 6:
+            label = name + reaction[5].split('vdW')[1]
+            well = min_vdW[label]
+            family = 'vdW'
+        else:
+            label = well = reactant
+            family = 'h2_elim_barrierless' if 'h2_elim_barrierless' in name else 'hom_sci'
+        routes.setdefault(product, {}).setdefault(well, (label, family, reactant))
+    return routes
+
+
+def _pst_for_reactant(block, family, reactant):
+    # A different worker can supply the preferred fragment conformers. The
+    # loose TS still has the spin multiplicity of the dissociating molecule
+    # (last digit of its connectivity ID), for every MC-TST combination.
+    if is_species_name(reactant):
+        mult = connectivity_name(reactant)[-1]
+        block = re.sub(r'(ElectronicLevels\[1/cm\]\s+1\s+0\.\s+)\d+',
+                       lambda match: match[1] + mult, block)
+    return mark_pst_route(block, family)
 
 
 def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                       well_energies, prod_energies, parent, mass, l3done, warnings=()):
-    """When calculating a full pes, the files from the separate wells
-    are read and concatenated into one file
-    Two things per file need to be updated
-    1. the names of all the wells, bimolecular products and ts's
-    2. all the zpe corrected energies
-    If it is a multi_conf_tst calculation, then the ZeroEnergies and
-    ImaginaryFrequency values need to be also changed for each species in the Union.
-    The lowest energy species has L3 energies (if calculated), while the 
-    others are corrected with their DeltaL2 energies.
+    """Assemble the selected wells, products and reactions at one energy level.
+
+    parent[product] supplies both fragment models and any required PST
+    barrier from the worker selected for prod_energies[product]. MC-TST
+    conformers retain their energy differences from the selected structure.
     """
 
     min_vdW = find_min_vdW(vdW, well_energies)
@@ -1133,10 +1171,20 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
             reactions.append(vdW_well_reac)
     # An interrupted worker can leave sample 0000 but no later samples.
     # Check the entire requested set before writing any solver inputs.
+    routes = _pst_routes(barrierless, exported_vdW, min_vdW)
     required = [(parent[well], well, 'Well') for well in wells]
     required.extend((rxn[0], rxn[1], 'Barrier') for rxn in reactions if rxn[0] != rxn[2][0])
+    product_sources = {}
+    for prod in products:
+        source = parent[prod]
+        if source is None:
+            logger.error('No worker has both fragment energies and a complete MESS '
+                         'model for %s. Skipping MESS.', prod)
+            return
+        product_sources[prod] = parent[source] if 'IRC' in source else source
+        required.append((product_sources[prod], prod, 'Bimolecular'))
     for directory, name, kind in required:
-        missing = _missing_mess_file(directory, name, par['uq_n'], kind)
+        missing = _missing_mess_file(directory, name, par['uq_n'], kind, name in routes)
         if missing is not None:
             logger.error('Missing or incomplete MESS model at %s. Skipping MESS.', missing)
             return
@@ -1218,82 +1266,21 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
         # write the products and barrierless reactions
         s.append(frame + '# BIMOLECULAR PRODUCTS\n' + frame)
         for prod in products:
-            linked_bless_wells = []
-            name = pr_short[prod] + ' ! ' + prod
             energy = prod_energies[prod] + uq.calc_factor('energy', uq_iter)
             prod_energies_current[prod] = energy
-            fr_names = {}
-            for fr in prod.split('_'):
-                key = f'fr_name_{fr}'
-                value = fr_short[fr] + ' ! ' + fr
-                fr_names[key] = value
-            # check if is obtained by barrieless reaction
-            bless = 0
-            for bl in barrierless:
-                bl_prod = f'{bl[2][0]}_{bl[2][1]}'
-                if prod == bl_prod:
-                    if bl[0] in linked_bless_wells:
-                        continue
-                    linked_bless_wells.append(bl[0])
-                    with open(bl[0] + '/' + mess_filename(prod, uq_iter)) as f:
-                        family = 'h2_elim_barrierless' if 'h2_elim_barrierless' in bl[1] else 'hom_sci'
-                        block = mark_pst_route(f.read(), family)
-                        if bless == 0:
-                            s.append(block.format(name=name,
-                                                     blessname=nobar_short[f'{bl[0]}_{bl_prod}'],
-                                                     wellname=well_short[bl[0]],
-                                                     prodname=pr_short[prod],
-                                                     ground_energy=round(energy, 2),
-                                                     **fr_names))
-                            bless = 1
-                        else:
-                            stemp = (block.format(name=name,
-                                                     blessname=nobar_short[f'{bl[0]}_{bl_prod}'],
-                                                     wellname=well_short[bl[0]],
-                                                     prodname=pr_short[prod],
-                                                     ground_energy=round(energy, 2),
-                                                     **fr_names))
-                            s.append(stemp[stemp.find('Barrier '):])
-            # check if is obtained by vdW dissociation
-            for vdw in exported_vdW:
-                bl_prod = f'{vdw[2][0]}_{vdw[2][1]}'
-                if prod == bl_prod:
-                    #Skip this vdW well is bless already added with similar well
-                    if min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"] in linked_bless_wells:
-                        continue
-                    linked_bless_wells.append(min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"])
-                    with open(vdw[0] + '/' + mess_filename(prod, uq_iter)) as f:
-                        block = mark_pst_route(f.read(), 'vdW')
-                        if bless == 0:
-                            s.append(block.format(name=name,
-                                                     blessname=nobar_short[f"{vdw[1]}{vdw[5].split('vdW')[1]}_{bl_prod}"],
-                                                     wellname=well_short[min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"]],
-                                                     prodname=pr_short[prod],
-                                                     ground_energy=round(energy, 2),
-                                                     **fr_names))
-                            bless = 1
-                        else:
-                            stemp = (block.format(name=name,
-                                                     blessname=nobar_short[f"{vdw[1]}{vdw[5].split('vdW')[1]}_{bl_prod}"],
-                                                     wellname=well_short[min_vdW[f"{vdw[1]}{vdw[5].split('vdW')[1]}"]],
-                                                     prodname=pr_short[prod],
-                                                     ground_energy=round(energy, 2),
-                                                     **fr_names))
-                            s.append(stemp[stemp.find('Barrier '):])
-            #The product is directly obtained after a reaction with a barrier
-            if not bless:
-                source = parent[parent[prod]] if 'IRC' in parent[prod] else parent[prod]
-                with open(source + '/' + mess_filename(prod, uq_iter)) as f:
-                    _, blocks, _ = split_model(f.read() + '\nEnd ! end kinetics\n')
-                # A worker artifact can contain a phase-space exit as well as
-                # the fragments. Only explicitly retained exits are written.
-                product_blocks = [block for block in blocks
-                                  if _HEADER.search(block)[1] == 'Bimolecular']
-                if len(product_blocks) != 1:
-                    raise ValueError(f'{prod}: expected one separated-product MESS model')
-                s.append(product_blocks[0].format(name=name,
-                         ground_energy=round(energy, 2), **fr_names))
-                
+            path = Path(product_sources[prod]) / mess_filename(prod, uq_iter)
+            _, blocks, _ = split_model(path.read_text() + '\nEnd ! end kinetics\n')
+            fragments = blocks[0]
+            fr_names = {f'fr_name_{fr}': fr_short[fr] + ' ! ' + fr for fr in prod.split('_')}
+            s.append(fragments.format(name=pr_short[prod] + ' ! ' + prod,
+                                      ground_energy=round(energy, 2), **fr_names))
+            # A saved pair may also contain a loose barrier. Emit it only for
+            # retained PST connections, using the same pair for all of them.
+            for well, (label, family, reactant) in routes.get(prod, {}).items():
+                pst = _pst_for_reactant(blocks[1], family, reactant)
+                s.append(pst.format(blessname=nobar_short[f'{label}_{prod}'],
+                                    wellname=well_short[well], prodname=pr_short[prod],
+                                    ground_energy=round(energy, 2)))
             s.append(divider)
 
         # write the barrier
@@ -1680,10 +1667,20 @@ def create_pesviewer_input(par, wells, products, reactions, barrierless, vdW,
         f.write(template)
 
 
-def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
-               rotor_scan=None, optical_population=None, par=None, with_l3=False, batch_jobs=None,
-               well_sources=None):
-    """Read the selected energy and ZPE and optionally record the well's MESS directory."""
+@dataclass(frozen=True)
+class _EnergyCandidate:
+    energy: float
+    zpe: float
+    row: Any
+    proton: bool
+
+    @property
+    def total(self):
+        return self.energy + self.zpe
+
+
+def _energy_candidates(wells, job, ts, high_level, mp2=0, conf=0, optical_population=None):
+    """Keep each worker's geometry and energies together until MESS selection."""
     if ts:
         j = job
         wells = [job.split('_')[0]]
@@ -1697,7 +1694,6 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
         j += '_high'
     candidates = {}
     reference_identity = None
-    read_l3 = with_l3 and par.get('L3_calc', True)
     hydrogen_charge = None
     for well in wells:
         if "IRC" in well:
@@ -1711,11 +1707,11 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
         rows = list(db.select(name=j))
         for row in reversed(list(rows)):  # only take the last one and ignore others
             try:
-                new_energy = row.data.get('energy') * constants.EVtoHARTREE
-                new_zpe = row.data.get('zpe')
-            except (UnboundLocalError, TypeError):
+                new_energy = float(row.data.get('energy')) * constants.EVtoHARTREE
+                new_zpe = float(row.data.get('zpe'))
+            except (TypeError, ValueError, OverflowError):
                 break
-            if new_zpe is None:
+            if not np.isfinite(new_energy + new_zpe):
                 break
             row_proton = False
             if not ts:
@@ -1752,31 +1748,75 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
                     raise ValueError(f'{job}: different complete stereoisomer identities '
                                      'share one calculation name across PES workers.')
                 reference_identity = identity
-            if np.isfinite(new_energy + new_zpe):
-                candidates[well] = new_energy, new_zpe, row, row_proton
+            candidates[well] = _EnergyCandidate(new_energy, new_zpe, row, row_proton)
             break
     if not candidates:
         raise PESInputError(f'Unable to find an energy for {j}.')
 
-    energies = {well: energy + zpe for well, (energy, zpe, _, _) in candidates.items()}
+    return candidates
+
+
+def _selected_energy(job, candidates, source, par, batch_jobs):
+    """Check L3 only after selecting the directory that supplied the ZPE."""
+    selected = candidates[source]
+    if not par.get('L3_calc', True):
+        result = (0, -1)
+    elif selected.proton:
+        result = (1, 0.)
+    else:
+        row = selected.row
+        ambiguous = any(list(other.row.symbols) != list(row.symbols) or
+                        proper_rmsd(other.row.positions, row.positions) > 1.e-5
+                        for well, other in candidates.items() if well != source)
+        result = get_l3energy(job, par, source, row.toatoms(), ambiguous, batch_jobs)
+    return selected.energy, selected.zpe, result
+
+
+def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
+               rotor_scan=None, optical_population=None, par=None, with_l3=False, batch_jobs=None,
+               well_sources=None):
+    """Read the selected energy and ZPE and optionally record the well's MESS directory."""
+    candidates = _energy_candidates(wells, job, ts, high_level, mp2, conf, optical_population)
+    energies = {well: item.total for well, item in candidates.items()}
     selected_well = min(energies, key=energies.get)
     if well_sources is not None and not ts:
-        if par.get('me'):
-            selected_well = _mess_source(energies, job, par['uq_n'])
+        if par and par.get('me'):
+            # Keep PESViewer available when no worker has a complete model.
+            selected_well = _mess_source(energies, job, par['uq_n'], 'Well') or selected_well
         well_sources[job] = selected_well
 
-    energy, zpe, selected, proton = candidates[selected_well]
     if with_l3:
-        if not read_l3:
-            return energy, zpe, (0, -1)
-        if proton:
-            return energy, zpe, (1, 0.)
-        ambiguous = any(list(row.symbols) != list(selected.symbols) or
-                        proper_rmsd(row.positions, selected.positions) > 1.e-5
-                        for well, (_, _, row, _) in candidates.items() if well != selected_well)
-        result = get_l3energy(job, par, selected_well, selected.toatoms(), ambiguous, batch_jobs)
-        return energy, zpe, result
-    return energy, zpe
+        return _selected_energy(job, candidates, selected_well, par, batch_jobs)
+    selected = candidates[selected_well]
+    return selected.energy, selected.zpe
+
+
+def _fragment_energies(jobs, product, par, parent, need_pst, batch_jobs):
+    """Rank complete pairs by the sum of both fragments' E + ZPE."""
+    fragments = product.split('_')
+    options = dict(conf=par['conformer_search'],
+                   optical_population=par.get('optical_population', 'specified'))
+    if not par['me'] or len(fragments) != 2:
+        return [get_energy(jobs, name, 0, par['high_level'], **options,
+                           par=par, with_l3=True, batch_jobs=batch_jobs) for name in fragments]
+
+    candidates = {name: _energy_candidates(jobs, name, 0, par['high_level'], **options)
+                  for name in dict.fromkeys(fragments)}
+    # The worker writes both fragments and the loose transition state in one
+    # file. A lower conformer found alone cannot replace part of that model.
+    totals = {job: sum(candidates[fr][job].total for fr in fragments)
+              for job in jobs if all(job in candidates[fr] for fr in fragments)}
+    source = _mess_source(totals, product, par['uq_n'], 'Bimolecular', need_pst)
+    if source is None and need_pst:
+        # A path filter may retain only a tight saddle for this product.
+        source = _mess_source(totals, product, par['uq_n'], 'Bimolecular')
+    parent[product] = source
+    results = {}
+    for name, choices in candidates.items():
+        # Without a pair model only PESViewer can use the individual minima.
+        worker = source or min(choices, key=lambda w: choices[w].total)
+        results[name] = _selected_energy(name, choices, worker, par, batch_jobs)
+    return [results[name] for name in fragments]
 
 
 def _l3_geometry_matches(lines, code, atoms, *, input_file=False):

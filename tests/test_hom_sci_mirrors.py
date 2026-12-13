@@ -103,8 +103,10 @@ def test_chiral_homolysis_in_pes(tmp_path, monkeypatch, population, copies,
         pair = '_'.join(names)
         if pair not in fragments:
             fragments.append(pair)
+            # This test calls the assembler without PES energy selection.
+            # Both workers have the same fragments, only the first has PST.
+            source[pair] = parent.name
         product_energies[pair] = 44.
-        source[pair] = parent.name
         row = [parent.name, reaction.instance_name, names]
         if route == 'complex':
             complex_name = reaction.irc_prod.name

@@ -368,6 +368,52 @@ def test_batch_reads_selected_input_from_another_directory(tmp_path, monkeypatch
         assert capture.read_text() == coords
 
 
+@pytest.mark.parametrize('code', ['gauss', 'molpro', 'orca'])
+@pytest.mark.parametrize('queue', ['pbs', 'slurm'])
+def test_two_pairs_can_request_different_l3_geometries_of_one_fragment(
+        tmp_path, monkeypatch, code, queue):
+    import os
+    import subprocess
+    from ase.db.row import AtomsRow
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    par = dict(single_point_qc=code, single_point_key='ENERGY', queuing=queue)
+    worker_atoms = {'anti': molecule('trans-butane'), 'gauche': molecule('trans-butane')}
+    worker_atoms['gauche'].set_dihedral(0, 1, 2, 3, 60., indices=[3, 5, 8, 9, 12, 13])
+    candidates = {}
+    deck = 'butane.com' if code == 'gauss' else 'butane.inp'
+    for worker, atoms in worker_atoms.items():
+        directory = Path(worker, code)
+        directory.mkdir(parents=True)
+        candidates[worker] = pes._EnergyCandidate(-158., .12, AtomsRow(atoms), False)
+        xyz = ''.join(f'{atom.symbol} {atom.x} {atom.y} {atom.z}\n' for atom in atoms)
+        (directory / deck).write_text(xyz)
+        relative = code == 'orca' or (code == 'molpro' and queue == 'pbs')
+        path = f'{code}/{deck}' if relative else deck
+        (directory / f'butane.{queue}').write_text(f'cat {path} >> "$CAPTURE"\n')
+    pending = set()
+    for worker in worker_atoms:
+        assert pes._selected_energy('butane', candidates, worker, par, pending,
+                                    fragment=True)[2] == (0, -1)
+    assert len(pending) == 2
+    assert not Path(code, deck).exists()
+    pes._write_l3_batch(Path(code), queue, pending)
+    # Run both scripts through stand-ins for the scheduler, without submitting.
+    binaries = tmp_path / 'bin'
+    binaries.mkdir()
+    for command in ('sbatch', 'qsub'):
+        stand_in = binaries / command
+        stand_in.write_text('#!/bin/sh\nexec sh "$1"\n')
+        stand_in.chmod(0o755)
+    capture = tmp_path / 'inputs'
+    batch = Path(code, f'batch_L3_{queue}.sub').resolve()
+    subprocess.run([str(batch)], cwd=binaries, check=True,
+                   env=dict(os.environ, PATH=f'{binaries}:/usr/bin:/bin', CAPTURE=str(capture)))
+    assert capture.read_text() == ''.join(Path(worker, code, deck).read_text()
+                                          for worker in worker_atoms)
+
+
 def test_gaussian_l3_waits_for_the_last_atom(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)

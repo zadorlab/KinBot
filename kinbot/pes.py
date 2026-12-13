@@ -11,6 +11,7 @@ import sys
 import logging
 import os
 import re
+import shlex
 import stat
 import shutil
 import datetime
@@ -1756,7 +1757,7 @@ def _energy_candidates(wells, job, ts, high_level, mp2=0, conf=0, optical_popula
     return candidates
 
 
-def _selected_energy(job, candidates, source, par, batch_jobs):
+def _selected_energy(job, candidates, source, par, batch_jobs, *, fragment=False):
     """Check L3 only after selecting the directory that supplied the ZPE."""
     selected = candidates[source]
     if not par.get('L3_calc', True):
@@ -1768,7 +1769,8 @@ def _selected_energy(job, candidates, source, par, batch_jobs):
         ambiguous = any(list(other.row.symbols) != list(row.symbols) or
                         proper_rmsd(other.row.positions, row.positions) > 1.e-5
                         for well, other in candidates.items() if well != source)
-        result = get_l3energy(job, par, source, row.toatoms(), ambiguous, batch_jobs)
+        result = get_l3energy(job, par, source, row.toatoms(), ambiguous, batch_jobs,
+                              keep_in_worker=fragment and ambiguous)
     return selected.energy, selected.zpe, result
 
 
@@ -1815,7 +1817,7 @@ def _fragment_energies(jobs, product, par, parent, need_pst, batch_jobs):
     for name, choices in candidates.items():
         # Without a pair model only PESViewer can use the individual minima.
         worker = source or min(choices, key=lambda w: choices[w].total)
-        results[name] = _selected_energy(name, choices, worker, par, batch_jobs)
+        results[name] = _selected_energy(name, choices, worker, par, batch_jobs, fragment=True)
     return [results[name] for name in fragments]
 
 
@@ -1883,7 +1885,8 @@ def _l3_geometry_matches(lines, code, atoms, *, input_file=False):
     return matched
 
 
-def get_l3energy(job, par, well=None, atoms=None, ambiguous=False, batch_jobs=None):
+def get_l3energy(job, par, well=None, atoms=None, ambiguous=False, batch_jobs=None, *,
+                 keep_in_worker=False):
     """Read a single point for the geometry selected by electronic energy plus ZPE."""
     key = par['single_point_key']
     code = par['single_point_qc']
@@ -1923,15 +1926,20 @@ def get_l3energy(job, par, well=None, atoms=None, ambiguous=False, batch_jobs=No
                 if not _l3_geometry_matches(deck.read_text().splitlines(), code, atoms, input_file=True):
                     continue
                 root.mkdir(exist_ok=True)
-                if directory != root:
+                # Different product pairs can select different conformers of
+                # one fragment. Copying both inputs to root would overwrite one.
+                in_worker = keep_in_worker and directory != root
+                if directory != root and not in_worker:
                     shutil.copyfile(deck, root / deck.name)
                 if not ext:
+                    if in_worker:
+                        logger.info('Use the selected fragment input at %s.', deck)
                     return 0, -1
                 script = directory / f'{job}.{ext}'
                 if script.is_file():
-                    if directory != root:
+                    if directory != root and not in_worker:
                         shutil.copyfile(script, root / script.name)
-                    batch_jobs.add(job)
+                    batch_jobs.add(f'{well}/{job}' if in_worker else job)
                 else:
                     logger.warning('Missing L3 submission script %s.', script)
                 return 0, -1
@@ -1945,12 +1953,15 @@ def _write_l3_batch(directory, queue, jobs):
     batch = directory / f'batch_L3_{queue}.sub'
     # The ORCA and PBS Molpro scripts open inputs relative to the PES directory.
     # Slurm Molpro and Gaussian scripts run alongside their inputs.
-    prefix = ''
-    lines = ['#!/bin/sh', 'cd "$(dirname "$0")" || exit 1']
-    if directory.name == 'orca' or (directory.name == 'molpro' and queue == 'pbs'):
-        lines.append('cd .. || exit 1')
-        prefix = directory.name + '/'
-    lines.extend(f'{cmd} {prefix}{job}.{ext}' for job in sorted(jobs))
+    from_parent = directory.name == 'orca' or (directory.name == 'molpro' and queue == 'pbs')
+    lines = ['#!/bin/sh', 'cd "$(dirname "$0")/.." || exit 1']
+    for job in sorted(jobs):
+        stem = Path(job)
+        folder = stem.parent if from_parent else stem.parent / directory.name
+        script = f'{stem.name}.{ext}'
+        if from_parent:
+            script = f'{directory.name}/{script}'
+        lines.append(f'(cd {shlex.quote(str(folder))} && {cmd} {shlex.quote(script)})')
     batch.write_text('\n'.join(lines) + '\n')
     batch.chmod(stat.S_IRWXU)
 

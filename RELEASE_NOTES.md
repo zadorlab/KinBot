@@ -168,7 +168,9 @@ first. When several geometries exist, a result in the main PES directory
 must contain matching coordinates. For missing single points, PES copies
 the corresponding inputs and submission scripts from the selected
 directory. L3 does not repeat the conformer search or change which
-conformer wins.
+conformer wins. When different geometries of one fragment are available,
+the batch script runs the selected fragment single points in their worker
+directories so that one pair's input cannot overwrite another's.
 
 In `summary_<chemid>.out`, a saddle and its van der Waals complex now use
 the same electronic structure level. KinBot writes the summary immediately

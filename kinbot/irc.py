@@ -173,7 +173,7 @@ class IRC:
             status[i] = self.qc.check_qc(irc_name)
         return status
 
-    def do_irc_calculations(self):
+    def do_irc_calculations(self, status=(0, 0)):
         """
         Carry out the IRC calculation.
         """
@@ -184,7 +184,11 @@ class IRC:
             err, geom = self.qc.get_qc_geom(
                 self.rxn.instance_name, self.rxn.species.natom)
         directions = ['Forward', 'Reverse']
-        for direction in directions:
+        for direction, state in zip(directions, status):
+            # A retry must leave the other direction's checkpoint and script
+            # intact, even if that calculation is still running.
+            if state != 0:
+                continue
             irc_name = '{}_IRC_{}'.format(instance_name, direction[0])
             # This boolean is false if the checkpoint file is available
             # and true if no checkpoint file is found.
@@ -274,6 +278,6 @@ class IRC:
             with open('{}.py'.format(irc_name), 'w') as f:
                 f.write(template)
 
-            self.qc.submit_qc(irc_name, min(self.rxn.species.nel, self.qc.ppn), singlejob=0)
+            self.qc.submit_qc(irc_name, min(self.rxn.species.nel, self.qc.ppn))
 
         return 0

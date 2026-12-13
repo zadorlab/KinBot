@@ -119,7 +119,7 @@ class ReactionGenerator:
                         quantity, barrier, level, reaction.instance_name)
             logger.info('\tStarting IRC calculations for %s',
                         reaction.instance_name)
-            reaction.irc.do_irc_calculations()
+            reaction.irc.do_irc_calculations(irc_status)
             return
         if 'running' in irc_status:
             return
@@ -130,7 +130,10 @@ class ReactionGenerator:
         # A previous product geometry must not rescue an interrupted IRC.
         result = 0 if failed_irc else reaction.irc.irc2stationary_pt()
         if result == 0:
-            if self.par['bimol']:
+            if failed_irc:
+                logger.warning('%s: IRC or product optimization failed '
+                               '(forward %s, reverse %s).', reaction.instance_name, *irc_status)
+            elif self.par['bimol']:
                 logger.info('\tIRC did not identify two distinct endpoints for %s',
                             reaction.instance_name)
             else:

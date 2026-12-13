@@ -72,6 +72,7 @@ class QuantumChemistry:
         self.job_ids = {}
         # rows a job had when it was last submitted; its result must add one
         self._rows_at_submit = {}
+        self._restored_ircs = set()
         self.irc_maxpoints = par['irc_maxpoints']
         self.irc_stepsize = par['irc_stepsize']
         self.irc_maxcycle = par['irc_maxcycle']
@@ -1342,6 +1343,10 @@ class QuantumChemistry:
         rows_before = sum(1 for _ in self.db.select(name=job))
         irc_product = job.endswith(('_IRC_F', '_IRC_R'))
         if irc_product:
+            # A killed path can leave a product pickle that the driver never
+            # read. Count that geometry with the old attempt before retrying.
+            if Path(job + '_prod.pkl').is_file():
+                QuantumChemistry._check_qc(self, job + '_prod')
             product_rows_before = self.db.count(name=job + '_prod')
         process = subprocess.Popen(command, shell=False, stdout=subprocess.PIPE, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         out, err = process.communicate()
@@ -1373,6 +1378,7 @@ class QuantumChemistry:
         self._rows_at_submit[job] = rows_before
         if irc_product:
             self._rows_at_submit[job + '_prod'] = product_rows_before
+            self._restored_ircs.discard(job)
             # One queued worker writes both rows. A restarted controller must
             # distinguish its new product from the previous IRC's minimum.
             from kinbot.bimol import _json
@@ -1651,6 +1657,7 @@ class QuantumChemistry:
             return False
         self.job_ids[path_job] = pid
         self._rows_at_submit[path_job], self._rows_at_submit[path_job + '_prod'] = counts
+        self._restored_ircs.add(path_job)
         return True
 
     def check_qc(self, job, *, ts_step=False):
@@ -1706,6 +1713,11 @@ class QuantumChemistry:
             missing_status = 'missing'
         else:
             missing_status = 'error' if required else 0
+        # Only a new KinBot invocation may replace an interrupted IRC.
+        # Keep both row counts until submission, so late results still win.
+        if (irc and job in getattr(self, '_restored_ircs', ())
+                and missing_status != 'normal'):
+            missing_status = 0
         deadline = self._completion_deadlines.get(key)
         if deadline is None and key in self._completion_deadlines:
             return missing_status
@@ -1727,6 +1739,10 @@ class QuantumChemistry:
         if missing_status == 'normal':
             logger.warning('%s: product log unfinished after 60 s. Checking the '
                            'product geometry saved by this IRC.', job)
+        elif irc and missing_status == 0:
+            logger.warning('%s: previous job %s ended without a complete IRC and '
+                           'product optimization. Retrying this direction on restart.',
+                           job, key[1])
         else:
             logger.warning(f'{job}: complete result is still unavailable '
                            '60 s after the job left the queue.')

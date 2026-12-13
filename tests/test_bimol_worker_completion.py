@@ -271,6 +271,79 @@ def test_missing_irc_does_not_restart_both_directions(tmp_path, monkeypatch, que
 
 
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])
+@pytest.mark.parametrize('bimol_run', [False, True])
+@pytest.mark.parametrize('path_done', [False, True])
+def test_restart_retries_only_interrupted_irc_once(
+        tmp_path, monkeypatch, queue, bimol_run, path_done):
+    from ase.build import molecule
+    from kinbot.reaction_generator import ReactionGenerator
+    from kinbot.stationary_pt import StationaryPoint
+
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text(json.dumps(dict(
+        barrier_threshold=50, queuing=queue, queue_job_limit=0, profiled_theory=1)))
+    par = Parameters('input.json').par
+    par['bimol'] = bimol_run
+    qc = QuantumChemistry(par)
+    backend = qc.for_level('l1')
+    name = 'ethanol_H2OElim_1_2_3_9'
+    job, other = name + '_IRC_F', name + '_IRC_R'
+    atoms = molecule('CH3CH2OH')
+    parent = StationaryPoint.from_ase_atoms(atoms, charge=0, mult=1)
+    parent.characterize()
+    parent.reac_ts_done = [1]
+    reaction = NS(instance_name=name, species=parent, qc=qc)
+    driver = ReactionGenerator(parent, par, qc, 'input.json')
+    for label in (name, other, other + '_prod', job + '_prod'):
+        qc.db.write(atoms, name=label, data={'status': 'normal'})
+        Path(label + '.log').write_text('done\n')
+    Path(name + '.chk').write_text('saddle')
+    Path(other + '.chk').write_text('completed checkpoint')
+    Path(other + '.py').write_text('completed script')
+    Path(job + '.submission.json').write_text(json.dumps(
+        dict(job_id='123', path_rows=0, product_rows=1)))
+    if path_done:
+        qc.db.write(atoms, name=job, data={'status': 'normal'})
+        Path(job + '.log').write_text('done\n')
+    else:
+        Path(job + '.log').write_text('unfinished\n')
+    submissions = []
+    def process(cmd, **kwargs):
+        result = Mock()
+        if cmd == 'squeue':
+            output = b'JOBID NAME\n'
+        else:
+            assert cmd[0] in ('sbatch', 'qsub')
+            submissions.append(cmd[1])
+            output = b'Submitted batch job 456\n' if queue == 'slurm' else b'456.server\n'
+        result.communicate.return_value = (output, b'')
+        return result
+    monkeypatch.setattr('kinbot.qc.subprocess.Popen', process)
+    listing = Mock(return_value='', side_effect=OSError('scheduler unreachable'))
+    monkeypatch.setattr('kinbot.qc.subprocess.check_output', listing)
+    clock = [0.]
+    monkeypatch.setattr('kinbot.qc.time.monotonic', lambda: clock[0])
+    driver._advance_irc(0, reaction, 50.)
+    clock[0] = 90.
+    listing.side_effect = None
+    driver._advance_irc(0, reaction, 50.)
+    assert not submissions
+    clock[0] += 61.
+    driver._advance_irc(0, reaction, 50.)
+    assert len(submissions) == 1 and submissions[0].startswith(job + '.')
+    assert Path(other + '.chk').read_text() == 'completed checkpoint'
+    assert Path(other + '.py').read_text() == 'completed script'
+    assert backend.job_ids[job] == '456'
+    assert backend._rows_at_submit[job] == int(path_done)
+    assert backend.get_qc_geom(job + '_prod', len(atoms), allow_error=1)[0] == -1
+    # Losing the replacement job does not create an endless submission loop.
+    assert backend.check_qc(job) == 'running'
+    clock[0] += 61.
+    assert backend.check_qc(job) == ('error' if bimol_run else 'missing')
+    assert len(submissions) == 1
+
+
+@pytest.mark.parametrize('queue', ['slurm', 'pbs'])
 @pytest.mark.parametrize('product_status', ['normal', 'error'])
 def test_recover_current_irc_geometry_if_product_log_is_unfinished(
         tmp_path, monkeypatch, queue, product_status):

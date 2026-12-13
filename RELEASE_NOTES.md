@@ -184,6 +184,11 @@ submission. If the worker saved the new product geometry but omitted the
 final log entry, KinBot can still identify the fragments. A missing complex
 energy prevents use of that complex as a well.
 
+After a restart, KinBot retries an interrupted IRC direction once if Slurm
+or PBS confirms the job has ended and its result is still missing after
+60 seconds. It leaves completed and running directions alone. An IRC that
+finished with a calculation error does not trigger this retry.
+
 After Slurm or PBS confirms that a saddle search finished, KinBot allows
 60 seconds for missing results to appear. It also avoids repeatedly
 submitting a lost optimization or frequency calculation. An incomplete

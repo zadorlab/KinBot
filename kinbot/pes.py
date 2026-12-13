@@ -1789,7 +1789,9 @@ def _l3_geometry_matches(lines, code, atoms, *, input_file=False):
                 elif code == 'orca':
                     number = atomic_numbers[fields[1].capitalize()]
                 else:
-                    number = int(float(fields[2]))
+                    # Molpro's CHARGE excludes core electrons replaced by a
+                    # pseudopotential. The ATOM label can include a site index.
+                    number = atomic_numbers[fields[1].rstrip('0123456789').capitalize()]
                 numbers.append(number)
                 positions.append([float(v) for v in fields[-3:]])
         except (KeyError, IndexError, ValueError, OverflowError):

@@ -249,6 +249,30 @@ def test_central_single_point_must_match_selected_worker(tmp_path, monkeypatch, 
     assert (root / ('hcn' + suffix)).read_bytes() == (worker / ('hcn' + suffix)).read_bytes()
 
 
+@pytest.mark.parametrize('label, distance, accepted', [
+    ('I', 3., True), ('i12', 3., True), ('N', 3., False), ('I', 4., False),
+])
+def test_molpro_uses_atom_label_for_pseudopotential(tmp_path, monkeypatch, label,
+                                                   distance, accepted):
+    from ase.units import Bohr
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pes, 'logger', logging.getLogger('KinBot'), raising=False)
+    par = dict(single_point_qc='molpro', single_point_key='ENERGY', queuing='slurm')
+    atoms = Atoms('HI', positions=[[0., 0., 0.], [3. * Bohr, 0., 0.]])
+    directory = Path('selected/molpro')
+    directory.mkdir(parents=True)
+    # ECP46 leaves seven electrons on iodine, which used to look like nitrogen.
+    (directory / 'hi.out').write_text(
+        ' ATOMIC COORDINATES\n NR ATOM CHARGE X Y Z\n\n 1 H 1.00 0 0 0\n'
+        f' 2 {label} 7.00 {distance} 0 0\n SETTING ENERGY = -12.0\n')
+    (directory / 'hi.inp').write_text(f'H 0 0 0\nI {3. * Bohr} 0 0\n')
+    (directory / 'hi.slurm').write_text('# job\n')
+    batch = set()
+    result = pes.get_l3energy('hi', par, 'selected', atoms, True, batch)
+    assert result == ((1, -12.) if accepted else (0, -1))
+    assert batch == (set() if accepted else {'hi'})
+
+
 @pytest.mark.parametrize('code', ['molpro', 'orca'])
 @pytest.mark.parametrize('queue', ['pbs', 'slurm', 'local'])
 def test_batch_reads_selected_input_from_another_directory(tmp_path, monkeypatch, code, queue):

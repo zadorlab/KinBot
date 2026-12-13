@@ -394,11 +394,13 @@ def postprocess(par, jobs, task, names, mass):
         validate_theory_restart(par, job)
     batch_jobs = set()
 
-    # base of the energy is the first well, these are L2 energies
-    base_energy, base_zpe, (l3done, base_l3energy) = get_energy(
+    # Use the same conformer for the energy reference and the first MESS well.
+    parent = {}
+    reference = get_energy(
         jobs, jobs[0], 0, par['high_level'], conf=par['conformer_search'],
         rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'),
-        par=par, with_l3=True, batch_jobs=batch_jobs)
+        par=par, with_l3=True, batch_jobs=batch_jobs, well_sources=parent)
+    base_energy, base_zpe, (l3done, base_l3energy) = reference
     # list of lists with four elements
     # 0. reactant chemid
     # 1. reaction name
@@ -407,10 +409,6 @@ def postprocess(par, jobs, task, names, mass):
     reactions = []
     stereopaths = {}
     network_warnings = []
-
-    # Complexes and fragment pairs belong to a reaction. For ordinary wells
-    # get_energy supplies the directory of the selected conformer below.
-    parent = {}
 
     wells = []
     failedwells = []
@@ -519,7 +517,7 @@ def postprocess(par, jobs, task, names, mass):
     well_energies = {}
     well_l3energies = {}
     for index, well in enumerate(wells):
-        energy, zpe, (status, l3energy) = get_energy(
+        energy, zpe, (status, l3energy) = reference if well == jobs[0] else get_energy(
             jobs, well, do_vdW[index], par['high_level'], conf=par['conformer_search'],
             rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'),
             par=par, with_l3=True, batch_jobs=batch_jobs, well_sources=parent)
@@ -628,7 +626,7 @@ def postprocess(par, jobs, task, names, mass):
     logger.info('Writing the PESViewer input (pesviewer.inp).')
     create_pesviewer_input(par,
                            wells,
-                           bimol_products,
+                           products,
                            rxns,
                            barrierless,
                            vdW,
@@ -645,7 +643,7 @@ def postprocess(par, jobs, task, names, mass):
         logger.info('Writing the MESS input.')
         create_mess_input(par,
                           deepcopy(wells),
-                          bimol_products,
+                          products,
                           deepcopy(rxns),
                           deepcopy(barrierless),
                           deepcopy(vdW),
@@ -1069,6 +1067,40 @@ def create_short_names(wells, products, reactions, barrierless, vdW):
     return well_short, pr_short, fr_short, ts_short, nobar_short
 
 
+def _missing_mess_file(directory, name, count, kind):
+    """Return the first missing or incomplete sample of a worker's model."""
+    for index in range(count):
+        path = Path(directory) / f'{name}_{index:04d}.mess'
+        try:
+            text = path.read_text()
+        except (OSError, UnicodeError):
+            return path
+        header = _HEADER.search(text)
+        if not header or header[1] != kind:
+            return path
+        if kind == 'Well' and ('{zeroenergy}' not in text
+                               or not text.rstrip().splitlines()[-1].strip().startswith('End')):
+            return path
+    return None
+
+
+def _mess_source(energies, name, count):
+    """Prefer the lowest E + ZPE for which the worker wrote every MESS sample."""
+    ordered = sorted(energies, key=energies.get)
+    for directory in ordered:
+        missing = _missing_mess_file(directory, name, count, 'Well')
+        if missing is None:
+            if directory != ordered[0]:
+                delta = (energies[directory] - energies[ordered[0]]) * constants.AUtoKCAL
+                logger.warning('%s: using the complete MESS model in %s, %.3f kcal/mol '
+                               'above the lowest saved energy including ZPE.', name, directory, delta)
+            return directory
+        logger.debug('Missing or incomplete MESS model at %s.', missing)
+    # PESViewer can still use the lowest energy. Check for missing files only
+    # for species retained by the requested path filter before running MESS.
+    return ordered[0]
+
+
 def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                       well_energies, prod_energies, parent, mass, l3done, warnings=()):
     """When calculating a full pes, the files from the separate wells
@@ -1099,6 +1131,15 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
         vdW_well_reac = [vdw[0], vdw[1], targets, vdw[3]]
         if vdW_well_reac not in reactions:
             reactions.append(vdW_well_reac)
+    # An interrupted worker can leave sample 0000 but no later samples.
+    # Check the entire requested set before writing any solver inputs.
+    required = [(parent[well], well, 'Well') for well in wells]
+    required.extend((rxn[0], rxn[1], 'Barrier') for rxn in reactions if rxn[0] != rxn[2][0])
+    for directory, name, kind in required:
+        missing = _missing_mess_file(directory, name, par['uq_n'], kind)
+        if missing is not None:
+            logger.error('Missing or incomplete MESS model at %s. Skipping MESS.', missing)
+            return
     short_names = create_short_names(wells, products, reactions, barrierless, exported_vdW)
     well_short, pr_short, fr_short, ts_short, nobar_short = short_names
 
@@ -1170,12 +1211,7 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
                 continue
             name = well_short[well] + ' ! ' + well
             path = Path(parent[well]) / f'{well}_{mess_iter}.mess'
-            try:
-                block = path.read_text()
-            except FileNotFoundError:
-                logger.error('Missing MESS model for the selected well at %s. '
-                             'Skipping MESS to avoid using a different conformer.', path)
-                return
+            block = path.read_text()
             s.append(block.format(name=name, zeroenergy=round(energy, 2)))
             s.append(divider)
 
@@ -1659,13 +1695,10 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
         j += '_mp2'
     if high_level:
         j += '_high'
-    energy = np.inf
-    zpe = np.inf
+    candidates = {}
     reference_identity = None
     read_l3 = with_l3 and par.get('L3_calc', True)
-    l3_candidates = {}
     hydrogen_charge = None
-    proton = False
     for well in wells:
         if "IRC" in well:
             well = well.split("_")[0]
@@ -1719,31 +1752,28 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
                     raise ValueError(f'{job}: different complete stereoisomer identities '
                                      'share one calculation name across PES workers.')
                 reference_identity = identity
-            if read_l3:
-                l3_candidates[well] = row
-            if hasattr(row, 'data') and new_energy + new_zpe < energy + zpe:
-                energy = new_energy
-                zpe = new_zpe
-                selected_well = well
-                proton = row_proton
+            if np.isfinite(new_energy + new_zpe):
+                candidates[well] = new_energy, new_zpe, row, row_proton
             break
-    if np.isinf(energy) or np.isinf(zpe):
+    if not candidates:
         raise PESInputError(f'Unable to find an energy for {j}.')
 
+    energies = {well: energy + zpe for well, (energy, zpe, _, _) in candidates.items()}
+    selected_well = min(energies, key=energies.get)
     if well_sources is not None and not ts:
-        # The first reaction producing a well can give a different conformer.
-        # Take its geometry, frequencies and rotors from the same run as its ZPE.
+        if par.get('me'):
+            selected_well = _mess_source(energies, job, par['uq_n'])
         well_sources[job] = selected_well
 
+    energy, zpe, selected, proton = candidates[selected_well]
     if with_l3:
         if not read_l3:
             return energy, zpe, (0, -1)
         if proton:
             return energy, zpe, (1, 0.)
-        selected = l3_candidates[selected_well]
         ambiguous = any(list(row.symbols) != list(selected.symbols) or
                         proper_rmsd(row.positions, selected.positions) > 1.e-5
-                        for well, row in l3_candidates.items() if well != selected_well)
+                        for well, (_, _, row, _) in candidates.items() if well != selected_well)
         result = get_l3energy(job, par, selected_well, selected.toatoms(), ambiguous, batch_jobs)
         return energy, zpe, result
     return energy, zpe

@@ -142,15 +142,58 @@ def test_pes_mess_uses_the_selected_butane_conformer(tmp_path, monkeypatch, high
     assert float(well.split('ZeroEnergy[kcal/mol]')[1].split()[0]) == pytest.approx(expected, abs=.005)
 
 
-def test_missing_selected_model_cannot_substitute_gauche_butane(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize('missing_sample', [0, 1])
+@pytest.mark.parametrize('l3', [0, 1])
+def test_pes_uses_complete_gauche_model_when_anti_is_incomplete(
+        tmp_path, monkeypatch, caplog, missing_sample, l3):
+    par, base, product = butane_wells(tmp_path, monkeypatch, high=0, conf=1, l3=l3)
+    par['uq_n'] = 2
+    for model in Path('.').glob('*/*_0000.mess'):
+        model.with_name(model.name.replace('_0000.mess', '_0001.mess')).write_bytes(model.read_bytes())
+    Path(product, f'{product}_{missing_sample:04d}.mess').unlink()
+    # The lower isobutane result also lacks a model. It must not shift the reference.
+    connect(product + '/kinbot.db').write(molecule('isobutane'), name=f'conf/{base}_low',
+        data=dict(status='normal', energy=-158.03 / constants.EVtoHARTREE, zpe=.120))
+    runs = []
+    monkeypatch.setattr(MESS, 'run', lambda self: runs.append(self))
+    pes.postprocess(par, [base, product], 'all', [], 58.)
+    assert len(runs) == 1
+    assert 'above the lowest saved energy' in caplog.text
+    for sample in (0, 1):
+        _, blocks, _ = split_model(Path(f'me/mess_{sample:04d}.inp').read_text())
+        well, = [block for block in blocks if f'! {product} !' in block]
+        coords = well.split('Geometry[angstrom]')[1].splitlines()[1:15]
+        atoms = Atoms('C4H10', positions=[line.split()[1:] for line in coords])
+        assert atoms.get_dihedral(0, 1, 2, 3) == pytest.approx(60., abs=.001)
+        assert float(well.split('Frequencies[1/cm]')[1].split()[1]) == 111.
+        if sample == 0:
+            initial, = [block for block in blocks if f'! {base} !' in block]
+            assert float(initial.split('ZeroEnergy[kcal/mol]')[1].split()[0]) == 0.
+            expected = .010 * constants.AUtoKCAL
+            assert float(well.split('ZeroEnergy[kcal/mol]')[1].split()[0]) == pytest.approx(expected, abs=.005)
+
+
+def test_no_complete_well_keeps_pesviewer_without_partial_mess(tmp_path, monkeypatch, caplog):
     par, base, product = butane_wells(tmp_path, monkeypatch, high=0, conf=1, l3=1)
+    par['uq_n'] = 2
+    for model in Path(base).glob('*_0000.mess'):
+        if model.name != product + '_0000.mess':
+            model.with_name(model.name.replace('_0000.mess', '_0001.mess')).write_bytes(model.read_bytes())
     monkeypatch.setattr(MESS, 'run', lambda self: pytest.fail('Wrong well in MESS'))
-    missing = Path(product, product + '_0000.mess')
-    missing.unlink()
+    missing = Path(product, product + '_0001.mess')
     pes.postprocess(par, [base, product], 'all', [], 58.)
     assert str(missing) in caplog.text
     assert not Path('me/mess_0000.inp').exists()
     assert product in Path('pesviewer.inp').read_text()
+
+
+def test_energy_only_selection_does_not_require_mess_models(tmp_path, monkeypatch):
+    par, base, product = butane_wells(tmp_path, monkeypatch, high=0, conf=1, l3=1)
+    par['me'] = 0
+    Path(product, product + '_0000.mess').unlink()
+    pes.postprocess(par, [base, product], 'all', [], 58.)
+    expected = (.010 + .1199 - .120) * constants.AUtoKCAL
+    assert f'{product} {expected:.2f}' in Path('pesviewer.inp').read_text()
 
 
 @pytest.mark.parametrize('code,filename,line', [

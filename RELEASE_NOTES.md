@@ -148,13 +148,13 @@ corresponding reactant and product energies when L3 results are available.
 ## PES conformer selection and L3 single points
 
 Different reactions can yield different conformers of the same molecule.
-PES still selects the saved structure with the lowest electronic energy plus
-zero-point energy (ZPE) at L2, or at L1 when L2 is off. The combined MESS
-input now takes that well's geometry, frequencies, rotor scans and any
-multi-conformer model from the same directory. Previously, it could use
-the first conformer found with the energy of a different conformer. If the
-selected well's `.mess` file is missing, PES logs its path and skips MESS.
-The PESViewer input remains available.
+PES ranks conformers by electronic energy plus zero-point energy (ZPE) at
+L2, or at L1 when L2 is off. When MESS is requested, PES selects the
+lowest conformer with a well model for every uncertainty sample, including
+for the initial energy reference. Its geometry, frequencies, rotor scans
+and energy come from the same directory. If no complete model exists for
+a required well, PES writes the PESViewer input and skips MESS. With
+`me: 0`, missing MESS files do not affect energy selection.
 
 With `L3_calc: 1`, PES looks for the single point in the selected directory
 first. When several geometries exist, a result in the main PES directory

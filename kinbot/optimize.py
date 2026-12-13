@@ -425,15 +425,21 @@ class Optimize:
                                     # log_name would resolve it to the parent.
                                     stati[ci] = 1
                                     continue
-                                status = self._refinement_status(self.log_name(1, conf=conindx))
-                                if status == 'error':
-                                    stati[ci] = 1
-                                    update_member(self.species, conindx, accepted=False,
-                                                  source_job=self.log_name(1, conf=conindx))
-                                    self.species.conformer_index[ci] = -999
-                                elif status == 'normal':
-                                    stati[ci] = 1
-                                    self.compare_structures(conf=conindx)
+                                job = self.log_name(1, conf=conindx)
+                                status = self._refinement_status(job)
+                                if status not in ('normal', 'error'):
+                                    continue
+                                stati[ci] = 1
+                                if status == 'normal':
+                                    try:
+                                        self.compare_structures(conf=conindx)
+                                        continue
+                                    except ConformerDataError as exc:
+                                        # The primary L2 structure passed. A missing
+                                        # property here affects only this conformer.
+                                        logger.warning('Skipping L2 conformer %s because %s', job, exc)
+                                update_member(self.species, conindx, accepted=False, source_job=job)
+                                self.species.conformer_index[ci] = -999
                             if sum(stati) == len(self.species.conformer_index):
                                 self.shigh = 1
                     else:
@@ -679,6 +685,22 @@ class Optimize:
         return(name)
 
 
+    def _saddle_mode(self, job, fallback=None):
+        """Read one complete displacement vector for each atom of the saddle."""
+        try:
+            mode = np.asarray(self.qc.read_imag_mode(job, self.species.natom), dtype=float)
+        except FileNotFoundError as exc:
+            if fallback and fallback != job:
+                logger.warning('%s has no imaginary mode file. Comparing with the '
+                               'original L1 saddle %s instead.', job, fallback)
+                return self._saddle_mode(fallback)
+            raise ConformerDataError(f'{job} has no imaginary mode file.') from exc
+        except (OSError, IndexError, ValueError) as exc:
+            raise ConformerDataError(f'{job} has an unreadable imaginary mode.') from exc
+        if mode.shape != (self.species.natom, 3) or not np.isfinite(mode).all() or not mode.any():
+            raise ConformerDataError(f'{job} has an invalid imaginary mode.')
+        return mode
+
     def compare_structures(self, conf=-1, job=None):
         """
         Function to compare L1 and L2 strctures and decide is high is successful or not.
@@ -688,7 +710,7 @@ class Optimize:
         # creating a species for the L2
         job = self.log_name(1, conf=conf) if job is None else job
         err, new_geom = self.qc.get_qc_geom(job, self.species.natom, wait=self.wait)
-        if err:
+        if err or np.shape(new_geom) != (self.species.natom, 3) or not np.isfinite(new_geom).all():
             raise ConformerDataError(f'{job} has no completed geometry.')
         dummy = StationaryPoint('dummy',
                                 self.species.charge,
@@ -714,17 +736,8 @@ class Optimize:
                 l1_file = self.log_name(0, conf=conf)
             else:
                 l1_file = 'conf/{}_low'.format(self.log_name(0))
-            l2_file = job
-            try:
-                imagmode = self.qc.read_imag_mode(l1_file, self.species.natom)
-            except FileNotFoundError:
-                # Searches finished before the selected conformer's mode file
-                # was kept: compare with the original L1 saddle instead.
-                logger.warning('%s has no imaginary mode file; comparing the L2 saddle '
-                               'with the original L1 saddle %s instead.', l1_file, self.log_name(0))
-                l1_file = self.log_name(0)
-                imagmode = self.qc.read_imag_mode(l1_file, self.species.natom)
-            imagmode_high = self.qc.read_imag_mode(l2_file, self.species.natom)
+            imagmode = self._saddle_mode(l1_file, fallback=self.log_name(0))
+            imagmode_high = self._saddle_mode(job)
             # either geom is roughly same with closely matching imaginary modes, or geometry is very close
             # maybe we need to do IRC at the high level as well...
             same_geom = same_ts_geometry(self.species, dummy, imagmode, imagmode_high)
@@ -761,7 +774,7 @@ class Optimize:
 
         # checking if L2 frequencies are okay
         err, freq = self.qc.get_qc_freq(job, self.species.natom)
-        if err or (len(freq) == 0 and self.species.natom > 1):
+        if err or (len(freq) == 0 and self.species.natom > 1) or not np.isfinite(freq).all():
             raise ConformerDataError(f'{job} has no completed frequencies.')
         if self.species.natom == 1:
             freq_ok = 1
@@ -778,11 +791,11 @@ class Optimize:
         else:
             freq_ok = 0
 
-        if same_geom and freq_ok and self.par['multi_conf_tst']:
+        if same_geom and freq_ok and (self.par['multi_conf_tst'] or conf >= 0):
             rows = list(self.qc.db.select(name=job))
             data = rows[-1].data if rows else {}
-            for field in ('energy', 'zpe'):
-                finite_energy(data.get(field), f'{job} {field}')
+            energy = finite_energy(data.get('energy'), job) * constants.EVtoHARTREE
+            zpe = finite_energy(data.get('zpe'), job, 'zpe')
 
         if conf == -1:
             # update properties for base structure
@@ -806,11 +819,10 @@ class Optimize:
             # update property of conformers
             inx = self.species.conformer_index.index(conf) 
             if same_geom and freq_ok:
-                err, self.species.conformer_geom[inx] = self.qc.get_qc_geom(job, self.species.natom)
-                err, self.species.conformer_energy[inx] = self.qc.get_qc_energy(job)
-                err, self.species.conformer_freq[inx] = self.qc.get_qc_freq(job, self.species.natom)
-                err, zpe = self.qc.get_qc_zpe(job)
-                self.species.conformer_zeroenergy[inx] = self.species.conformer_energy[inx] + zpe
+                self.species.conformer_geom[inx] = new_geom
+                self.species.conformer_energy[inx] = energy
+                self.species.conformer_freq[inx] = freq
+                self.species.conformer_zeroenergy[inx] = energy + zpe
                 update_member(self.species, conf, source_job=job,
                     hessian_data=hessian_record(self.qc, job,
                         self.species.conformer_geom[inx], self.species.atom))

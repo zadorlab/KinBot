@@ -197,6 +197,11 @@ affected search while other reactions continue. KinBot no longer borrows
 frequencies from an older calculation. Cluster and numbered conformer
 lookups now use the same names as their submitted jobs.
 
+With `multi_conf_tst: 1`, an incomplete L2 calculation for an additional
+conformer excludes only that conformer. KinBot still requires a valid
+primary L2 structure. Missing or truncated imaginary-mode files no longer
+interrupt unrelated saddle refinements.
+
 ## H-abstraction encounter and product handling
 
 Keep the two input fragments separated during initial assembly, including

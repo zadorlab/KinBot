@@ -12,6 +12,11 @@ corresponding exit and counts a pair of mirror routes once in a racemic
 population. If KinBot finds a saddle for the same cleavage in either
 enantiomer, that saddle replaces the direct PST estimate for both. An
 explicit product complex keeps its own PST exit to separated fragments.
+For a full PES, KinBot now applies that rule before choosing the fragment
+energies and MESS models. A discarded scission can no longer force use of a
+higher-energy fragment pair or block MESS when its PST block is missing.
+If a path filter excludes the mirror saddle, the direct scission remains
+available for the selected pathway.
 
 Bimolecular MESS requires version 4 of `bimol_network.json`. Earlier
 files can store a symmetry number of 1 for a threefold H-abstraction rotor.

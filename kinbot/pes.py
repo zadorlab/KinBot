@@ -1,4 +1,4 @@
-from kinbot.mess_mirrors import complete_mirror_channels, _POP, _EDGE
+from kinbot.mess_mirrors import complete_mirror_channels, _POP, _EDGE, _PATH
 from kinbot.mess_networks import _HEADER, split_model
 from kinbot.mess_racemates import _KEYS, _ROUTE
 from kinbot.species_routing import matches_name, expand_pes_names, apply_input_reference, mess_filename
@@ -532,8 +532,14 @@ def postprocess(par, jobs, task, names, mass):
             well_l3energies[well] = ((l3energy + zpe) - (base_l3energy + base_zpe)) * constants.AUtoKCAL
     prod_energies = {}
     prod_l3energies = {}
-    pst_products = {'_'.join(sorted(r[2])) for r in reactions
-                    if is_barrierless(r[1]) or (len(r) == 6 and not par.get('me_skip_vdW'))}
+    direct = [r for r in reactions if is_barrierless(r[1])]
+    # A filtered path can exclude the mirror saddle. Keep its PST option
+    # until we know which reactions the user selected.
+    if par['me'] and task == 'all':
+        direct = _required_scissions(direct, reactions)
+    pst_products = {'_'.join(sorted(r[2])) for r in direct}
+    if not par.get('me_skip_vdW'):
+        pst_products.update('_'.join(sorted(r[2])) for r in reactions if len(r) == 6)
     for prods in bimol_products:
         energy = 0. - (base_energy + base_zpe)
         l3energy = 0. - (base_l3energy + base_zpe)
@@ -1116,6 +1122,45 @@ def _mess_source(energies, name, count, kind, need_pst=False):
     return None
 
 
+def _required_scissions(direct, reactions):
+    """Exclude hom_sci estimates replaced by a retained mirror saddle in MESS.
+
+    Waiting for mirror completion would require a PST block from the fragment
+    worker even when the final rate uses only the saddle. Match both sides of
+    the reflection together. R → P and S → P need not be mirror reactions.
+    """
+    parents = {connectivity_name(r[0]) for r in direct if 'hom_sci' in r[1]}
+    if not parents:
+        return direct
+    mirrored = set()
+    for reaction in reactions:
+        well, name, fragments = reaction[:3]
+        if (len(fragments) != 2 or is_barrierless(name)
+                or connectivity_name(well) not in parents):
+            continue
+        product = '_'.join(sorted(fragments))
+        try:
+            # UQ changes energies and frequencies, never the stereochemistry.
+            saddle = (Path(well) / f'{name}_0000.mess').read_text()
+            route = _ROUTE.search(saddle) or _EDGE.search(saddle)
+            if not route or route[1] != well or not _PATH.search(saddle):
+                continue
+            if len(reaction) == 6:
+                # The saddle leads to an IRC complex. Compare the separated
+                # fragments, while retaining the complex's own PST exit.
+                pair = (Path(well) / mess_filename(product, 0)).read_text()
+                keys = _KEYS.search(pair) or _POP.search(pair)
+                if keys and keys[1] == product:
+                    mirrored.add((route[2], keys[2]))
+            elif route[3] == product:
+                mirrored.add((route[2], route[4]))
+        except (OSError, UnicodeError):
+            # Leave incomplete models to the usual MESS input checks.
+            continue
+    return [r for r in direct if 'hom_sci' not in r[1]
+            or (r[0], '_'.join(sorted(r[2]))) not in mirrored]
+
+
 def _pst_routes(barrierless, complexes, min_vdW):
     """Keep one PST exit per originating well and separated pair."""
     routes = {}
@@ -1153,6 +1198,7 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
     conformers retain their energy differences from the selected structure.
     """
 
+    barrierless = _required_scissions(barrierless, itertools.chain(reactions, vdW))
     min_vdW = find_min_vdW(vdW, well_energies)
     selected_wells = [well for well in wells if min_vdW.get(well, well) == well]
     skip_complexes = bool(par.get('me_skip_vdW', 0))

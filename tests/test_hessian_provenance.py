@@ -50,6 +50,7 @@ class TestHessianWeighting(unittest.TestCase):
                             'high_level': 0, 'rotor_scan': 1,
                             'multi_conf_tst': 0, 'L3_calc': 0,
                         }
+                        optimization.shigh = 1
                         optimization.shir = 1
                         optimization.restart = 0
                         optimization.just_high = False

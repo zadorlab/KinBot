@@ -72,6 +72,7 @@ class QuantumChemistry:
         self.job_ids = {}
         # rows a job had when it was last submitted; its result must add one
         self._rows_at_submit = {}
+        self._restored_ircs = set()
         self.irc_maxpoints = par['irc_maxpoints']
         self.irc_stepsize = par['irc_stepsize']
         self.irc_maxcycle = par['irc_maxcycle']
@@ -1340,8 +1341,12 @@ class QuantumChemistry:
         # Count before launching: most backends write their row from inside
         # the job, and a fast one can finish before the submission returns.
         rows_before = sum(1 for _ in self.db.select(name=job))
-        irc_product = self.par.get('bimol') and job.endswith(('_IRC_F', '_IRC_R'))
+        irc_product = job.endswith(('_IRC_F', '_IRC_R'))
         if irc_product:
+            # A killed path can leave a product pickle that the driver never
+            # read. Count that geometry with the old attempt before retrying.
+            if Path(job + '_prod.pkl').is_file():
+                QuantumChemistry._check_qc(self, job + '_prod')
             product_rows_before = self.db.count(name=job + '_prod')
         process = subprocess.Popen(command, shell=False, stdout=subprocess.PIPE, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         out, err = process.communicate()
@@ -1360,16 +1365,30 @@ class QuantumChemistry:
             logger.error(msg)
             sys.exit()
         self.job_ids[job] = pid
+        # Product and frequency calculations call submit_qc on every poll.
+        # A lost job must not look like a request to start a fresh calculation.
+        if not hasattr(self, '_single_job_ids'):
+            self._single_job_ids = {}
+        if singlejob:
+            self._single_job_ids[job] = pid
+        else:
+            self._single_job_ids.pop(job, None)
         if not hasattr(self, '_rows_at_submit'):
             self._rows_at_submit = {}
         self._rows_at_submit[job] = rows_before
         if irc_product:
             self._rows_at_submit[job + '_prod'] = product_rows_before
+            self._restored_ircs.discard(job)
             # One queued worker writes both rows. A restarted controller must
             # distinguish its new product from the previous IRC's minimum.
             from kinbot.bimol import _json
-            _json(Path(job + '.submission.json'), dict(job_id=pid,
-                  path_rows=rows_before, product_rows=product_rows_before))
+            try:
+                _json(Path(job + '.submission.json'), dict(job_id=pid,
+                      path_rows=rows_before, product_rows=product_rows_before))
+            except OSError as exc:
+                # Submission already succeeded. This process still knows both row counts.
+                logger.warning('%s: could not save IRC restart information for job %s. '
+                               'Check the files before restarting KinBot. %s', job, pid, exc)
 
         now = datetime.now()
         logger.debug(f'SUBMITTED {job} on {now.ctime()}')
@@ -1420,6 +1439,8 @@ class QuantumChemistry:
                         return 1, geom
             else:
                 break
+        if check == 'missing':
+            return (-1, geom, atoms) if reorder else (-1, geom)
         if check != 'normal':
             if not allow_error:
                 if wait != 2:
@@ -1428,142 +1449,64 @@ class QuantumChemistry:
                     else:
                         return -1, geom
 
-        # open the database
-        rows = self.db.select(name=job)
+        # A failed IRC can supply its last geometry. A row from a previous
+        # submission cannot stand in for an interrupted attempt.
+        rows = list(self.db.select(name=job))
+        before = getattr(self, '_rows_at_submit', {}).get(job, 0)
+        if len(rows) <= previous or (allow_error and len(rows) <= before):
+            return (-1, geom, atoms) if reorder else (-1, geom)
+        mol = rows[-1 - previous].toatoms()
+        return (status, mol.positions, mol.symbols) if reorder else (status, mol.positions)
 
-        found_entry = 0
-        # take the last entry
-        for row in rows:
-            if found_entry:
-                prev_geom = geom  # saves the previous 
-            mol = row.toatoms()
-            geom = mol.positions
-            atoms = mol.symbols
-            found_entry = 1
-
-        if found_entry and previous == 0:
-            if reorder:
-                return status, geom, atoms
-            else:
-                return status, geom
-        elif found_entry and previous == 1:
-            return status, prev_geom
-        else:
-            if reorder:
-                return -1, geom, atoms
-            else:
-                return -1, geom
+    def _completed_properties(self, job, wait):
+        """Return status (0 complete, 1 pending, -1 failed) and the latest row's data."""
+        status = self.check_qc(job)
+        while status == 'running' and wait == 1:
+            time.sleep(1)
+            status = self.check_qc(job)
+        if status != 'normal':
+            return (1 if status == 'running' else -1), {}
+        # Several steps can use one job name. Never fill a missing property
+        # with a value from another geometry earlier in the search.
+        row = next(self.db.select(name=job, sort='-id', limit=1), None)
+        if row is None:
+            logger.warning('%s finished without a database record.', job)
+            return -1, {}
+        return 0, row.data
 
     def get_qc_freq(self, job, natom, wait=0, allow_error=0):
-        '''
-        Get the frequencies from the ase database file
-        If wait is set to 1, it will wait for the job to finish.
-        '''
-
-        check = self.check_qc(job)
-        if check == 'error':
-            return -1, [0]
-        while 1:
-            check = self.check_qc(job)
-            if check == 'running':
-                if wait == 1:
-                    time.sleep(1)
-                else:
-                    return 1, []
-            else:
-                break
-
-        if check != 'normal':
-            return -1, [0]
-
-        freq = []
-
-        # open the database
-        rows = self.db.select(name=job)
-
-        # take the last entry
-        for row in rows:
-            if hasattr(row, 'data'):
-                if not row.data.get('frequencies') is None:
-                    freq = list(row.data.get('frequencies'))
-
-        if len(freq) == 0 and natom > 1:
-            return -1, freq
-
+        status, data = self._completed_properties(job, wait)
+        if status:
+            return status, [] if status == 1 else [0]
+        values = data.get('frequencies')
+        freq = list(values) if values is not None else []
+        if not freq and natom > 1:
+            return -1, []
         return 0, freq
 
-    def get_qc_energy(self, job, wait=0):
-        '''
-        Read the last energy from the db for job.
-        For Gaussian currently works for DFT and HF only.
-        If wait is set to 1, it will wait for the job to finish, otherwise
-        just reads the last energy in the file.
-        Returns the error code and the energy
-        Error codes:
-        -1: error
-         0: normal and done
-         1: running
-        '''
+    def _energy_property(self, job, wait, field):
+        from kinbot.conformer_records import ConformerDataError, finite_energy
 
-        check = self.check_qc(job)
-        if check == 'error':
+        status, data = self._completed_properties(job, wait)
+        if status:
+            return status, 0.
+        value = data.get(field)
+        if field == 'zpe' and value is None:
+            return 0, 0.  # Energy-only calculations have no zero-point correction.
+        try:
+            return 0, finite_energy(value, job, field)
+        except ConformerDataError as exc:
+            logger.warning('%s', exc)
             return -1, 0.
-        while 1:
-            check = self.check_qc(job)
-            if check == 'running':
-                if wait == 1:
-                    time.sleep(1)
-                else:
-                    return 1, 0.
-            else:
-                break
 
-        # Get last entry
-        *_, last_row = self.db.select(name=job)
-        if hasattr(last_row, 'data') and 'energy' in last_row.data:
-            energy = last_row.data.get('energy')
-        else:
-            logger.warning(f'No energy found in the database for {job}. '
-                           'This will lead to erroneous energies.')
-            energy = 0
-
-        energy *= constants.EVtoHARTREE
-
-        return 0, energy
+    def get_qc_energy(self, job, wait=0):
+        """Return the electronic energy in hartree for the completed calculation."""
+        status, energy = self._energy_property(job, wait, 'energy')
+        return status, energy * constants.EVtoHARTREE
 
     def get_qc_zpe(self, job, wait=1):
-        '''
-        Read the zero point energy from the db for job.
-        If wait is set to 1 (default), it will wait for the job to finish.
-        '''
-
-        check = self.check_qc(job)
-        if check == 'error':
-            return -1, 0.
-        while 1:
-            check = self.check_qc(job)
-            if check == 'running':
-                if wait == 1:
-                    time.sleep(1)
-                else:
-                    return 0, 0.
-            else:
-                break
-        zpe = 0.0  # set as default
-        # open the database
-        *_, last_row = self.db.select(name=job)
-        # take the last entry
-        
-        if hasattr(last_row, 'data'):
-            zpe = last_row.data.get('zpe')
-        else:
-            zpe = 0.0
-            logger.warning('{} has no zpe in database. ZPE SET TO 0.0'.format(job))
-
-        if zpe is None:
-            zpe = 0.00
-
-        return 0, zpe
+        """Read the zero point energy, retaining zero for energy-only calculations."""
+        return self._energy_property(job, wait, 'zpe')
 
     def hessian_is_massweighted(self, job=None):
         """Native QChem Hessians are weighted; ASE/Sella Hessians are not."""
@@ -1696,26 +1639,43 @@ class QuantumChemistry:
                        'skipping it.')
         return None
 
-    def check_qc(self, job):
-        """Read job status, allowing 60 s for a submitted job's final files."""
-        if self.par.get('bimol') and self.queuing in ('slurm', 'pbs'):
+    def _restore_irc_submission(self, path_job):
+        """Match both IRC records to one submission before reusing either geometry."""
+        saved = Path(path_job + '.submission.json')
+        try:
+            record = json.loads(saved.read_text())
+            pid = record['job_id']
+            counts = (record['path_rows'], record['product_rows'])
+            if not isinstance(pid, str) or not pid.strip() or any(
+                    type(count) is not int or count < 0 for count in counts):
+                raise ValueError('invalid job ID or row counts')
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning('Cannot identify the current IRC from %s (%s). '
+                           'Skipping this reaction to avoid reusing a previous product.', saved, exc)
+            return False
+        self.job_ids[path_job] = pid
+        self._rows_at_submit[path_job], self._rows_at_submit[path_job + '_prod'] = counts
+        self._restored_ircs.add(path_job)
+        return True
+
+    def check_qc(self, job, *, ts_step=False):
+        """Distinguish a lost TS or IRC step from an error with a usable geometry."""
+        if self.queuing in ('slurm', 'pbs'):
             path_job = job.removesuffix('_prod')
             if (path_job.endswith(('_IRC_F', '_IRC_R'))
                     and job not in getattr(self, '_rows_at_submit', {})):
-                saved = Path(path_job + '.submission.json')
-                if saved.is_file():
-                    record = json.loads(saved.read_text())
-                    self.job_ids[path_job] = record['job_id']
-                    self._rows_at_submit[path_job] = record['path_rows']
-                    self._rows_at_submit[path_job + '_prod'] = record['product_rows']
+                if not self._restore_irc_submission(path_job):
+                    return 'error' if self.par.get('bimol') else 'missing'
         status = QuantumChemistry._check_qc(self, job)
         if self.queuing not in ('slurm', 'pbs') or job not in self.job_ids:
             return status
 
         # The IRC and its product optimization run in one queue submission.
         # A visible path alone does not mean the optimized geometry has arrived.
-        waiting_for_product = (status == 'normal' and self.par.get('bimol')
-                               and job.endswith(('_IRC_F', '_IRC_R'))
+        irc = job.endswith(('_IRC_F', '_IRC_R'))
+        waiting_for_product = (irc and status == 'normal'
                                and QuantumChemistry._check_qc(self, job + '_prod') == 0)
         if waiting_for_product:
             status = 0
@@ -1724,7 +1684,9 @@ class QuantumChemistry:
         # wait, so later checks cannot start another minute for the same job.
         if not hasattr(self, '_completion_deadlines'):
             self._completion_deadlines = {}
-        key = (job, self.job_ids[job])
+        # An ordinary status check can start its wait during a scheduler outage.
+        # A TS step needs a full minute after the scheduler confirms it ended.
+        key = (job, self.job_ids[job], ts_step)
         if status == 'running':
             self._completion_deadlines.pop(key, None)
             return status
@@ -1734,17 +1696,37 @@ class QuantumChemistry:
         if status != 0:
             return status
 
-        bimol_worker = waiting_for_product or (self.par.get('bimol')
+        bimol_worker = (self.par.get('bimol')
                         and job.startswith(('bimol/', 'product_spin/')))
+        single = getattr(self, '_single_job_ids', {}).get(job) == self.job_ids[job]
+        required = irc or bimol_worker or single
+        if waiting_for_product and not self.par.get('bimol'):
+            # A worker may write the product geometry and then die before the
+            # log stamp. After the wait, allow the ordinary IRC geometry check
+            # only for a new row. The product energy still needs its own stamp.
+            product = job + '_prod'
+            before = getattr(self, '_rows_at_submit', {}).get(product)
+            missing_status = ('normal' if before is not None and
+                              self.db.count(name=product) > before else 'missing')
+        elif ts_step or (irc and not self.par.get('bimol')):
+            # An ordinary QC error can still include a recoverable geometry.
+            missing_status = 'missing'
+        else:
+            missing_status = 'error' if required else 0
+        # Only a new KinBot invocation may replace an interrupted IRC.
+        # Keep both row counts until submission, so late results still win.
+        if (irc and job in getattr(self, '_restored_ircs', ())
+                and missing_status != 'normal'):
+            missing_status = 0
         deadline = self._completion_deadlines.get(key)
         if deadline is None and key in self._completion_deadlines:
-            return 'error' if bimol_worker else status
+            return missing_status
         now = time.monotonic()
         if deadline is not None and now < deadline:
             return 'running'
-        # Before starting or expiring a bimolecular worker's grace period,
+        # Before starting or expiring the wait for a required result,
         # confirm that the scheduler could list its jobs and this ID was absent.
-        if bimol_worker and not self.submitted_job_has_ended(job):
+        if (required or ts_step) and not self.submitted_job_has_ended(job):
             self._completion_deadlines.pop(key, None)
             return 'running'
         if deadline is None:
@@ -1754,13 +1736,20 @@ class QuantumChemistry:
             return 'running'
 
         self._completion_deadlines[key] = None
-        logger.warning(f'{job}: complete result is still unavailable '
-                       '60 s after the job left the queue.')
+        if missing_status == 'normal':
+            logger.warning('%s: product log unfinished after 60 s. Checking the '
+                           'product geometry saved by this IRC.', job)
+        elif irc and missing_status == 0:
+            logger.warning('%s: previous job %s ended without a complete IRC and '
+                           'product optimization. Retrying this direction on restart.',
+                           job, key[1])
+        else:
+            logger.warning(f'{job}: complete result is still unavailable '
+                           '60 s after the job left the queue.')
         if bimol_worker:
             logger.warning(f'{job}: bimolecular calculation failed. Incomplete '
                            'files were kept; this run will not submit the job again.')
-            return 'error'
-        return status
+        return missing_status
 
     @staticmethod
     def _pbs_job_in_queue(job_id):

@@ -1,7 +1,7 @@
 from kinbot.species_routing import (routing_key, routing_name, same_species,
                                    matches_name,
                                    register_optimized_product, prepare_initial_product)
-import os, sys
+import os
 import shutil
 import time
 import logging
@@ -48,6 +48,28 @@ class ReactionGenerator:
         self.qc = qc
 
 
+    def _check_unimolecular_complex(self, reaction, separated_energy):
+        """A recovered IRC structure can identify fragments without a usable binding energy."""
+        product = reaction.irc_prod
+        err, energy = self.qc.get_qc_energy(product.name)
+        zpe_err, zpe = self.qc.get_qc_zpe(product.name)
+        if err or zpe_err:
+            logger.warning('%s: no completed product energy. Keeping the separated '
+                           'products without a vdW well.', product.name)
+            reaction.do_vdW = False
+            return
+        err, geom = self.qc.get_qc_geom(product.name, product.natom)
+        if err:
+            logger.warning('%s: no completed product geometry for the vdW well.', product.name)
+            reaction.do_vdW = False
+            return
+        product.energy, product.geom, product.zpe = energy, geom, zpe
+        _, product.freq = self.qc.get_qc_freq(product.name, product.natom)
+        reaction.vdW_depth = (separated_energy - (energy + product.zpe)) * constants.AUtoKCAL
+        reaction.do_vdW = reaction.vdW_depth > self.par['vdW_detection']
+        logger.info('%s: vdW well depth %.2f kcal/mol. Well retained: %s.',
+                    product.name, reaction.vdW_depth, reaction.do_vdW)
+
     def _record_bimol_status(self, reaction, **updates):
         """Save calculation progress only for promoted bimolecular candidates."""
         if self.par['bimol'] and hasattr(reaction, 'search_parent'):
@@ -87,7 +109,8 @@ class ReactionGenerator:
             return
         reaction.irc = IRC(reaction, self.par)
         irc_status = reaction.irc.check_irc()
-        if 0 in irc_status:
+        failed_irc = ('missing' in irc_status or (self.par['bimol'] and 'error' in irc_status))
+        if 0 in irc_status and not failed_irc:
             level = reaction.irc.qc.theory_level.upper() if self.par['bimol'] else 'L1'
             quantity = ('TS energy relative to the input reactants'
                         if self.par['bimol'] and not getattr(reaction, 'initial_reactant_connected', True)
@@ -96,7 +119,7 @@ class ReactionGenerator:
                         quantity, barrier, level, reaction.instance_name)
             logger.info('\tStarting IRC calculations for %s',
                         reaction.instance_name)
-            reaction.irc.do_irc_calculations()
+            reaction.irc.do_irc_calculations(irc_status)
             return
         if 'running' in irc_status:
             return
@@ -104,11 +127,13 @@ class ReactionGenerator:
                     if self.par['bimol'] and not getattr(reaction, 'initial_reactant_connected', True)
                     else 'Rxn barrier')
         logger.info('\t%s is %.2f kcal/mol for %s', quantity, barrier, reaction.instance_name)
-        # A stale endpoint optimization must not rescue a failed IRC.
-        result = (0 if self.par['bimol'] and 'error' in irc_status
-                  else reaction.irc.irc2stationary_pt())
+        # A previous product geometry must not rescue an interrupted IRC.
+        result = 0 if failed_irc else reaction.irc.irc2stationary_pt()
         if result == 0:
-            if self.par['bimol']:
+            if failed_irc:
+                logger.warning('%s: IRC or product optimization failed '
+                               '(forward %s, reverse %s).', reaction.instance_name, *irc_status)
+            elif self.par['bimol']:
                 logger.info('\tIRC did not identify two distinct endpoints for %s',
                             reaction.instance_name)
             else:
@@ -520,7 +545,7 @@ class ReactionGenerator:
                                         self._log_bimol_ts_failure(obj)
                                     else:
                                         logger.info(f'\tReaction search failed for {obj.instance_name}: '
-                                                    'Invalid geometry.')
+                                                    'No usable structure.')
 
                         elif obj.scan == 1:  # do a bond scan
 
@@ -551,14 +576,19 @@ class ReactionGenerator:
                                                      .format(obj.instance_name))
                                 # Middle points of the scan
                                 if (self.species.reac_step[index] < self.par['scan_step'] and obj.family_name):
-                                    status = self.qc.check_qc(obj.instance_name)
-                                    if status == 'error':
+                                    backend = self.qc.for_job(obj.instance_name)
+                                    status = backend.check_qc(obj.instance_name, ts_step=True)
+                                    if status in ('error', 'missing'):
                                         logger.info('\tRxn search using scan failed for {} in step {}'
                                                      .format(obj.instance_name, self.species.reac_step[index]))
                                         self.species.reac_ts_done[index] = -999
-                                    else:
+                                    elif status == 'normal':
                                         err, energy = self.qc.get_qc_energy(obj.instance_name)
-                                        if err == 0:
+                                        if err < 0:
+                                            logger.warning('%s: scan step %d has no energy.',
+                                                           obj.instance_name, self.species.reac_step[index])
+                                            self.species.reac_ts_done[index] = -999
+                                        elif err == 0:
                                             self.species.reac_scan_energy[index].append(energy)
                                             logger.debug(f'Scan energy for {obj.instance_name} in step {self.species.reac_step[index]}:')
                                             logger.debug(f'{self.species.reac_scan_energy[index][-1]} Hartree.')
@@ -625,8 +655,8 @@ class ReactionGenerator:
                                 self._advance_bimol_ts_selection(index, obj)
                                 continue
                             # check the barrier height:
-                            ts_energy = self.qc.get_qc_energy(obj.instance_name)[1]
-                            ts_zpe = self.qc.get_qc_zpe(obj.instance_name)[1]
+                            ts_status, ts_energy = self.qc.get_qc_energy(obj.instance_name)
+                            ts_zpe_status, ts_zpe = self.qc.get_qc_zpe(obj.instance_name)
                             if self.species.reac_type[index] in constants.mp2_list \
                                     and self.qc.qc != 'fc':
                                 ending = 'well_mp2'
@@ -634,13 +664,18 @@ class ReactionGenerator:
                             else:
                                 ending = 'well'
                                 thresh = self.par['barrier_threshold']
-                            sp_energy = self.qc.get_qc_energy('{}_{}'.format(routing_name(self.species), ending))[1]
-                            sp_zpe = self.qc.get_qc_zpe('{}_{}'.format(routing_name(self.species), ending))[1]
-                            try:
-                                barrier = (ts_energy + ts_zpe - sp_energy - sp_zpe) * constants.AUtoKCAL
-                            except TypeError:
-                                logger.error(f'Faulty calculations, check or delete files for {obj.instance_name}.')
-                                sys.exit(-1)
+                            well = f'{routing_name(self.species)}_{ending}'
+                            sp_status, sp_energy = self.qc.get_qc_energy(well)
+                            sp_zpe_status, sp_zpe = self.qc.get_qc_zpe(well)
+                            results = (ts_status, ts_zpe_status, sp_status, sp_zpe_status)
+                            if -1 in results:
+                                logger.warning('%s: cannot compute the L1 barrier relative to %s. '
+                                               'Skipping this reaction.', obj.instance_name, well)
+                                self.species.reac_ts_done[index] = -999
+                                continue
+                            if 1 in results:
+                                continue
+                            barrier = (ts_energy + ts_zpe - sp_energy - sp_zpe) * constants.AUtoKCAL
                             if barrier > thresh:
                                 logger.info('\tRxn barrier too high ({0:.2f} kcal/mol) at L1 for {1}'
                                              .format(barrier, obj.instance_name))
@@ -895,23 +930,12 @@ class ReactionGenerator:
                                 logger.info('\tChecking vdW well for {}.'.format(obj.instance_name))
                                 obj.irc_prod.characterize()
                                 if not self.par['bimol']:
-                                    e, obj.irc_prod.energy = self.qc.get_qc_energy(f'{obj.irc_prod.name}')  # e is the error code: should be 0 (success) at this point.
-                                    e, obj.irc_prod.zpe = self.qc.get_qc_zpe(f'{obj.irc_prod.name}')
-                                    e, obj.irc_prod.geom = self.qc.get_qc_geom(obj.irc_prod.name, obj.irc_prod.natom)
-                                    e, obj.irc_prod.freq = self.qc.get_qc_freq(obj.irc_prod.name, obj.irc_prod.natom)
+                                    self._check_unimolecular_complex(obj, prods_energy)
                                 self._debug_fragment_freqs(f"{obj.instance_name}:irc_prod_after_get_qc_freq", obj.irc_prod)
                                 for this_frag in obj.irc_fragments:
                                     self._debug_fragment_freqs(f"{obj.instance_name}:frag_after_get_qc_freq", this_frag)
                                     e, this_frag.freq = self.qc.get_qc_freq(f'{this_frag.name}_well', this_frag.natom)
                                     logger.debug(f'{this_frag.freq}')
-                                if not self.par['bimol']:
-                                    fragments_energies = sum([(this_frag.energy + this_frag.zpe) for this_frag in obj.irc_fragments ])
-                                    obj.vdW_depth = (fragments_energies - (obj.irc_prod.energy + obj.irc_prod.zpe)) * constants.AUtoKCAL
-                                    if obj.vdW_depth > self.par['vdW_detection']:
-                                        logger.info(f'\tvdW well detected for {obj.irc_prod.name}. Depth: {np.round(obj.vdW_depth, 2)} kcal/mol.')
-                                        obj.do_vdW = True
-                                    else:
-                                        logger.info(f'\t{obj.irc_prod.name} was not succesfully identified as a vdW well. Well depth is {np.round(obj.vdW_depth, 2)} kcal/mol.')
 
                             if self.par['bimol']:
                                 reactant = obj.irc_reactant

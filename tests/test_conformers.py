@@ -13,6 +13,7 @@ from ase.db import connect
 from ase import Atoms
 from ase.thermochemistry import IdealGasThermo
 import numpy as np
+import pytest
 
 from kinbot.optimize import Optimize
 from kinbot.conformers import Conformers
@@ -170,6 +171,49 @@ class TestConformerWeights(unittest.TestCase):
                     self.geometries, [-76., -76.], frequencies, valid,
                     temp=298.15, boltz=.1)
                 self.assertEqual(result[-1], [valid_index])
+
+
+@pytest.mark.parametrize('failure', [
+    'geometry', 'energy', 'zpe', 'frequencies', 'missing mode', 'truncated mode',
+])
+def test_incomplete_l2_conformer_only_excludes_that_member(tmp_path, monkeypatch, failure):
+    from kinbot import reader_sella
+    from kinbot.qc import QuantumChemistry
+
+    monkeypatch.chdir(tmp_path)
+    atoms = molecule('CH3OH')
+    point = StationaryPoint.from_ase_atoms(atoms, charge=0, mult=1)
+    point.characterize()
+    point.wellorts = int('mode' in failure)
+    point.conformer_index = [2, 3]
+    retain(point, [ConformerRecord(str(i), i, f'conf/methanol_{i:04d}', 'valid',
+                                   electronic_energy_hartree=-1., zero_energy_hartree=-.99)
+                   for i in (2, 3)], [2, 3])
+    opt = Optimize.__new__(Optimize)
+    opt.name, opt.species = 'methanol', point
+    opt.wait, opt.just_high, opt.restart = 0, False, 0
+    opt.shigh, opt.shir = .5, -1
+    opt.par = dict(conformer_search=0, rotation_restart=0, rotor_scan=0, multi_conf_tst=1,
+                   high_level=1, imagfreq_threshold=50.)
+    qc = opt.qc = QuantumChemistry.__new__(QuantumChemistry)
+    qc.db = connect('kinbot.db')
+    qc.check_qc = lambda job: 'running' if '0002' in job else 'normal'
+    qc.get_qc_geom = lambda *args, **kwargs: (int(failure == 'geometry'), point.geom)
+    job = opt.log_name(1, conf=3)
+    data = dict(energy=-10., zpe=.1, frequencies=[100.] * 12)
+    data.pop(failure, None)
+    qc.db.write(atoms, name=job, data=data)
+    if point.wellorts:
+        qc.read_imag_mode = reader_sella.read_imag_mode
+        Path('methanol_vib.xyz').write_text('6\nmode\n' + 'C 0 0 0 1 2 3\n' * 6)
+        if failure == 'truncated mode':
+            Path(job + '_vib.xyz').write_text('6\nmode\nC 0 0 0 1 2 3\n')
+    opt.do_optimization()
+    assert opt.shigh == .5
+    assert point.conformer_index == [2, -999]
+    assert point.conformer_records[2].retained
+    assert not point.conformer_records[3].retained
+    assert point.conformer_records[3].attempted_source_job == job
 
 
 class TestHighLevelConformerPolling(unittest.TestCase):

@@ -124,7 +124,7 @@ def test_controller_reports_current_error_on_failure_and_restart(
             assert '-600.000, -80.000, 200.000' in caplog.text
     else:
         retry.assert_not_called()
-        assert ('had error status on previous round' if restart else 'Invalid geometry') in caplog.text
+        assert ('had error status on previous round' if restart else 'No usable structure') in caplog.text
 
 
 @pytest.mark.parametrize('bimolecular', [False, True])

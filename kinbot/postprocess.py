@@ -100,9 +100,13 @@ def create_summary_file(species, qc, par):
             max_len = len(species.reac_name[index])
         if not l3status or species.reac_ts_done[index] != -1:
             continue
-        l3status *= all([hasattr(p, 'l3energy')
-                         for p in species.reac_obj[index].products])
-        l3status *= hasattr(species.reac_obj[index].ts, 'l3energy')
+        reaction = species.reac_obj[index]
+        required = list(reaction.products)
+        if not is_barrierless(species.reac_type[index]):
+            required.append(reaction.ts)
+        if reaction.do_vdW:
+            required.append(reaction.irc_prod)
+        l3status = all(hasattr(point, 'l3energy') for point in required)
 
     # PES can exclude individual saddles, so record which calculated routes
     # replace each 1,1-H2 estimate while keeping all successful summary lines.
@@ -180,10 +184,11 @@ def create_summary_file(species, qc, par):
                 name.append(routing_name(prod))
             prod_name = ' '.join(sorted(name))
             status = "SUCCESS"
-            if species.reac_obj[index].do_vdW:   
-                vdW_energy = (species.reac_obj[index].irc_prod.energy +\
-                              species.reac_obj[index].irc_prod.zpe -\
-                              (species.energy + species.zpe))*constants.AUtoKCAL
+            if species.reac_obj[index].do_vdW:
+                complex_ = species.reac_obj[index].irc_prod
+                electronic = (complex_.l3energy - species.l3energy if l3status
+                              else complex_.energy - species.energy)
+                vdW_energy = (electronic + complex_.zpe - species.zpe) * constants.AUtoKCAL
                 direction ="vdW{}".format(species.reac_obj[index]\
                                           .irc_prod.name.split(species.reac_obj[index]\
                                                                .instance_name)[1])

@@ -243,8 +243,6 @@ def test_pes_can_exclude_the_matching_h2_saddle(output_directory, monkeypatch, o
                    'create_rotdpy_inputs'):
         monkeypatch.setattr(pes, method, lambda *args: None)
     monkeypatch.setattr(pes, 'get_energy', get_energy)
-    monkeypatch.setattr(pes, 'get_zpe', lambda *args: 0.)
-    monkeypatch.setattr(pes, 'get_l3energy', lambda *args: (0, -1))
     monkeypatch.setattr(pes, 'create_pesviewer_input', collect)
     par = dict(output_directory, L3_calc=0, single_point_qc='orca',
                skip_reactions={'geminal': [geminal], 'pst': [pst]}.get(omit, []))

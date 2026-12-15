@@ -203,14 +203,15 @@ def test_qchem_irc_startup_failure_cannot_publish_previous_geometry(tmp_path, mo
 
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])
 @pytest.mark.parametrize('profiled', [True, False])
-def test_resubmitted_irc_waits_for_new_minimum_after_restart(tmp_path, monkeypatch, queue, profiled):
+@pytest.mark.parametrize('bimol', [0, 1])
+def test_resubmitted_irc_waits_for_new_minimum_after_restart(tmp_path, monkeypatch, queue, profiled, bimol):
     monkeypatch.chdir(tmp_path)
     settings = dict(barrier_threshold=50., queuing=queue, queue_job_limit=0, qc='gauss')
     if profiled:
         settings['l1_profile'] = dict(calculator='gaussian', method='HF', basis='sto-3g')
     Path('input.json').write_text(json.dumps(settings))
     par = Parameters('input.json', show_warnings=False).par
-    par['bimol'] = 1
+    par['bimol'] = bimol
     qc = QuantumChemistry(par)
     job = 'pi_scission_example_IRC_R'
     atoms = Atoms('OH', positions=[[0., 0., 0.], [.97, 0., 0.]])
@@ -224,10 +225,10 @@ def test_resubmitted_irc_waits_for_new_minimum_after_restart(tmp_path, monkeypat
         return proc
     monkeypatch.setattr('kinbot.qc.subprocess.Popen', process)
     monkeypatch.setattr('kinbot.qc.subprocess.check_output', lambda *a, **kw: '')
-    qc.l1.submit_qc(job, 1, singlejob=0)
+    qc.for_level('l1').submit_qc(job, 1, singlejob=0)
     qc.db.write(atoms, name=job, data={'status': 'normal'})
     resumed = QuantumChemistry(par)
     assert resumed.check_qc(job) == 'running'
-    assert resumed.l1.job_ids[job] == '123'
+    assert resumed.for_level('l1').job_ids[job] == '123'
     resumed.db.write(atoms, name=job + '_prod', data={'status': 'normal'})
     assert resumed.check_qc(job) == 'normal'

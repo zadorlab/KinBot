@@ -37,7 +37,11 @@ def carry_out_reaction(rxn, step, command, bimol=0):
             raise MissingL1Result(f'{rxn.instance_name}: completed L1 TS result is '
                                     'required by profiled_l1_reuse_only; no job was submitted.')
     if step > 0:
-        status = qc.check_qc(rxn.instance_name)
+        status = qc.check_qc(rxn.instance_name, ts_step=True)
+        if status == 'missing':
+            logger.warning('%s: TS search step %d left the queue without a result.',
+                           rxn.instance_name, step)
+            return -1
         if status != 'normal' and status != 'error':
             return step
   
@@ -65,11 +69,14 @@ def carry_out_reaction(rxn, step, command, bimol=0):
             step = 12
         geom = rxn.species.geom
 
-    elif step == rxn.max_step and rxn.scan:
-        err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom,
-                                       allow_error=1, previous=1)
     else:
-        err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom, allow_error=1)
+        previous = int(step == rxn.max_step and rxn.scan)
+        err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom,
+                                   allow_error=1, previous=previous)
+        if err:
+            logger.warning('%s: missing geometry for TS search step %d.',
+                           rxn.instance_name, step)
+            return -1
 
     step, fix, change, release = rxn.get_constraints(step, geom)
     logger.debug(f'status of constraints step {step} fix {fix} chage {change} release {release}')

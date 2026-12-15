@@ -200,3 +200,115 @@ class TestVRCJobs(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@pytest.mark.parametrize('queue', ['pbs', 'slurm'])
+@pytest.mark.parametrize('name', ['ethene_product', 'ethene_well', 'ethene_well_high',
+                                  'ethene_well_freq_recovery_3', 'conf/ethene_0001'])
+def test_polling_a_lost_optimization_does_not_resubmit_it(tmp_path, monkeypatch, queue, name):
+    """Like the product loop, call submit_qc again to check for unfinished work."""
+    from ase import Atoms
+
+    monkeypatch.chdir(tmp_path)
+    Path('conf').mkdir()
+    Path('input.json').write_text(json.dumps(dict(
+        barrier_threshold=100., queuing=queue, queue_job_limit=0)))
+    qc = QuantumChemistry(Parameters('input.json').par).for_level('l1')
+    now = [0.]
+    submitted = []
+    def scheduler(command, **kwargs):
+        process = Mock()
+        output = b'JOBID NAME\n'
+        if command[0] in ('qsub', 'sbatch'):
+            submitted.append(command)
+            output = b'23.server\n' if queue == 'pbs' else b'Submitted batch job 23\n'
+        process.communicate.return_value = (output, b'')
+        return process
+
+    listing = Mock(return_value='')
+    monkeypatch.setattr('kinbot.qc.subprocess.Popen', scheduler)
+    monkeypatch.setattr('kinbot.qc.subprocess.check_output', listing)
+    monkeypatch.setattr('kinbot.qc.time.monotonic', lambda: now[0])
+    assert qc.submit_qc(name, 1) == 1
+    listing.side_effect = OSError
+    assert qc.check_qc(name) == 'running'
+    now[0] = 90.
+    listing.side_effect = None
+    assert qc.submit_qc(name, 1) == 0
+    now[0] = 149.
+    assert qc.check_qc(name) == 'running'
+    now[0] = 151.
+    assert qc.submit_qc(name, 1) == 0
+    assert qc.check_qc(name) == 'error'
+    assert len(submitted) == 1
+    assert qc.db.count(name=name) == 0
+    # Allow a late result. No artificial failure row is written.
+    qc.db.write(Atoms('C2H4'), name=name, data={'status': 'normal'})
+    Path(name + '.log').write_text('done\n')
+    assert qc.check_qc(name) == 'normal'
+
+
+@pytest.mark.parametrize('prop', ['energy', 'zpe'])
+def test_job_disappears_while_waiting_for_energy(tmp_path, monkeypatch, prop):
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold": 100}')
+    qc = QuantumChemistry(Parameters('input.json').par).for_level('l1')
+    qc.check_qc = Mock(side_effect=['running', 'error'])
+    monkeypatch.setattr('kinbot.qc.time.sleep', lambda _: None)
+    reader = getattr(qc, 'get_qc_' + prop)
+    assert reader('lost_well', wait=1) == (-1, 0.)
+
+
+def test_incomplete_last_row_cannot_reuse_older_saddle_frequencies(tmp_path, monkeypatch):
+    from ase import Atoms
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold": 100, "queuing": "local"}')
+    qc = QuantumChemistry(Parameters('input.json').par)
+    job = 'hcn_intra_H_migration_1_2_3'
+    qc.db.write(Atoms('HCN'), name=job, data=dict(
+        status='normal', energy=-1., frequencies=[-300., 120., 360.]))
+    qc.db.write(Atoms('HCN'), name=job, data=dict(status='normal', energy=-2.))
+    Path(job + '.log').write_text('done\n')
+    assert qc.get_qc_freq(job, 3) == (-1, [])
+
+
+@pytest.mark.parametrize('cluster', [0, 1])
+@pytest.mark.parametrize('saddle', [0, 1])
+def test_optimizer_tracks_job_names_with_custom_label_and_padding(
+        tmp_path, monkeypatch, cluster, saddle):
+    from ase.build import molecule
+    from kinbot.optimize import Optimize
+
+    monkeypatch.chdir(tmp_path)
+    Path('conf').mkdir()
+    Path('input.json').write_text('{"barrier_threshold":100, "zf":6}')
+    par = Parameters('input.json').par
+    par.update(cluster=cluster, high_level=1)
+    qc = QuantumChemistry(par)
+    calls = Mock(return_value=1)
+    monkeypatch.setattr(QuantumChemistry, 'submit_qc', calls)
+    atoms = molecule('CH3OH')
+    point = StationaryPoint('methanol', 0, 1, atom=atoms.get_chemical_symbols(),
+                            geom=atoms.positions)
+    point.characterize()
+    point.wellorts = saddle
+    opt = Optimize(point, par, qc)
+    submit = qc.qc_opt_ts if saddle else qc.qc_opt
+    for level in (0, 1):
+        submit(point, point.geom, high_level=level)
+        assert calls.call_args.args[0] == opt.log_name(level)
+    qc.qc_conf(point, point.geom, 7)
+    assert calls.call_args.args[0] == opt.log_name(0, conf=7)
+
+
+def test_early_scan_failure_has_no_previous_geometry(tmp_path, monkeypatch):
+    from ase import Atoms
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text('{"barrier_threshold":100, "queuing":"local"}')
+    qc = QuantumChemistry(Parameters('input.json').par)
+    job = 'oxirane_r12_cycloaddition_1_2_3'
+    qc.db.write(Atoms('C2H4O'), name=job, data={'status': 'normal'})
+    Path(job + '.log').write_text('done\n')
+    assert qc.get_qc_geom(job, 7, previous=1)[0] == -1
+    qc.db.write(Atoms('C2H4O'), name=job, data={'status': 'normal'})
+    assert qc.get_qc_geom(job, 7, previous=1)[0] == 0

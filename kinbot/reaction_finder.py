@@ -4,6 +4,7 @@ import numpy as np
 import sys
 import copy
 import logging
+import re
 
 from kinbot import bond_combinations
 from kinbot import find_motif
@@ -23,6 +24,7 @@ from kinbot.reactions.reac_Intra_R_Add_ExoTetCyclic_F import IntraRAddExoTetCycl
 from kinbot.reactions.reac_intra_R_migration import IntraRMigration
 from kinbot.reactions.reac_Retro_Ene import RetroEne
 from kinbot.reactions.reac_r22_cycloaddition import R22Cycloaddition
+from kinbot.reactions.reac_r32_cycloaddition import R32Cycloaddition
 from kinbot.reactions.reac_r12_insertion_R import R12Insertion
 from kinbot.reactions.reac_r13_insertion_RSR import R13InsertionRSR
 from kinbot.reactions.reac_r13_insertion_ROR import R13InsertionROR
@@ -179,6 +181,7 @@ class ReactionFinder:
                           'Korcek_step2_odd': self.search_Korcek_step2_odd, 
                           'Korcek_step2_even': self.search_Korcek_step2_even, 
                           'Korcek_step2': self.search_Korcek_step2, 
+                          'r32_cycloaddition': self.search_r32_cycloaddition,
                           'r22_cycloaddition': self.search_r22_cycloaddition, 
                           'r12_cycloaddition': self.search_r12_cycloaddition, 
                           'r12_insertion_R': self.search_r12_insertion_R, 
@@ -1199,6 +1202,48 @@ class ReactionFinder:
         
         return 0
 
+
+    def search_r32_cycloaddition(self, natom, atom, bond, rad):
+        """Open A–B–C–E–D into the 1,3-dipole A=B⁺–C⁻ and D=E."""
+        name = 'r32_cycloaddition'
+        self.reactions.setdefault(name, [])
+        if self.species.charge or self.species.mult != 1:
+            return
+        charges = getattr(self.species, 'formal_charges', [0] * natom)
+        valence = {'C': 4, 'N': 3, 'O': 2, 'S': 2}
+        instances = []
+        for cycle in self.species.cycle_chain:
+            if len(cycle) != 5:
+                continue
+            ring = list(map(int, cycle))
+            if any(atom[k] not in valence or charges[k] or rad[k]
+                   or sum(bond[k]) != valence[atom[k]] for k in ring):
+                continue
+            for i, center in enumerate(ring):
+                if atom[center] not in ('N', 'O', 'S'):
+                    continue
+                left, right = ring[i-1], ring[(i+1) % 5]
+                d, e = ring[i-2], ring[(i+2) % 5]
+                if bond[left, d] != 1 or bond[right, e] != 1 or bond[d, e] not in (1, 2):
+                    continue
+                # Bare O2, S2 and SO have triplet ground states.
+                if atom[d] in ('O', 'S') and atom[e] in ('O', 'S'):
+                    continue
+                # KinBot currently splits labelled fragments and computes their
+                # vibrations using ordinary atomic masses.
+                if (any(getattr(self.species, 'isotopes', ())) or
+                        re.search(r'\[\d+[A-Za-z]', self.par.get('smiles', '') or '')):
+                    self._unsupported_search(name, 'isotope-resolved fragment masses are unsupported')
+                    return
+                # Swapping both ends selects the same two breaking bonds.
+                orders = ([left, center, right, e, d], [right, center, left, d, e])
+                try:
+                    chosen = min(orders, key=lambda order: (self._motif_key(order), order))
+                except UnsupportedStereochemistry as error:
+                    self._unsupported_search(name, error, orders[0])
+                    continue
+                instances.append(chosen)
+        self.new_reaction(instances, name, a=0, b=1, c=2, d=3, e=4, full=True)
 
     def search_r22_cycloaddition(self, natom, atom, bond, rad):
         ''' 
@@ -2296,6 +2341,11 @@ class ReactionFinder:
                 name = routing_name(self.species) + '_' + reac_id + '_' + str(reac_list[i][0] + 1) + '_' + str(reac_list[i][-1] + 1)
                 self.species.reac_name.append(name)
                 self.species.reac_obj.append(KorcekStep2(self.species, self.qc, self.par, reac_list[i], name))
+            elif reac_id == 'r32_cycloaddition':
+                inst = reac_list[i]
+                name = routing_name(self.species) + '_' + reac_id + '_' + '_'.join(str(a + 1) for a in inst)
+                self.species.reac_name.append(name)
+                self.species.reac_obj.append(R32Cycloaddition(self.species, self.qc, self.par, inst, name))
             elif reac_id == 'r22_cycloaddition':
                 name = routing_name(self.species) + '_' + reac_id + '_' + str(reac_list[i][0] + 1) + '_' + str(reac_list[i][1] + 1)
                 self.species.reac_name.append(name)

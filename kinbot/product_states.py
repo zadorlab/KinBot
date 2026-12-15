@@ -74,7 +74,7 @@ def check_product_spins(products, endpoint):
                          f'parent charge {endpoint.charge} and multiplicity {endpoint.mult}.')
 
 
-def fragment_state_combinations(endpoint):
+def fragment_state_combinations(endpoint, preserve_labels=False):
     """Enumerate fragment states that can carry the parent's charge and spin.
 
     Atom-index groups keep alternative charge or spin assignments of one
@@ -87,6 +87,14 @@ def fragment_state_combinations(endpoint):
         return fragments, [tuple(range(endpoint.natom))], [(0,)], False
     slots = {}
     for fragment, atoms in zip(fragments, maps):
+        if preserve_labels:
+            # Fragment atom order follows this map. Labels must reach the
+            # spin copies before their calculation names are assigned.
+            for field in ('isotopes', 'formal_charges'):
+                if hasattr(endpoint, field):
+                    labels = np.asarray(getattr(endpoint, field))[atoms].tolist()
+                    if field != 'formal_charges' or sum(labels) == fragment.charge:
+                        setattr(fragment, field, labels)
         slots.setdefault(tuple(map(int, atoms)), []).append(fragment)
     for excite in (False, True):
         states, groups = [], []

@@ -90,6 +90,40 @@ class TestMirrorOutput(unittest.TestCase):
         assert text.count('  Barrier ') == 2
         assert text.count('  Well ') == 3
 
+    def test_pes_uses_matching_scan_energy_for_both_product_wells_and_eckart(self):
+        import shutil
+        from kinbot.pes import create_mess_input
+        p, q, ts, reaction = structural_transfer()
+        Path('me').mkdir()
+        par = dict(self.par, pes=1, smiles='[C](C)(CC)CCC', mult=2)
+        MESS(par, p).write_input(None)
+        for directory in (p.name, 'scan'):
+            Path(directory).mkdir()
+        for file in Path('.').glob('*.mess'):
+            shutil.copyfile(file, Path(p.name, file.name))
+        product = Path(p.name, q.name + '_0000.mess')
+        text = product.read_text()
+        masses = ','.join(['0'] * q.natom)
+        marker = f'! kinbot_well_theory test_method {masses}\n'
+        # The second calculation has a 0.1 kcal/mol higher E+ZPE for the same
+        # minimum. The two reflected barriers must use its well depth.
+        rotor = 'Rotor Hindered\n Potential[kcal/mol] 3\n 0.0 1.0 2.0\n End\n'
+        model = text.replace('! kinbot_population', marker + '! kinbot_population').replace(
+            'ElectronicLevels', rotor + ' ElectronicLevels')
+        delta = .1 / constants.AUtoKCAL
+        model = model.replace(marker, marker + f'! kinbot_well_hartree {q.energy + delta} {q.zpe}\n')
+        Path('scan', product.name).write_text(model)
+        reference = ([(str(atom), '0') for atom in q.atom], q.geom, q.energy, q.zpe, 'test_method')
+        for paths in ((p.name, 'scan'), ('scan', p.name)):
+            create_mess_input(par, [p.name, q.name], [], [[p.name, ts.name, [q.name], 30.]],
+                [], [], {p.name: 0., q.name: -5.}, {}, {p.name: p.name, q.name: p.name},
+                p.mass, False, rotor_references={q.name: reference}, well_directories=paths)
+            result = Path('me/mess_0000.inp').read_text()
+            assert result.count('Rotor Hindered') == 2
+            import re
+            assert len(re.findall(r'ZeroEnergy\[kcal/mol\]\s+-4.9\b', result)) == 2
+            assert len(re.findall(r'WellDepth\[kcal/mol\]\s+34.9\b', result)) == 2
+
     def test_termolecular_dummy_keeps_configured_population_annotation(self):
         p,q,ts,reaction=structural_transfer()
         fragments=[q,peroxy('[H]'),peroxy('[H]')]
@@ -279,3 +313,42 @@ def test_global_reflection_may_reverse_the_same_enantiomerization_channel():
     records = writer_members(ts)
     assert len(records) == 2
     assert all(record.remaining_optical_weight == 1. for record in records.values())
+
+
+def test_single_conformer_rotor_reuse_in_both_well_orders_and_pes(tmp_path):
+    from kinbot.well_rotors import select_pes_rotor
+    header = (' Well {name}\n! kinbot_population {identity}\n'
+              '! kinbot_well_theory uma_medium 0,0\n'
+              '! kinbot_well_hartree -1.1 0.01\n Geometry[angstrom] 2\n'
+              ' O 1.0 0.0 0.0\n H 0.0 0.0 0.0\n')
+    harmonic = header.format(name='r', identity='R S') + ' ZeroEnergy[kcal/mol] -5.0\n End\n'
+    scanned = (header.format(name='s', identity='S R') +
+               ' Rotor Hindered\n Potential[kcal/mol] 3\n0.0 1.0 2.0\n End\n'
+               ' ZeroEnergy[kcal/mol] -4.9\n End\n')
+    for order in ((harmonic, scanned), (scanned, harmonic)):
+        contents = 'Model\n' + ''.join(order) + 'End ! end kinetics\n'
+        text = complete_mirror_channels(contents)
+        assert text.count('Rotor Hindered') == text.count('ZeroEnergy[kcal/mol] -4.9') == 2
+        assert '0.0 2.0 1.0' in text
+        assert complete_mirror_channels(text) == text
+    dirs = [tmp_path/'A', tmp_path/'B', tmp_path/'C']
+    for directory in dirs:
+        directory.mkdir()
+    # A second PES directory can supply a scan for this same configured well.
+    opposite = scanned
+    scanned = scanned.replace('S R', 'R S')
+    (dirs[0]/'alcohol.mess').write_text(harmonic)
+    (dirs[1]/'alcohol.mess').write_text(scanned)
+    (dirs[2]/'alcohol.mess').write_text(scanned.replace('uma_medium', 'uma_small').replace('-1.1 ', '-2.0 '))
+    reference = ([('O','0'), ('H','0')], [[1.,0.,0.], [0.,0.,0.]], -1.101, .009, 'uma_medium')
+    for order in (dirs, dirs[::-1]):
+        block, shift = select_pes_rotor(harmonic, 'alcohol.mess', order, reference, use_l3=False)
+        assert block == scanned
+        np.testing.assert_allclose(shift, .002)
+        _, shift = select_pes_rotor(harmonic, 'alcohol.mess', order, reference, use_l3=True)
+        np.testing.assert_allclose(shift, .001)
+    (dirs[1]/'alcohol.mess').write_text(opposite)
+    assert select_pes_rotor(harmonic, 'alcohol.mess', dirs, reference, use_l3=False) == (harmonic, 0.)
+    (dirs[1]/'alcohol.mess').write_text(scanned)
+    different = (reference[0], [[2.,0.,0.], [0.,0.,0.]], *reference[2:])
+    assert select_pes_rotor(harmonic, 'alcohol.mess', dirs, different, use_l3=False) == (harmonic, 0.)

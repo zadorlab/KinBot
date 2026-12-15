@@ -12,7 +12,7 @@ import numpy as np
 
 from kinbot import constants
 from kinbot.bimol_mess import BimolecularMESS
-from kinbot.bimol_two_ts import header, read_rates, read_states, variational
+from kinbot.bimol_two_ts import header, read_rates, read_states, state_input, variational
 from tests.test_bimol_mess import ABSTRACTION, add_complex, methanol_records, parameters
 
 
@@ -173,6 +173,23 @@ class TestTwoTSSelection(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('mess') and shutil.which(ABSTRACTION), 'MESS executables required')
 class TestTwoTSMESS(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Older MESS builds print rate constants but omit the barrier state counts.
+        # Probe a single H2 rotor so a failed rate calculation still fails its test.
+        rotor = ('RRHO\nGeometry[angstrom] 2\nH 0 0 0\nH 0 0 0.74\n'
+                 'Core RigidRotor\nSymmetryFactor 2\nEnd\n'
+                 'Frequencies[1/cm] 1\n4400\nZeroEnergy[kcal/mol] 0\n'
+                 'ElectronicLevels[1/cm] 1\n0 1\nEnd')
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / 'probe.inp').write_text(state_input('probe', [rotor], 2., (0, 200, 10), 10.))
+            subprocess.run(['mess', 'probe.inp'], cwd=path, check=True, capture_output=True)
+            tables = (path / 'probe.micro').read_text()
+            if ('microcanonical number of states:' not in tables
+                    and 'state density, microcanonical rate constants:' in tables):
+                raise unittest.SkipTest('Needs MESS 2026.9.4 or a build that prints barrier state counts.')
+
     def test_reversing_reaction_preserves_rates_and_outer_selection(self):
         with TemporaryDirectory() as directory, workdir(Path(directory)):
             par = parameters(directory)

@@ -240,6 +240,8 @@ class ProfiledQuantumChemistry:
         self.legacy = QuantumChemistry(par, profile_backend=True)
         for level, backend in self.backends.items():
             backend.theory_level = level
+            if par.get('bimol'):
+                backend.theory_profile = self.profiles[level]
             backend.optimizer = self.profiles[level].optimizer
             if backend.use_sella or backend.qc == 'fc':
                 backend.par['sella_kwargs'].setdefault('internal', True)

@@ -67,7 +67,7 @@ with open('{label}_sella.log', 'a') as handle:
     handle.write('done\n')
 
 if success:
-    prod_kwargs = {prod_kwargs}
+{endpoint_symmetry_breaking}    prod_kwargs = {prod_kwargs}
     if '{Code}' == 'ORCA':
         prod_kwargs['profile'] = kwargs['profile']
 
@@ -90,6 +90,7 @@ if success:
             raise RuntimeError
     except (RuntimeError, ValueError):
         try:
+            mol.positions = perturb_geometry(mol.positions)
             sella_kwargs['internal'] = 1 - sella_kwargs['internal']
             opt = Sella(mol,
                         order=0,

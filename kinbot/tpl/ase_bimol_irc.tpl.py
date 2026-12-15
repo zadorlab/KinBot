@@ -19,11 +19,16 @@ frag_a = StationaryPoint('frag_a', {charge_a}, {mult_a}, atom={atom_a},
                          geom=np.array({geom_a}, dtype=float))
 frag_b = StationaryPoint('frag_b', {charge_b}, {mult_b}, atom={atom_b},
                          geom=np.array({geom_b}, dtype=float))
+isotopes_a, isotopes_b = {isotope_labels}
+if any(isotopes_a) or any(isotopes_b):
+    frag_a.isotopes, frag_b.isotopes = isotopes_a, isotopes_b
 frag_a.characterize()
 frag_b.characterize()
 species = StationaryPoint('bimolecular', {charge}, {mult}, atom={atom},
                           geom=geom, fragA=frag_a, fragB=frag_b)
 
+if any(isotopes_a) or any(isotopes_b):
+    species.isotopes = isotopes_a + isotopes_b
 try:
     calculator = create_calculator(
         '{l0_qc}', '{calculator_module}', '{calculator_class}',

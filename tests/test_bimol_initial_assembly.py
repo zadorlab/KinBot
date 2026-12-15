@@ -134,7 +134,7 @@ def test_controller_passes_configured_clearance_before_starting_qc(tmp_path, mon
     def stop_before_qc(par):
         raise BeforeQC
 
-    monkeypatch.setattr(kb, 'StationaryPoint', capture)
+    monkeypatch.setattr(bimol, 'StationaryPoint', capture)
     monkeypatch.setattr(kb, 'QuantumChemistry', stop_before_qc)
     monkeypatch.setattr('sys.argv', ['kinbot', str(input_file)])
     with pytest.raises(BeforeQC):

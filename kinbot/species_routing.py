@@ -43,6 +43,17 @@ def routing_name(species):
     return str(routing_key(species))
 
 
+def conformer_name(species, bimol=False):
+    """Keep generated-product conformers in their original atom order.
+
+    Two additions can make the same molecule with different atom numbering.
+    Their atom-indexed conformer jobs must follow their own product record.
+    """
+    if bimol and getattr(species, 'bimol_product_job', None):
+        return species.bimol_product_job
+    return species.name if species.wellorts else routing_name(species)
+
+
 def mess_filename(key, iteration):
     """Keep complete network keys in content without overlong file components."""
     stem = str(key)

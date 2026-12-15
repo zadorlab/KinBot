@@ -84,7 +84,13 @@ class IRC:
                                    self.rxn.species.mult,
                                    atom=self.rxn.species.atom,
                                    geom=geom)
+            if hasattr(self.rxn.species, 'isotopes'):
+                temp.isotopes = list(self.rxn.species.isotopes)
             temp.characterize()
+            if self.par['bimol'] and hasattr(self.rxn, 'cycloaddition'):
+                # Dipole charges can change during ring closure. Copy the
+                # labels for the identified side, not the TS charge pattern.
+                self.rxn.label_endpoint(temp)
 
             st_pts[i] = temp
             if self.par['bimol']:
@@ -118,6 +124,7 @@ class IRC:
                                            self.par.get('optical_population', 'specified'))
                 if matches:
                     ini_well_hits += 1
+                    ini_well_hit = i
                 else:
                     prod_hit = i  # this leaves the possibility of a chirality changing reaction
 
@@ -132,6 +139,14 @@ class IRC:
             left = ini_well_hit if connected else min(
                 range(2), key=lambda i: (identities[i]['id'], tuple(st_pts[i].bond01.ravel())))
             right = 1 - left
+            target = getattr(self.rxn, 'expected_cycloadduct', None)
+            if connected and product_matches_expected and target is not None:
+                # Opening an endo ring can reach its exo diastereomer. Keep
+                # that pathway under the configuration its IRC actually found.
+                reflected = (self.par.get('optical_population') == 'racemic'
+                             and identities[left]['id'] != reference_identity['id'])
+                key = 'mirror_id' if reflected else 'id'
+                product_matches_expected = identities[right]['id'] == target.get(key)
             if not connected:
                 product_matches_expected = False
                 logger.info('Retaining %s between its observed IRC endpoints; '
@@ -153,6 +168,7 @@ class IRC:
             return 0
         else:
             logger.info('\tIRCs successful for {}'.format(instance_name))
+            self.rxn.irc_reactant = st_pts[ini_well_hit]
             return st_pts[prod_hit]
 
     def problem_in_geom(self, geom):
@@ -249,8 +265,15 @@ class IRC:
                     template_file = f'{kb_path}/tpl/ase_sella_irc.tpl.py'
             else:
                 template_file = f'{kb_path}/tpl/ase_{self.qc.qc}_irc.tpl.py'
+            endpoint_symmetry_breaking = ''
+            if self.par['bimol']:
+                indent = '' if self.qc.qc == 'fc' and not self.qc.use_sella else '    '
+                endpoint_symmetry_breaking = (
+                    f'{indent}from kinbot.geometry import perturb_geometry\n'
+                    f'{indent}mol.positions = perturb_geometry(mol.positions)\n')
             template = open(template_file, 'r').read()
             template = template.format(label=irc_name,
+                                       endpoint_symmetry_breaking=endpoint_symmetry_breaking,
                                        frequency_mode=self.qc.frequency_mode,
                                        optimizer=self.qc.optimizer,
                                        profiled=self.qc.theory_level is not None,

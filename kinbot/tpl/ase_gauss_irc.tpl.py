@@ -91,7 +91,7 @@ with open(logfile, 'a') as f:
     f.write('done\n')
 
 if success:
-    label = '{label}_prod'
+{endpoint_symmetry_breaking}    label = '{label}_prod'
     logfile = '{label}_prod.log'
     # start the product optimization
     prod_kwargs = {prod_kwargs}

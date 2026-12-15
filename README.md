@@ -126,6 +126,71 @@ retained. Unspecified stereochemistry selects one reproducible starting
 structure; it does not request all stereoisomers. Supply coordinates to select
 a particular cumulene orientation. Coordinate inputs are not changed.
 
+### Bimolecular radical addition
+
+Use `examples/bimol_addition/ethene_oh.json` and supply your theory profiles
+and machine settings. Select `bimol_families: ["R_Addition_MultipleBond"]`
+for radical addition to double or triple bonds. Equivalent attachments are
+grouped; both attack faces and distinct product configurations are retained.
+The default `bimol_addition_search: "auto"` tries reverse beta scission, then
+forward forces, then warns before assigning PST to a stable intended product
+whose entrance saddle was not found. Use `"scission"` or `"force"` to select
+only that search.
+Add `"barrierless"` to that family list to try unforced approaches from
+separated reactants before searching for saddles. KinBot submits one
+optimization per distinct orientation. `queue_job_limit` limits submissions
+by counting all queued or running jobs for the user. `ppn` sets the requested
+cores per job. KinBot tries every selected orientation, including those
+remaining after a product is found.
+The search retains covalent adducts and reactions giving separate molecules,
+including H transfer. Once KinBot validates a barrierless channel, it skips
+new saddle searches for those same products and still tries other product
+configurations and spins.
+See `RELEASE_NOTES.md` for the search procedure and rate approximations.
+Use `pes input.json` to continue reaction searches from associated molecules.
+The initial worker keeps both reactants; each optimized adduct receives an
+ordinary molecular search with the same theory profiles.
+
+For cycloadditions, select `Diels_alder_addition`, `r32_cycloaddition`,
+`r22_cycloaddition`, `r12_cycloaddition`, or `cheletropic_addition` in
+`bimol_families`. KinBot builds cyclic products, samples distinct reacting
+faces and orientations, and searches their reverse reactions at L1.
+These families include Diels–Alder addition to alkenes or alkynes,
+1,3-dipolar addition, four- and three-membered-ring formation, and
+cheletropic SO2 addition. With `conformer_search: 0`, one geometry per
+distinct product configuration starts its L1 optimization and reverse search.
+With `conformer_search: 1`, KinBot also searches the product's ring and
+torsional conformers. Each mapped reverse reaction starts from the one L1
+structure selected by KinBot's ordinary conformer search. The same procedure
+applies to reverse beta-scission searches for radical pi-bond additions.
+Final IRC endpoints identify the actual reaction, including an
+unexpected product. Failed cycloaddition searches do not receive PST rates.
+The inputs in `examples/bimol_cycloaddition` search for stationary points.
+Choose theory profiles and execution settings for your system. To also
+calculate rates, set `me` and `run_me` to 1 and supply the Lennard-Jones
+collision diameter `sigma` (Å) and well depth `epsilon` (K by default)
+for the reacting complex.
+
+For an ordinary unimolecular run starting from a five-membered ring, select
+`"families": ["r32_cycloaddition"]` to search for retro-1,3-dipolar
+cycloaddition. The default `"all"` family selection includes this search.
+
+### Carbene insertion into X–H bonds
+
+Select `carbene_insertion` in `bimol_families` for a neutral singlet carbene
+with two single-bonded substituents on carbon. KinBot runs `barrierless` first.
+For each distinct product still missing, it replaces X–H with X–C and C–H,
+optimizes the product at L1, and opens those bonds from the selected product
+conformer. For H₂ it uses the existing 1,1-H₂ elimination
+search. The IRC identifies the reactants and products of each saddle. An
+unsuccessful insertion search receives no assumed capture rate.
+
+For triplet methylene, use `abstraction` for H transfer and
+`R_Addition_MultipleBond` for radical addition to a multiple bond. Set the
+fragment and total multiplicities for the surface of interest. For example,
+triplet CH₂ + ethene can give the open triplet •CH₂–CH₂–CH₂•.
+These searches follow one spin surface.
+
 ### Product complexes in MESS
 
 `me_skip_vdW` controls the final MESS network in both a single-well search and

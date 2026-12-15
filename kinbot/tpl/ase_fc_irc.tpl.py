@@ -68,7 +68,7 @@ with open('{label}_sella.log', 'a') as f:
 #prod_kwargs = {prod_kwargs}
 
 # sella
-sella_kwargs = {sella_kwargs}
+{endpoint_symmetry_breaking}sella_kwargs = {sella_kwargs}
 opt = Sella(mol, 
             order=0, 
             trajectory='{label}_prod.traj', 

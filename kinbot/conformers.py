@@ -1,4 +1,4 @@
-from kinbot.species_routing import routing_key, routing_name
+from kinbot.species_routing import routing_key, routing_name, conformer_name
 import os
 import re
 import random
@@ -478,6 +478,13 @@ class Conformers:
                     status[i] = self.test_conformer(i)[1]
             # problem: if the first sample has 2 imaginary frequencies, what to do then?
             if all([si >= 0 for si in status]):
+                ring_job = (getattr(self.species, 'cycloadduct_minimum_job', None)
+                            if self.bimol and not self.semi_emp else None)
+                if ring_job:
+                    # This mapped ring already passed the L1 minimum checks.
+                    # Include it once in selection and MC counting, keeping
+                    # the stored number of ordinary conformer jobs unchanged.
+                    status = [*status, 0]
                 if not self.species.wellorts:
                     lowest_job = f'{name}_well'
                 else:
@@ -524,12 +531,12 @@ class Conformers:
                     return 1, lowest_conf, lowest_e_geom, last_row.data.get('energy') * constants.EVtoHARTREE,\
                            final_geoms, totenergies, frequencies, status
 
-                for ci in range(self.conf):
+                for ci in range(self.conf + bool(ring_job)):
                     if status[ci] == 0:  # this is a valid confomer
                         add = ''
                         if self.semi_emp:
                             add = 'semi_emp_'
-                        job = self.get_job_name(ci, add=add)
+                        job = ring_job if ci == self.conf else self.get_job_name(ci, add=add)
                         if self.strict_counting and not self.semi_emp:
                             rows = list(self.db.select(name=job))
                             data = rows[-1].data if rows else {}
@@ -641,7 +648,7 @@ class Conformers:
                 if self.species.wellorts:
                     *_, l1_last_row = self.db.select(name=self.species.name)
                 else:
-                    *_, l1_last_row = self.db.select(name=f'{routing_name(self.species)}_well')
+                    *_, l1_last_row = self.db.select(name=f'{name}_well')
                 l1energy = l1_last_row.data.get('energy') * constants.EVtoHARTREE
                 l1energy += l1_last_row.data.get('zpe')
                 parent_allowed = configured_geometry_allowed(
@@ -649,7 +656,11 @@ class Conformers:
                 if not parent_allowed and not np.isfinite(lowest_energy) and accepted_hir is None:
                     from kinbot.stereo_routing import StereoRoutingError
                     raise StereoRoutingError(f'No valid conformer or compatible parent for {name}.')
-                if parent_allowed and (not np.isfinite(lowest_energy) or not any([abs(en - l1energy) < self.diffthrs * constants.KCALtoHARTREE for en in totenergies])): # 0.1 kcal/mol
+                keep_parent = not np.isfinite(lowest_energy) or not any(
+                    abs(en - l1energy) < self.diffthrs * constants.KCALtoHARTREE for en in totenergies)
+                if ring_job:
+                    keep_parent = l1energy < lowest_energy + lowest_zpe
+                if parent_allowed and keep_parent:
                     if self.print_warning:
                         logger.warning(f'\tNone of {self.species.name} '
                                        'conformers has the same energy as its '
@@ -860,10 +871,7 @@ class Conformers:
         r = ''
         if ring:
             r = 'r'
-        if self.species.wellorts:
-            ff = open('conf/' + self.species.name + r + '.xyz', 'w')
-        else:
-            ff = open('conf/' + routing_name(self.species) + r + '.xyz', 'w')
+        ff = open('conf/' + str(self.get_name()) + r + '.xyz', 'w')
         for i, st in enumerate(status):
             s = str(self.species.natom) + '\n'
             s += 'energy = ' + str(energies[i]) + '\n'
@@ -875,11 +883,9 @@ class Conformers:
         ff.close()
 
     def get_name(self):
-        if self.species.wellorts:
-            name = self.species.name
-        else:
-            name = routing_key(self.species)
-        return name
+        if self.bimol and getattr(self.species, 'bimol_product_job', None):
+            return conformer_name(self.species, True)
+        return self.species.name if self.species.wellorts else routing_key(self.species)
 
     def log_ext(self, job):
         """Extension of the output file that marks a finished job of this backend."""

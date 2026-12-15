@@ -67,3 +67,58 @@ def h2_cation_reference(mol, model):
             'energy': energy_hartree / constants.EVtoHARTREE,
             'frequencies': np.array([stretch_cm]), 'zpe': zpe_hartree,
             'hess': np.block([[block, -block], [-block, block]])}
+
+
+def constrained_ts_step(mol, fixed, label, sella_kwargs, *, propagate_errors=False):
+    """Relax the trial geometry with the reaction family's specified constraints."""
+    from ase.io import read, write
+    from sella import Constraints, Sella
+    from kinbot.utils import too_far
+    start = mol.positions.copy()
+    constraints = Constraints(mol)
+    for indices in fixed:
+        indices = [index - 1 for index in indices]
+        if len(indices) == 2:
+            constraints.fix_bond(indices)
+        elif len(indices) == 3:
+            constraints.fix_angle(indices)
+        elif len(indices) == 4:
+            constraints.fix_dihedral(indices)
+        else:
+            raise ValueError(f'Unexpected constraint: {indices}')
+    opt = Sella(mol, order=0, constraints=constraints, trajectory=label+'.traj',
+                logfile=label+'_sella.log', **sella_kwargs)
+    try:
+        opt.run(fmax=0.1, steps=100)
+    except Exception:
+        if propagate_errors:
+            raise
+    write(label+'.xyz', read(label+'.traj', index=':'), format='xyz')
+    energy = mol.get_potential_energy()
+    del mol.calc.results['forces']
+    if not mol.positions.any() or too_far(mol.positions):
+        mol.positions = start
+    return energy
+
+
+def remaining_beta_steps(mol, reverse, label, sella_kwargs):
+    """Use the same fixed-composition calculator for the rest of this bond cut."""
+    import numpy as np
+    from kinbot.reac_family import prepare_constraints
+    from kinbot.reactions.reac_R_Addition_MultipleBond import RAdditionMultipleBond
+    from kinbot.stationary_pt import StationaryPoint
+    from kinbot.utils import get_unique_list_of_lists
+
+    product = StationaryPoint(label, mol.info['charge'], mol.info['spin'],
+        atom=mol.get_chemical_symbols(), geom=np.asarray(reverse['product_geom']))
+    product.characterize()
+    product.bond = np.asarray(reverse['bond'])
+    reaction = RAdditionMultipleBond(product, None, {}, reverse['instance'], label)
+    reaction.reactant_bond = np.asarray(reverse['fixed_bonds'])
+    for step in range(1, reaction.max_step):
+        _, geom, fix, _, _ = prepare_constraints(reaction, step, mol.positions.copy())
+        mol.positions = geom
+        mol.calc.reset()
+        energy = constrained_ts_step(mol, get_unique_list_of_lists(fix),
+            label, sella_kwargs, propagate_errors=True)
+    return energy

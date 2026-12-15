@@ -137,6 +137,8 @@ def _run_irc_worker(tmp_path, monkeypatch, outputs, bimol=True):
             'Ordinary Gaussian IRCs must retain their previous endpoint recovery.')))
     template = Path(kb_path, 'tpl', 'ase_gauss_irc.tpl.py').read_text()
     script = template.format(working_dir=tmp_path, label='irc', atom=['H', 'H'], bimol=bimol,
+        endpoint_symmetry_breaking=('    from kinbot.geometry import perturb_geometry\n'
+            '    mol.positions = perturb_geometry(mol.positions)\n' if bimol else ''),
         geom=[[0., 0., 0.], [0., 0., 1.5]], qc_command='unused',
         kwargs=dict(label='irc', charge=0, mult=1, geom='AllCheck', guess='Read',
                     irc='RCFC,reverse,MaxPoints=60,StepSize=20,MaxCycle=50'),
@@ -164,7 +166,9 @@ def test_successful_retry_uses_accepted_point_for_endpoint(tmp_path, monkeypatch
         [('Error termination\n', True), (_irc_point(.2), False)])
     assert len(calls) == 3
     assert calls[-1][0]['label'] == 'irc_prod'
-    assert calls[-1][1][0, 2] == .2
+    assert rows[0][0][0, 2] == .2
+    assert not np.array_equal(calls[-1][1], rows[0][0])
+    assert np.max(np.linalg.norm(calls[-1][1] - rows[0][0], axis=1)) <= .01000001
     assert rows[0][1]['data']['irc_completed'] is True
     assert rows[-1][1]['data']['status'] == 'normal'
 
@@ -173,7 +177,9 @@ def test_partial_irc_uses_last_accepted_point_not_failed_trial(tmp_path, monkeyp
     calls, rows = _run_irc_worker(tmp_path, monkeypatch,
         [(_irc_point(.1) + _irc_point(.2) + 'CURRENT STRUCTURE\ntruncated\n', True)])
     assert len(calls) == 2
-    assert calls[-1][1][0, 2] == .2
+    assert rows[0][0][0, 2] == .2
+    assert not np.array_equal(calls[-1][1], rows[0][0])
+    assert np.max(np.linalg.norm(calls[-1][1] - rows[0][0], axis=1)) <= .01000001
     assert rows[0][1]['data']['irc_completed'] is False
     assert rows[0][1]['data']['irc_accepted_points'] == 2
     assert 'energy' not in rows[0][1]['data']

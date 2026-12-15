@@ -40,6 +40,20 @@ def chemical_graph(species):
     charges = getattr(species, 'formal_charges', [0] * n)
     changes = reaction_bond_changes(species)
     graph = nx.Graph()
+    endpoints = getattr(species, 'irc_symmetry_endpoints', ())
+    if endpoints:
+        sides = [chemical_graph(point) for point in endpoints]
+        for index in range(n):
+            # The saddle can carry an isotope label absent from the two IRC structures.
+            # A rotation of CH2D cannot exchange its D with either H.
+            side_labels = tuple(sorted(side.nodes[index]['label'] for side in sides))
+            graph.add_node(index, label=(int(isotopes[index]), side_labels))
+        for i, j in set(sides[0].edges) | set(sides[1].edges):
+            # The graph prunes impossible matches. The full endpoint resonance
+            # structures below decide whether one permutation fits both sides.
+            orders = tuple(sorted(side.get_edge_data(i, j, {}).get('label', ()) for side in sides))
+            graph.add_edge(i, j, label=(orders, int(changes[i, j])), order=int(bond[i][j]))
+        return graph
     for index, atom in enumerate(atoms):
         graph.add_node(index, label=(atom, int(isotopes[index]), int(charges[index]),
                        tuple(sorted(int(rad[index]) for rad in radicals))))
@@ -113,24 +127,34 @@ def reaction_atom_labels(species):
     if reaction_bond_changes(species) is None:
         return species.atomid
     orbits = graph_equivalence_classes(species)
+    if getattr(species, 'irc_symmetry_endpoints', ()):
+        return orbits
     classes = {}
     return [classes.setdefault((atomid, orbit), len(classes))
             for atomid, orbit in zip(species.atomid, orbits)]
 
 
+def _electronic_states(species, order):
+    matrices = list(getattr(species, 'bonds', ())) or [species.bond]
+    radicals = list(getattr(species, 'rads', ()))
+    return {tuple(np.asarray(matrix)[np.ix_(order, order)].ravel()) +
+            tuple(np.asarray(radicals[i])[order] if i < len(radicals) else ())
+            for i, matrix in enumerate(matrices)}
+
+
+def electronic_states(species, order):
+    """Keep bond orders, radicals and charges correlated on each IRC endpoint."""
+    endpoints = getattr(species, 'irc_symmetry_endpoints', ())
+    if endpoints:
+        return frozenset((tuple(np.asarray(getattr(point, 'formal_charges', [0] * len(order)))[order]),
+                          frozenset(_electronic_states(point, order))) for point in endpoints)
+    return _electronic_states(species, order)
+
+
 def _preserves_resonance(species, order):
-    matrices = list(getattr(species, 'bonds', []))
-    radicals = list(getattr(species, 'rads', []))
-    if not matrices:
+    if not len(getattr(species, 'bonds', ())) and not getattr(species, 'irc_symmetry_endpoints', ()):
         return True
-    # Per-edge order sets are only a pruning aid: preserve their correlations.
-    states = {tuple(np.asarray(matrix).ravel()) +
-              tuple(radicals[i] if i < len(radicals) else [])
-              for i, matrix in enumerate(matrices)}
-    mapped = {tuple(np.asarray(matrix)[np.ix_(order, order)].ravel()) +
-              tuple(np.asarray(radicals[i])[order] if i < len(radicals) else [])
-              for i, matrix in enumerate(matrices)}
-    return mapped == states
+    return electronic_states(species, list(range(len(order)))) == electronic_states(species, order)
 
 
 def proper_rmsd(left, right):

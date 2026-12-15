@@ -176,17 +176,24 @@ def _main():
     msg = 'Starting the PES search at {}'.format(datetime.datetime.now())
     logger.info(msg)
 
-    well0 = StationaryPoint('well0',
-                            par['charge'],
-                            par['mult'],
-                            smiles=par['smiles'],
-                            structure=par['structure'])
-    well0.characterize()
-    apply_input_reference(well0, par)
-    log_input_stereochemistry(well0, par, logger)
-    if no_kinbot:
-        ensure_current_run(routing_name(well0))
-    write_input(input_file, well0, par['barrier_threshold'], par['barrier_threshold_L2'], os.getcwd(), par['me'])
+    if par['bimol']:
+        from kinbot.bimol import prepare_reactants
+        well0 = prepare_reactants(par)
+        if no_kinbot:
+            ensure_current_run(routing_name(well0))
+        write_bimolecular_input(input_file, well0, par)
+    else:
+        well0 = StationaryPoint('well0',
+                                par['charge'],
+                                par['mult'],
+                                smiles=par['smiles'],
+                                structure=par['structure'])
+        well0.characterize()
+        apply_input_reference(well0, par)
+        log_input_stereochemistry(well0, par, logger)
+        if no_kinbot:
+            ensure_current_run(routing_name(well0))
+        write_input(input_file, well0, par['barrier_threshold'], par['barrier_threshold_L2'], os.getcwd(), par['me'])
 
     # add the initial well to the chemids
     with open('chemids', 'w') as f:
@@ -322,21 +329,37 @@ def _main():
                 f.write('\n'.join(summary_lines) + '\n')
             time.sleep(1)
 
-    # delete skipped jobs from the jobs before sending to postprocess
-    jobs = [job for job in jobs if not matches_name(job, par['skip_chemids'])]
-
-    # only keep the jobs we wanted
-    # this was commented - we want to also see the outgoing wells
     if 'none' not in par['keep_chemids']:
         jobs = par['keep_chemids']
+    # A skipped adduct was never searched, even if it also appears in the keep list.
+    if par['bimol'] or 'none' in par['keep_chemids']:
+        jobs = [job for job in jobs if not matches_name(job, par['skip_chemids'])]
 
     if not jobs:
         raise PESInputError('No wells remain after applying the requested species selection.')
-    first = jobs[0]
-    if not os.path.isfile(f'{first}/summary_{first}.out'):
-        raise PESInputError(f'KinBot did not complete the first well {first}. '
-                            f'Inspect {first}/kinbot.log before rerunning PES.')
-    postprocess(par, jobs, task, names, well0.mass)
+    # A converged adduct can have a well energy before its reaction search finishes.
+    required_summaries = jobs if par['bimol'] else jobs[:1]
+    for job in required_summaries:
+        if not os.path.isfile(f'{job}/summary_{job}.out'):
+            raise PESInputError(f'Missing reaction summary for {job}. '
+                                f'Inspect {job}/kinbot.log before rerunning PES.')
+    if par['bimol']:
+        # The initial pair has its own capture model. Ordinary PES reads wells
+        # with scalar charge/spin and must not read that pair as one molecule.
+        jobs = [job for job in jobs if job != routing_name(well0)]
+        logger.info('Initial bimolecular network and rates remain in %s; '
+                    'subsequent molecular reactions are processed separately.',
+                    routing_name(well0))
+        if jobs:
+            saved = Parameters(os.path.join(jobs[0], jobs[0] + '.json')).par
+            child_par = deepcopy(par)
+            _molecular_profiles(child_par)
+            for key in ('structure', 'smiles', 'charge', 'mult', 'stereo_reference',
+                        'optical_population', 'barrier_threshold', 'barrier_threshold_L2'):
+                child_par[key] = saved[key]
+            postprocess(child_par, jobs, task, names, well0.mass, bimol_continuation=True)
+    else:
+        postprocess(par, jobs, task, names, well0.mass)
     # make molpro inputs for all keys above
     # place submission script in the directory for offline submission
     # read in the molpro energies for the keys in the above three dicts
@@ -354,15 +377,86 @@ def _main():
         pass
 
 
+def write_bimolecular_input(input_file, species, par):
+    """Preserve two fragments for the first PES worker, unlike molecular children."""
+    from kinbot.species_routing import same_species
+    from kinbot.bimol import prepare_reactants
+    from kinbot.stereo_routing import StereoRoutingError
+
+    directory = prepare_pes_directory(os.getcwd(), species)
+    filename = directory / (routing_name(species) + '.json')
+    validate_theory_restart(par, directory)
+    if filename.exists():
+        previous = prepare_reactants(Parameters(filename).par)
+        if (previous.mult != species.mult or any(
+                old.charge != new.charge or old.mult != new.mult
+                or not same_species(old, new)
+                for old, new in zip((previous.fragA, previous.fragB),
+                                    (species.fragA, species.fragB)))):
+            raise StereoRoutingError(f'{filename}: the initial reactant pair changed.')
+    parameters = deepcopy(par)
+    parameters.update(title=routing_name(species), pes=1, input_file=str(input_file))
+    if par['me'] in (1, 2):
+        # Parameters has converted epsilon to inverse centimetres. Record
+        # that unit so workers do not convert the collision energy again.
+        parameters['epsilon_unit'] = 'cm-1'
+    # This initial worker owns the bimolecular rate calculation. Descendant
+    # wells retain ordinary PES's me=2 files for later network assembly.
+    with open(filename, 'w') as handle:
+        json.dump(parameters, handle, indent=4, sort_keys=True)
+
+
+def add_well(input_file, parent, product, par, input_product=None):
+    """Queue an optimized molecule using its energy to set the search limit.
+
+    Existing reactions can retain their original starting geometry through
+    input_product; associations use the final optimized geometry directly.
+    """
+    if not par.get('pes'):
+        return False
+    import fcntl
+
+    name = routing_name(product)
+    relative_energy = (product.energy + product.zpe - parent.energy
+                       - parent.zpe) * constants.AUtoKCAL
+    if par['barrier_threshold_L2'] and par['high_level']:
+        threshold, threshold_l2 = None, par['barrier_threshold_L2'] - relative_energy
+    else:
+        threshold, threshold_l2 = par['barrier_threshold'] - relative_energy, None
+    root = os.path.dirname(os.getcwd())
+    # A bimolecular search and a molecular descendant can discover the same
+    # molecule concurrently. Both must hold the existing list's lock until
+    # its input has been prepared and its name appended.
+    with open(os.path.join(root, 'chemids'), 'r+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        jobs = handle.read().splitlines()
+        if name in jobs:
+            return False
+        while True:
+            try:
+                write_input(input_file, input_product if input_product is not None else product,
+                            threshold, threshold_l2, root, par['me'])
+                handle.seek(0, os.SEEK_END)
+                handle.write(name + '\n')
+                handle.flush()
+                break
+            except IOError:
+                time.sleep(1)
+    logging.getLogger('KinBot').info(
+        'Added molecule %s to the PES search (relative E + ZPE %.2f kcal/mol).',
+        name, relative_energy)
+    return True
+
+
 def get_wells(job):
     """
-    Read the summary file and add the wells to the chemid list
+    Add discovered molecules from reaction summaries and association records
     """
     ensure_current_run(job)
     try:
         summary = open(job + '/summary_' + job + '.out', 'r').readlines()
-    except:
-        return 0
+    except OSError:
+        summary = []
     with open('chemids', 'r') as f:
         jobs = f.read().split('\n')
     jobs = [ji for ji in jobs if ji != '']
@@ -380,12 +474,46 @@ def get_wells(job):
                     prod[0] not in jobs and
                     prod[0] not in new_wells):
                 new_wells.append(prod[0])
+    # Association summaries have no saddle column. Read their actual product
+    # states from the existing network instead of pretending they are TS rows.
+    network_file = os.path.join(job, 'bimol_network.json')
+    if os.path.isfile(network_file):
+        from kinbot.stereo_routing import guard_pes_input
+        with open(network_file) as handle:
+            network = json.load(handle)
+        nodes = {node['id']: node for node in network['nodes']}
+        for association in network.get('associations', []):
+            product = nodes[association['product']]
+            if product['kind'] != 'well':
+                # As for ordinary separated products, retain the complete
+                # channel without launching a fragment-only PES search.
+                continue
+            data = product['stationary_point']
+            point = StationaryPoint('association product', data['charge'], data['mult'],
+                atom=data['atom'], geom=np.asarray(data['geometry']))
+            point.characterize()
+            scope = data['thermochemistry'].get('optical_population_scope') or {}
+            apply_input_reference(point, dict(stereo_reference=scope.get('identity'),
+                                             optical_population=scope.get('population', 'specified')))
+            name = routing_name(point)
+            filename = os.path.join(name, name + '.json')
+            if not os.path.isfile(filename):
+                logging.getLogger('KinBot').warning(
+                    'Association product %s has no prepared PES input; rerun PES '
+                    'without no-kinbot to prepare its reaction search.', name)
+                continue
+            ensure_current_run(name)
+            parameters = Parameters(filename).par
+            validate_theory_restart(parameters, name)
+            guard_pes_input(point, filename)
+            if name not in jobs and name not in new_wells:
+                new_wells.append(name)
     if len(new_wells) > 0:
         with open('chemids', 'a') as f:
             f.write('\n'.join(new_wells) + '\n')
     
 
-def postprocess(par, jobs, task, names, mass):
+def postprocess(par, jobs, task, names, mass, *, bimol_continuation=False):
     """
     postprocess a pes search
     par: parameters of the search
@@ -399,10 +527,12 @@ def postprocess(par, jobs, task, names, mass):
 
     # Use the same conformer for the energy reference and the first MESS well.
     parent = {}
+    rotor_references = {}
     reference = get_energy(
         jobs, jobs[0], 0, par['high_level'], conf=par['conformer_search'],
         rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'),
-        par=par, with_l3=True, batch_jobs=batch_jobs, well_sources=parent)
+        par=par, with_l3=True, batch_jobs=batch_jobs, well_sources=parent,
+        rotor_references=rotor_references)
     base_energy, base_zpe, (l3done, base_l3energy) = reference
     # list of lists with four elements
     # 0. reactant chemid
@@ -424,8 +554,11 @@ def postprocess(par, jobs, task, names, mass):
     # read all the jobs
     for ji in jobs:
         try:
-            summary = open(f"{ji}/summary_{ji}.out", "r", newline='\n').readlines()
-        except:
+            with open(f"{ji}/summary_{ji}.out", newline='\n') as source:
+                summary = source.readlines()
+        except (OSError, UnicodeError) as error:
+            if bimol_continuation:
+                raise PESInputError(f'Could not read the reaction summary for {ji}: {error}') from error
             failedwells.append(ji)
             continue
         stereopaths.update(read_summary_paths(summary))
@@ -523,7 +656,8 @@ def postprocess(par, jobs, task, names, mass):
         energy, zpe, (status, l3energy) = reference if well == jobs[0] else get_energy(
             jobs, well, do_vdW[index], par['high_level'], conf=par['conformer_search'],
             rotor_scan=par['rotor_scan'], optical_population=par.get('optical_population', 'specified'),
-            par=par, with_l3=True, batch_jobs=batch_jobs, well_sources=parent)
+            par=par, with_l3=True, batch_jobs=batch_jobs, well_sources=parent,
+            rotor_references=rotor_references)
         well_energies[well] = ((energy + zpe) - (base_energy + base_zpe)) * constants.AUtoKCAL
         if not status:
             l3done = 0  # not all L3 calculations are done
@@ -649,7 +783,14 @@ def postprocess(par, jobs, task, names, mass):
                          barrierless,
                          vdW)
 
-    if par['me']:
+    if par['me'] and bimol_continuation and not wells:
+        logger.info('No molecular reactions remain below the PES limits; no descendant '
+                    'MESS calculation is needed. Initial bimolecular rates remain in '
+                    'the reactant-pair directory.')
+        os.makedirs('me', exist_ok=True)
+        with open('me/mess_networks.json', 'w') as handle:
+            json.dump([], handle)
+    elif par['me']:
         logger.info('Writing the MESS input.')
         create_mess_input(par,
                           deepcopy(wells),
@@ -661,7 +802,8 @@ def postprocess(par, jobs, task, names, mass):
                           prod_energies,
                           parent,
                           mass,
-                          l3done, warnings=network_warnings)
+                          l3done, warnings=network_warnings, rotor_references=rotor_references,
+                          well_directories=jobs)
 
     if par['L3_calc'] and par['single_point_qc'].lower() == 'molpro':
         if l3done and par['high_level']:
@@ -1190,7 +1332,8 @@ def _pst_for_reactant(block, family, reactant):
 
 
 def create_mess_input(par, wells, products, reactions, barrierless, vdW,
-                      well_energies, prod_energies, parent, mass, l3done, warnings=()):
+                      well_energies, prod_energies, parent, mass, l3done, warnings=(), *,
+                      rotor_references=None, well_directories=()):
     """Assemble the selected wells, products and reactions at one energy level.
 
     parent[product] supplies both fragment models and any required PST
@@ -1235,6 +1378,12 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
         if missing is not None:
             logger.error('Missing or incomplete MESS model at %s. Skipping MESS.', missing)
             return
+    # A replacement rotor model must also be complete for every UQ sample.
+    rotor_sources = {
+        well: [directory for directory in well_directories
+               if _missing_mess_file(directory, well, par['uq_n'], 'Well') is None]
+        for well in wells if rotor_references and well in rotor_references
+    }
     short_names = create_short_names(wells, products, reactions, barrierless, exported_vdW)
     well_short, pr_short, fr_short, ts_short, nobar_short = short_names
 
@@ -1307,6 +1456,12 @@ def create_mess_input(par, wells, products, reactions, barrierless, vdW,
             name = well_short[well] + ' ! ' + well
             path = Path(parent[well]) / f'{well}_{mess_iter}.mess'
             block = path.read_text()
+            if rotor_references and well in rotor_references:
+                from kinbot.well_rotors import select_pes_rotor
+                block, correction = select_pes_rotor(block, path.name, rotor_sources[well],
+                    rotor_references[well], use_l3=l3done and par['L3_calc'])
+                energy += correction * constants.AUtoKCAL
+                well_energies_current[well] = energy
             s.append(block.format(name=name, zeroenergy=round(energy, 2)))
             s.append(divider)
 
@@ -1720,6 +1875,7 @@ class _EnergyCandidate:
     zpe: float
     row: Any
     proton: bool
+    isotopes: tuple = ()
 
     @property
     def total(self):
@@ -1795,7 +1951,8 @@ def _energy_candidates(wells, job, ts, high_level, mp2=0, conf=0, optical_popula
                     raise ValueError(f'{job}: different complete stereoisomer identities '
                                      'share one calculation name across PES workers.')
                 reference_identity = identity
-            candidates[well] = _EnergyCandidate(new_energy, new_zpe, row, row_proton)
+            masses = () if ts else tuple(getattr(st_pt, 'isotopes', ()))
+            candidates[well] = _EnergyCandidate(new_energy, new_zpe, row, row_proton, masses)
             break
     if not candidates:
         raise PESInputError(f'Unable to find an energy for {j}.')
@@ -1822,7 +1979,7 @@ def _selected_energy(job, candidates, source, par, batch_jobs, *, fragment=False
 
 def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
                rotor_scan=None, optical_population=None, par=None, with_l3=False, batch_jobs=None,
-               well_sources=None):
+               well_sources=None, rotor_references=None):
     """Read the selected energy and ZPE and optionally record the well's MESS directory."""
     candidates = _energy_candidates(wells, job, ts, high_level, mp2, conf, optical_population)
     energies = {well: item.total for well, item in candidates.items()}
@@ -1833,9 +1990,23 @@ def get_energy(wells, job, ts, high_level, mp2=0, conf=0,
             selected_well = _mess_source(energies, job, par['uq_n'], 'Well') or selected_well
         well_sources[job] = selected_well
 
+    selected = candidates[selected_well]
+    if rotor_references is not None and rotor_scan and not ts and not par['multi_conf_tst']:
+        from kinbot.calculation import calculation_details
+        from kinbot.theory import resolve_profiles
+        from kinbot.profiled_qc import _profile_payload
+        from kinbot.well_rotors import theory_key
+        row = selected.row
+        details = calculation_details(row)
+        level = 'l2' if high_level else 'l1'
+        profile = resolve_profiles(par).get(level)
+        if profile:
+            details.update(level=level, theory_profile=_profile_payload(profile, par))
+        masses = selected.isotopes or [0] * len(row.symbols)
+        rotor_references[job] = (list(zip(row.symbols, map(str, masses))), row.positions,
+                                 selected.energy, selected.zpe, theory_key(details))
     if with_l3:
         return _selected_energy(job, candidates, selected_well, par, batch_jobs)
-    selected = candidates[selected_well]
     return selected.energy, selected.zpe
 
 
@@ -2035,6 +2206,15 @@ def submit_job(chemid, par):
     """
     ensure_current_run(chemid)
     command = ["kinbot", chemid + ".json", "&"]
+    worker_options = {}
+    if par.get('bimol'):
+        # The pair and its molecular children must use the KinBot checkout
+        # running this controller, even after changing their working directory.
+        command = [sys.executable, '-m', 'kinbot.kb', chemid + '.json']
+        environment = os.environ.copy()
+        environment['PYTHONPATH'] = os.pathsep.join(filter(None, (
+            os.path.dirname(kb_path), environment.get('PYTHONPATH'))))
+        worker_options['env'] = environment
     # purge previous summary and monitor files, so that pes doesn't think
     # everything is done
     # relevant if jobs are killed
@@ -2064,10 +2244,21 @@ def submit_job(chemid, par):
                                cwd=chemid,
                                stdout=outfile,
                                stdin=subprocess.PIPE,
-                               stderr=errfile)
+                               stderr=errfile, **worker_options)
     time.sleep(1)
     pid = process.pid
     return pid
+
+
+def _molecular_profiles(parameters):
+    """Keep the assigned theories when a two-fragment input becomes one molecule."""
+    from dataclasses import asdict
+    from kinbot.theory import resolve_profiles
+    for level, profile in resolve_profiles(parameters).items():
+        values = asdict(profile)
+        values.pop('name')
+        parameters[f'{level}_profile'] = values
+    parameters['bimol'] = 0
 
 
 def write_input(input_file, species, threshold, threshold_L2, root, me):
@@ -2079,6 +2270,8 @@ def write_input(input_file, species, threshold, threshold_L2, root, me):
     # make a new parameters instance and overwrite some keys
     input_file = '{}'.format(input_file)
     par2 = Parameters(input_file).par
+    if par2.get('bimol'):
+        _molecular_profiles(par2)
     validate_theory_restart(par2, directory)
     # overwrite the title
     par2['title'] = routing_name(species)
@@ -2123,6 +2316,13 @@ def write_input_keep(input_file, keepchemid, root):
     # make a new parameters instance and overwrite some keys
     input_file = '{}'.format(input_file)
     par_new = Parameters(input_file).par
+    if par_new.get('bimol'):
+        if par_keep['bimol']:
+            from kinbot.bimol import prepare_reactants
+            return write_bimolecular_input(input_file, prepare_reactants(par_new), par_new)
+        _molecular_profiles(par_new)
+        if par_new['me'] in (1, 2):
+            par_new['epsilon_unit'] = 'cm-1'
     validate_theory_restart(par_new, directory)
     # overwrite the title
     par_new['title'] = str(keepchemid)

@@ -13,7 +13,7 @@ import numpy as np
 from kinbot.calculation import array_fingerprint
 from kinbot.conformer_counting import evaluate_members
 from kinbot.conformer_records import ConformerRecord, retain
-from kinbot.molecular_symmetry import chemical_graph
+from kinbot.molecular_symmetry import chemical_graph, electronic_states, _physical_role_graphs
 from kinbot.reaction_path import compare_pathways, reaction_path_id
 from kinbot.stereo_identity import canonical_identity
 from kinbot import frequencies
@@ -26,27 +26,23 @@ def population_route(left, right):
     return min((left[0], right[0]), (left[1], right[1]))
 
 
-def _resonance_states(point, order):
-    matrices = list(getattr(point, 'bonds', ())) or [point.bond]
-    radicals = list(getattr(point, 'rads', ()))
-    return {tuple(np.asarray(matrix)[np.ix_(order, order)].ravel()) +
-            tuple(np.asarray(radicals[i])[order] if i < len(radicals) else ())
-            for i, matrix in enumerate(matrices)}
-
-
 def atom_order(target, source):
     """Map an observation into the reference order, preserving reacting roles."""
     if (target.natom, target.charge, target.mult) != (source.natom, source.charge, source.mult):
         raise ValueError('Conformer atoms, charge or multiplicity differ.')
-    matcher = nx.algorithms.isomorphism.GraphMatcher(
-        chemical_graph(target), chemical_graph(source),
-        node_match=lambda a, b: a['label'] == b['label'],
-        edge_match=lambda a, b: a['label'] == b['label'])
-    reference = _resonance_states(target, list(range(target.natom)))
-    for mapping in matcher.isomorphisms_iter():
-        order = [mapping[i] for i in range(target.natom)]
-        if _resonance_states(source, order) == reference:
-            return order
+    reference = electronic_states(target, list(range(target.natom)))
+    target_graph = chemical_graph(target)
+    source_graph = chemical_graph(source)
+    graphs = (_physical_role_graphs(source_graph, source)
+              if getattr(source, 'irc_symmetry_endpoints', ()) else (source_graph,))
+    for graph in graphs:
+        matcher = nx.algorithms.isomorphism.GraphMatcher(target_graph, graph,
+            node_match=lambda a, b: a['label'] == b['label'],
+            edge_match=lambda a, b: a['label'] == b['label'])
+        for mapping in matcher.isomorphisms_iter():
+            order = [mapping[i] for i in range(target.natom)]
+            if electronic_states(source, order) == reference:
+                return order
     raise ValueError('Conformer chemical graphs or reacting-bond roles differ.')
 
 
@@ -111,7 +107,7 @@ def ensemble(points, population):
 
 def prepare_models(network):
     """One complex population per fragment pair; one model per chemical path."""
-    from kinbot.bimol_network import _species_data
+    from kinbot.bimol_network import _species_data, capture_warning
     mc = bool(network.par.get('multi_conf_tst'))
     population = network.par.get('optical_population', 'specified')
     warnings, complexes, pathways = [], [], []
@@ -234,9 +230,27 @@ def prepare_models(network):
                     stationary_point=_species_data(point)))
             except ValueError as error:
                 warnings.append(f"{best['id']}: {error}")
+    associations = {}
+    for original in getattr(network, 'associations', []):
+        reactant, product = (aliases[original[side]] for side in ('reactant', 'product'))
+        if reactant in unsupported or product in unsupported:
+            continue
+        key = (reactant, product, original['multiplicity'])
+        if key not in associations:
+            associations[key] = dict(original, reactant=reactant, product=product,
+                branching_assumption='equal fractions among distinct configured products and one remaining activated-capture pool')
+        else:
+            associations[key]['observations'] = [*associations[key]['observations'],
+                                                 *original['observations']]
+            associations[key]['declared'] = (associations[key].get('declared', False)
+                                            and original.get('declared', False))
+            associations[key]['warning'] = capture_warning(associations[key]['observations'])
     for message in warnings:
         logger.warning('Bimolecular rate model omitted: %s Calculation observations retained.', message)
-    return dict(complexes=complexes, pathways=pathways, warnings=warnings,
+    models = dict(complexes=complexes, pathways=pathways, warnings=warnings,
         asymptote_aliases=aliases,
         complex_population_assumption='one lowest E + ZPE complex per configured fragment pair and role',
         conformer_treatment='MC-RRHO' if mc else 'lowest E + ZPE within each chemical pathway')
+    if associations:
+        models['associations'] = list(associations.values())
+    return models

@@ -173,6 +173,33 @@ def test_pes_uses_complete_gauche_model_when_anti_is_incomplete(
             assert float(well.split('ZeroEnergy[kcal/mol]')[1].split()[0]) == pytest.approx(expected, abs=.005)
 
 
+def test_rotor_matching_uses_the_complete_butane_model_and_its_own_energy(tmp_path, monkeypatch):
+    par, base, product = butane_wells(tmp_path, monkeypatch, high=0, conf=1, l3=1)
+    par.update(rotor_scan=1, uq_n=2)
+    for model in Path(base).glob('*_0000.mess'):
+        model.with_name(model.name.replace('_0000.mess', '_0001.mess')).write_bytes(model.read_bytes())
+
+    # Only the gauche calculation has both samples. Even the first sample
+    # must use its geometry as the reference for matching rotor scans.
+    calls = []
+    def check_rotor(block, filename, directories, reference, *, use_l3):
+        symbols, xyz, energy, zpe, _ = reference
+        calls.append(filename)
+        assert directories == [base]
+        assert use_l3
+        if filename.startswith(product + '_'):
+            atoms = Atoms([atom for atom, mass in symbols], positions=xyz)
+            assert atoms.get_dihedral(0, 1, 2, 3) == pytest.approx(60., abs=.001)
+            assert (energy, zpe) == pytest.approx((-158.002, .122))
+        return block, 0.
+
+    monkeypatch.setattr('kinbot.well_rotors.select_pes_rotor', check_rotor)
+    monkeypatch.setattr(MESS, 'run', lambda self: None)
+    pes.postprocess(par, [base, product], 'all', [], 58.)
+    assert sorted(calls) == sorted(f'{well}_{i:04d}.mess'
+                                   for well in (base, product) for i in (0, 1))
+
+
 def test_no_complete_well_keeps_pesviewer_without_partial_mess(tmp_path, monkeypatch, caplog):
     par, base, product = butane_wells(tmp_path, monkeypatch, high=0, conf=1, l3=1)
     par['uq_n'] = 2

@@ -4,8 +4,10 @@ import re
 import shutil
 import subprocess
 
+import numpy as np
 import pytest
 
+from kinbot import frequencies
 from kinbot.bimol_mess import BimolecularMESS, RecordRenderer
 from kinbot.bimol_network import _species_data
 from kinbot.mess import MESS
@@ -43,6 +45,23 @@ def test_event_rate_for_methyl_capture(tmp_path, other, divisor):
     assert coefficients[1] == pytest.approx(coefficients[0], rel=.005)
     if other == 'CH3':
         assert coefficients[1][0] == pytest.approx(1.48019e-11, rel=.005)
+
+
+def test_capture_retains_a_bend_smaller_than_the_print_precision(tmp_path):
+    bent, partner = species('CO2'), species('H2')
+    bent.geom[0, 0] += 3.e-7
+    par = parameters(tmp_path)
+    fragments = [bent, partner]
+    with np.errstate(divide='raise'):
+        blocks = [MESS(par, species('CH4'))._phase_space_models(fragments, 'C1H2O2', 0., 0., 1., 1.),
+                  RecordRenderer(par, None).pst([_species_data(p) for p in fragments], 0., 1)]
+    expected = frequencies.rotational_constants(bent.geom, bent.atom)
+    expected += [frequencies.rotational_constants(partner.geom, partner.atom)[1]] * 2
+    for block in blocks:
+        line = next(s for s in block.splitlines() if 'RotationalConstants' in s)
+        values = [float(x) for x in line.split()[1:]]
+        assert np.all(np.isfinite(values))
+        assert values == pytest.approx(expected)
 
 
 @pytest.mark.parametrize('changed', ['isotope', 'charge', 'spin', 'configuration'])

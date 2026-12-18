@@ -276,6 +276,15 @@ class TestComplexMESS(unittest.TestCase):
             self.assertNotIn('59.58', text)
             self.assertTrue(all(r.do_vdW for r in reactions))
 
+    def test_pes_worker_publishes_both_complexes_before_global_selection(self):
+        parent, reactions = self.reactions()
+        reactions[0].ts.energy = reactions[1].ts.energy
+        writer = MESS(dict(self.par, pes=1), parent)
+        with patch('kinbot.mess.reaction_path_id', return_value='ordinary'):
+            writer.write_input(None)
+        for reaction in reactions:
+            self.assertTrue(Path(reaction.irc_prod.name + '_0000.mess').is_file())
+
     def test_pes_workers_still_write_complex_and_phase_space_models(self):
         from kinbot.mess_mirrors import population_keys
         from kinbot.species_routing import mess_filename

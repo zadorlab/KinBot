@@ -202,7 +202,7 @@ def test_preflight_permits_unresolved_states_and_ignores_placeholder_ts(tmp_path
     p.reac_obj=[SimpleNamespace(instance_name='hom_sci',ts=placeholder,
                               prod_opt=[SimpleNamespace(species=q)],do_vdW=False)]
     writer=MESS(dict(multi_conf_tst=0,pes=0),p)
-    writer._check_optical_models(['hom_sci'],['hom_sci'])
+    writer._check_optical_models(['hom_sci'])
     for state in (p,q):
         assert state.mess_optical_counting['status']=='unresolved'
         assert state.mess_optical_counting['remaining_multiplier']==1

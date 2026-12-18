@@ -14,6 +14,20 @@ import unittest
 import test_stereopath_mess as fixtures
 
 
+def test_mirror_key_of_a_disconnected_chiral_population():
+    bond = np.zeros((6, 6), int)
+    bond[0, 1:5] = bond[1:5, 0] = 1
+    p = SimpleNamespace(name='encounter', chemid=123, charge=0, mult=2,
+                        atom=['C', 'H', 'F', 'Cl', 'Br', 'H'], bond=bond, bonds=[bond],
+                        geom=np.array([[0, 0, 0], [1, 1, 1], [1, -1, -1],
+                                       [-1, 1, -1], [-1, -1, 1], [7, 0, 0]], float))
+    own, mirror = population_keys([p])
+    assert own != mirror
+    assert population_keys([p], 'racemic') == (own, own)
+    p.geom[:, 0] *= -1
+    assert population_keys([p]) == (mirror, own)
+
+
 def structural_transfer():
     p = peroxy('[C](C)(CC)CCC')
     h = next(i for i in range(p.natom) if p.atom[i] == 'H' and p.bond[6,i])

@@ -210,6 +210,18 @@ class TestMessGeometry(unittest.TestCase):
 class TestReverseMismatch(unittest.TestCase):
     """KinBot non-linear (3N-6) but MESS's I_min/I_mid < 1e-5 test would say linear."""
 
+    def test_soft_bend_at_the_rotational_precision_limit(self):
+        for angle, expected in [(179.99999, 3), (179.999996, 4), (179.999998, 4)]:
+            with self.subTest(angle=angle):
+                geom = co2(angle)
+                point = species_from('OCO', geom)
+                # A 40 cm-1 bend lies below the curvature threshold for linearity.
+                hessian = model_hessian(geom, kb=0.147 * (40 / 667)**2)
+                n, point.reduced_freqs = count(point, hessian)
+                line = writer().rotor_core_line(point)
+                self.assertEqual(n, expected)
+                self.assertEqual('RotationalConstants' in line, expected == 3)
+
     def test_quasi_linear_species_gets_explicit_rotational_constants(self):
         geom = co2(179.9)                                   # I_min/I_mid ~ 2e-7
         point = species_from('OCO', geom, name='co2')
@@ -223,6 +235,13 @@ class TestReverseMismatch(unittest.TestCase):
         np.testing.assert_allclose(values, frequencies.rotational_constants(geom, point.atom), rtol=1e-5)
         self.assertGreater(values[0], 1e4)                  # the near-axis rotation is frozen out
         self.assertIn('! quasi-linear species', line)
+
+    def test_singular_inertia_cannot_supply_three_rotations(self):
+        for angle in (180., 179.999999):
+            point = species_from('OCO', co2(angle), name='co2')
+            point.reduced_freqs = [667., 1333., 2349.]
+            with self.assertRaisesRegex(ValueError, 'co2.*three finite rotational constants'):
+                writer().rotor_core_line(point)
 
     def test_ordinary_species_get_no_extra_line(self):
         cases = [(('O', 'C', 'O'), co2(179.), [667., 1333., 2349.]),          # bent, MESS also says non-linear
@@ -239,7 +258,11 @@ class TestReverseMismatch(unittest.TestCase):
         symbols = atoms.get_chemical_symbols()
         r = np.linalg.norm(atoms.positions[1] - atoms.positions[0])
         expected = frequencies.ROTATIONAL_CONSTANT_FACTOR / (2 * 15.994915 * r ** 2)
-        b = frequencies.rotational_constants(atoms.positions, symbols)
+        with np.errstate(divide="raise"):
+            b = frequencies.rotational_constants(atoms.positions, symbols)
+            atoms.rotate(42, (1., -1., .5))
+            np.testing.assert_allclose(frequencies.rotational_constants(atoms.positions, symbols), b)
+        self.assertEqual(b[0], np.inf)
         self.assertAlmostEqual(b[1], expected, places=4)
         self.assertAlmostEqual(b[2], expected, places=4)
         self.assertAlmostEqual(b[1], 0.379, places=2)   # 0.390 cm-1 experimentally, at r = 1.162 A

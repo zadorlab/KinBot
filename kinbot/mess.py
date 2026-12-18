@@ -451,11 +451,14 @@ class MESS:
                         previous.energy + previous.zpe, previous.name):
                     self.product_complexes[products] = point
 
+        # Global PES selection can break ties differently or omit a route.
+        # Publish the same set of saddles, products and complexes together.
+        selected = ts_all if self.par['pes'] else ts_unique
         if not self.par['multi_conf_tst']:
             from kinbot.hindered_rotors import recover_hir_model
             states = [self.species]
             for reaction in self.species.reac_obj:
-                if reaction.instance_name in ts_all:
+                if reaction.instance_name in selected:
                     states.extend(opt.species for opt in getattr(reaction, 'prod_opt', ()))
                     if not is_barrierless(reaction.instance_name):
                         states.append(reaction.ts)
@@ -466,21 +469,16 @@ class MESS:
                 if id(state) not in checked and getattr(state, 'hir', None) is not None:
                     checked.add(id(state))
                     recover_hir_model(state, qc, self.par, allow_qc=False)
-        self._check_optical_models(ts_all, ts_unique)
+        self._check_optical_models(selected)
         # write the mess input for the different blocks
         for uq_iter in range(self.par['uq_n']):
             well_blocks = {}
             ts_blocks = {}
             bimolec_blocks = {}
             termolec_blocks = {}
-            termolec_ts_blocks = {}
             barrierless_blocks = {}
             h2_fragment_models = {}
-            allTS = {}
-            # arrays reset at the start of each iteration to hold new values
-            written_bimol_names = []
             written_complex_names = set()
-            written_termolec_names = []
 
             well_energy_add = uq.calc_factor('energy', uq_iter)
             well_freq_factor = uq.calc_factor('freq', uq_iter)
@@ -501,8 +499,7 @@ class MESS:
                 # A declared dissociation has no optimized saddle. Its barrier is
                 # the existing product-based phase-space model below; never
                 # interpret the copied parent as a TS (including its optics).
-                if (reaction.instance_name in ts_all
-                        and (self.par['pes'] or reaction.instance_name in ts_unique)
+                if (reaction.instance_name in selected
                         and not is_barrierless(self.species.reac_type[index])):
                     barrier_add = uq.calc_factor('barrier', uq_iter)
                     freq_factor = uq.calc_factor('freq', uq_iter)
@@ -535,14 +532,11 @@ class MESS:
                         right_zeroenergy = ts_zeroenergy - prod_zeroenergy
                         reaction.mess_left_endpoint_source = left_reference_job
 
-                    allTS[reaction.instance_name], zeroenergy = self.write_barrier(
+                    ts_blocks[reaction.instance_name], _ = self.write_barrier(
                         reaction, index, left_zeroenergy, right_zeroenergy, barrier_add,
                         freq_factor, imagfreq_factor, uq_iter, path_id=ts_all[reaction.instance_name])
 
-                # Only write products once, stops duplicate product writing
-                if reaction.instance_name in ts_unique:
-                    if not is_barrierless(self.species.reac_type[index]):
-                        ts_blocks[reaction.instance_name] = allTS[reaction.instance_name]
+                if reaction.instance_name in selected:
                     if reaction.do_vdW:
                         st_pt = self._product_complex(reaction)
                         bimol_name = '_'.join(sorted(routing_name(p) for p in reaction.products))
@@ -574,7 +568,6 @@ class MESS:
                                                                       complex_species=st_pt)
                         if bless:
                             bimolec_blocks[bimol_name] = mark_pst_route(bimolec_blocks[bimol_name], 'vdW')
-                        written_bimol_names.append(bimol_name)
                         written_complex_names.add(st_pt.name)
                     elif len(reaction.products) == 1:
                         st_pt = reaction.prod_opt[0].species
@@ -586,34 +579,28 @@ class MESS:
                                                                     uq_iter)
                     elif len(reaction.products) == 2:
                         bimol_name = '_'.join(sorted([routing_name(st_pt) for st_pt in reaction.products]))
-                        if bimol_name in written_bimol_names or bimol_name in h2_pst_products:
+                        capture = is_barrierless(reaction.instance_name)
+                        if bimol_name in h2_pst_products or (
+                                bimol_name in bimolec_blocks and not (self.par['pes'] and capture)):
                             continue
                         energy_add = uq.calc_factor('energy', uq_iter)
                         freq_factor = uq.calc_factor('freq', uq_iter)
-                        if not is_barrierless(reaction.instance_name):
-                            bless = 0
-                            pstsymm_factor = 1
-                        else:
-                            bless = 1
-                            pstsymm_factor = uq.calc_factor('pstsymm', uq_iter)
+                        pstsymm_factor = uq.calc_factor('pstsymm', uq_iter) if capture else 1
 
                         bimolec_blocks[bimol_name] = self.write_bimol([opt.species for opt in reaction.prod_opt],
                                                                       energy_add,
                                                                       freq_factor,
                                                                       pstsymm_factor,
                                                                       uq_iter,
-                                                                      bless=bless)
-                        if bless:
+                                                                      bless=int(capture))
+                        if capture:
                             bimolec_blocks[bimol_name] = mark_pst_route(bimolec_blocks[bimol_name], 'hom_sci')
-                        written_bimol_names.append(bimol_name)
                     else:
                         # termol
-                        termolec_ts_blocks[reaction.instance_name] = allTS[reaction.instance_name]
                         termol_name = '_'.join(sorted([routing_name(st_pt) for st_pt in reaction.products]))
                         termolec_blocks[termol_name] = self.write_termol([opt.species for opt in reaction.prod_opt], 
                                                                          reaction,
                                                                          uq_iter)
-                        written_termolec_names.append(termol_name)
 
             # One separated-product model serves both the direct H2 exit and
             # any tight saddle or product complex that leads to the same pair.
@@ -685,19 +672,18 @@ class MESS:
         return termol
 
 
-    def _check_optical_models(self, ts_all, ts_unique):
+    def _check_optical_models(self, selected):
         """Reject inconsistent data; geometric uncertainty uses a warned weight one."""
         states = [self.species]
         for index, reaction in enumerate(self.species.reac_obj):
-            if (reaction.instance_name in ts_all
-                    and (self.par['pes'] or reaction.instance_name in ts_unique)
-                    and not is_barrierless(self.species.reac_type[index])):
+            if reaction.instance_name not in selected:
+                continue
+            if not is_barrierless(self.species.reac_type[index]):
                 self._set_barrier_population(reaction)
                 states.append(reaction.ts)
-            if reaction.instance_name in ts_unique:
-                states.extend(opt.species for opt in reaction.prod_opt)
-                if self._include_complex(reaction):
-                    states.append(self._product_complex(reaction))
+            states.extend(opt.species for opt in reaction.prod_opt)
+            if self._include_complex(reaction):
+                states.append(self._product_complex(reaction))
         unresolved, checked = [], set()
         for species in states:
             if id(species) in checked or species.natom == 1:
@@ -992,7 +978,7 @@ class MESS:
         exchange = pst_exchange_divisor(products)
         models = []
         for combination in product(*choices):
-            geometries, modes, rotors = [], [], []
+            fragments, modes, rotors = [], [], []
             offset = 0.
             divisor = symmetry_factor * exchange
             for species, record in zip(products, combination):
@@ -1007,9 +993,8 @@ class MESS:
                     divisor *= record.sigma_ext / record.remaining_optical_weight
                     offset += (record.zero_energy_hartree - species.energy - species.zpe) * constants.AUtoKCAL
                 modes.extend(freq)
-                geometries.append(self.pstfragmenttpl.format(chemid=routing_name(species),
-                    smi=species.smiles, natom=species.natom,
-                    geom=self.rotor_geom(species, geom, freq)))
+                fragments.append((species, geom, freq, routing_name(species)))
+            geometries = self._pst_fragments(fragments)
             zero = ('{ground_energy}' + (f' ! {offset}' if offset else '') if self.par['pes']
                     else round(float(ground_energy) - reference_shift + offset, 2))
             models.append(self.pstrrhotpl.format(stoich=stoich,
@@ -1298,21 +1283,25 @@ class MESS:
         geom = species.geom if geom is None else geom
         if freqs is None:
             freqs = getattr(species, 'reduced_freqs', None) or species.freq
+        xyz, note = self._rotor_geometry(species, geom, freqs)
+        return self.make_geom(xyz, species.atom) + note
+
+    @staticmethod
+    def _rotor_geometry(species, geom, freqs):
         natom = len(species.atom)
-        block = self.make_geom(geom, species.atom)
         if natom < 3 or freqs is None or len(freqs) != 3 * natom - 5:
-            return block
+            return geom, ''
         deviation = frequencies.max_bend_deviation(geom, species.bond)
         if deviation > frequencies.LINEAR_ANGLE_TOLERANCE:
             logger.warning(f'{species.name}: carries 3N-5 frequencies but its geometry deviates '
                            f'{deviation:.1f} deg from linear; written to MESS as calculated.')
-            return block + (f'\n        ! WARNING: 3N-5 frequencies but the geometry deviates '
-                            f'{deviation:.1f} deg from linear; written as calculated')
+            return geom, (f'\n        ! WARNING: 3N-5 frequencies but the geometry deviates '
+                          f'{deviation:.1f} deg from linear; written as calculated')
         logger.info(f'{species.name}: written to MESS as an exactly linear rotor '
                     f'(max bend deviation {deviation:.2f} deg).')
-        return (self.make_geom(frequencies.linearize(geom, species.atom), species.atom)
-                + f'\n        ! geometry linearised for the rigid-rotor model '
-                  f'(max bend deviation {deviation:.2f} deg, 3N-5 frequencies)')
+        return (frequencies.linearize(geom, species.atom),
+                f'\n        ! geometry linearised for the rigid-rotor model '
+                f'(max bend deviation {deviation:.2f} deg, 3N-5 frequencies)')
 
     def rotor_core_line(self, species, geom=None, freqs=None):
         """Extra line for the RigidRotor core, normally empty.
@@ -1327,20 +1316,58 @@ class MESS:
         geom = species.geom if geom is None else geom
         if freqs is None:
             freqs = getattr(species, 'reduced_freqs', None) or species.freq
-        natom = len(species.atom)
-        if natom < 3 or freqs is None or len(freqs) != 3 * natom - 6:
+        explicit = self._quasi_linear_constants(species, geom, freqs)
+        if explicit is None:
             return ''
-        ratio = frequencies.moment_ratio(geom, species.atom)
-        if ratio >= frequencies.MESS_LINEAR_MOMENT_RATIO:
-            return ''
-        constants_cm = frequencies.rotational_constants(geom, species.atom)
-        logger.warning(f'{species.name}: quasi-linear species (I_min/I_mid = {ratio:.1e}) with '
-                       '3N-6 frequencies; explicit rotational constants written so MESS keeps a '
-                       'non-linear rotor. RRHO is unreliable for this species.')
+        ratio, constants_cm = explicit
         return ('          RotationalConstants[1/cm]   '
                 + ' '.join(f'{b:.6f}' for b in constants_cm)
                 + f'\n          ! quasi-linear species (I_min/I_mid = {ratio:.1e}): constants '
                   'given explicitly to keep a non-linear rotor consistent with 3N-6 frequencies')
+
+    @staticmethod
+    def _quasi_linear_constants(species, geom, freqs):
+        natom = len(species.atom)
+        if natom < 3 or freqs is None or len(freqs) != 3 * natom - 6:
+            return None
+        ratio = frequencies.moment_ratio(geom, species.atom)
+        if ratio >= frequencies.MESS_LINEAR_MOMENT_RATIO:
+            return None
+        constants_cm = frequencies.rotational_constants(geom, species.atom)
+        if not np.all(np.isfinite(constants_cm)):
+            raise ValueError(f'{species.name}: 3N-6 frequencies require three finite rotational '
+                             'constants. Check the geometry and harmonic mode count.')
+        logger.warning(f'{species.name}: quasi-linear species (I_min/I_mid = {ratio:.1e}) with '
+                       '3N-6 frequencies; explicit rotational constants written so MESS keeps a '
+                       'non-linear rotor. RRHO is unreliable for this species.')
+        return ratio, constants_cm
+
+    def _pst_fragments(self, fragments):
+        """MESS accepts either two geometries or masses and constants for both."""
+        forced = [self._quasi_linear_constants(p, geom, modes) for p, geom, modes, _ in fragments]
+        if not any(forced):
+            return [self.pstfragmenttpl.format(chemid=label, smi=getattr(p, 'smiles', ''),
+                    natom=p.natom, geom=self.rotor_geom(p, geom, modes))
+                    for p, geom, modes, label in fragments]
+
+        # Never infer moments from six-decimal MESS text. Rounding can erase a bend.
+        masses, rotations = [], []
+        for (point, geom, modes, _), explicit in zip(fragments, forced):
+            masses.append(sum(constants.exact_mass[a] for a in point.atom))
+            if point.natom == 1:
+                continue
+            if explicit is not None:
+                rotations.extend(explicit[1])
+                continue
+            xyz, _ = self._rotor_geometry(point, geom, modes)
+            rc = frequencies.rotational_constants(xyz, point.atom)
+            if frequencies.moment_ratio(xyz, point.atom) < frequencies.MESS_LINEAR_MOMENT_RATIO:
+                rc = [rc[1]] * 2
+            if not np.all(np.isfinite(rc)):
+                raise ValueError(f'{point.name}: non-finite PST rotational constants.')
+            rotations.extend(rc)
+        return ['FragmentMasses[amu] ' + ' '.join(map(str, masses)) +
+                '\nRotationalConstants[1/cm] ' + ' '.join(map(str, rotations)), '']
 
     def make_geom(self, g, a):
         geom = ''

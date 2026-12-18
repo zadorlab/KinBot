@@ -1,16 +1,24 @@
-"""Spatial atom mappings for duplicate removal and optical coverage.
+"""Map atoms by chemistry and fit proper rotations.
 
-Graph permutations are candidate atom mappings, never symmetry numbers by
-themselves. Distance bounds prune the search before proper Kabsch alignment.
-This module does not assign rotational symmetry numbers or pathway degeneracy.
-Rotational symmetry is assigned by the legacy rules in kinbot.symmetry.
+For rigid saddles and disconnected complexes, symmetry.calculate_symmetry
+caps the graph divisor at the number of whole-structure rotations. Connected
+wells and saddles with projected scans retain the graph divisor.
 """
+import logging
+
 import networkx as nx
 import numpy as np
 from ase.data import atomic_numbers, covalent_radii
 
 
+logger = logging.getLogger('KinBot')
+
+# Optical coverage tolerates 0.1 Å RMSD per anchored part and neighbourhood
+# when matching mirror geometries. A rigid rotation divides the state count
+# for one fixed structure, so every atom must fit within 0.05 Å. An average
+# could hide one displaced reacting atom among many spectator atoms.
 OPTICAL_RMSD_TOLERANCE = .1
+ROTATION_TOLERANCE = .05
 
 
 def reaction_bond_changes(species):
@@ -133,7 +141,8 @@ def _preserves_resonance(species, order):
     return mapped == states
 
 
-def proper_rmsd(left, right):
+def proper_fit_errors(left, right):
+    """Per-atom distances after translation and a proper Kabsch rotation."""
     left = np.asarray(left, dtype=float)
     right = np.asarray(right, dtype=float)
     left = left - left.mean(axis=0)
@@ -141,7 +150,11 @@ def proper_rmsd(left, right):
     u, _, vt = np.linalg.svd(left.T @ right)
     correction = np.eye(3)
     correction[2, 2] = np.linalg.det(u @ vt)
-    return float(np.sqrt(np.mean(np.sum((left @ u @ correction @ vt-right)**2, axis=1))))
+    return np.linalg.norm(left @ u @ correction @ vt - right, axis=1)
+
+
+def proper_rmsd(left, right):
+    return float(np.sqrt(np.mean(proper_fit_errors(left, right)**2)))
 
 
 def spatial_mappings(species, left, right, tolerance=.05):
@@ -171,6 +184,25 @@ def spatial_mappings(species, left, right, tolerance=.05):
             if not _preserves_resonance(species, order):
                 continue
             yield order
+
+
+def rigid_rotation_maps(species, tolerance=ROTATION_TOLERANCE, *, labels=None):
+    """Whole-structure rotations with a maximum per-atom error in Å."""
+    xyz = np.asarray(species.geom, dtype=float)
+    maps = set()
+    for order in spatial_mappings(species, xyz, xyz, tolerance):
+        if labels is not None and any(labels[i] != labels[j] for i, j in enumerate(order)):
+            continue
+        if max(proper_fit_errors(xyz, xyz[order])) <= tolerance:
+            maps.add(tuple(order))
+    # A near-symmetry at the threshold can admit only part of a group.
+    identity = tuple(range(len(xyz)))
+    if identity not in maps or any(
+            tuple(a[i] for i in b) not in maps for a in maps for b in maps):
+        logger.warning('%s: fitted rotations do not form a closed symmetry group '
+                       'at %.3g Å. Using external symmetry number 1.', species.name, tolerance)
+        return {identity}
+    return maps
 
 
 def equivalent_geometry(species, left, right, tolerance=.05, reflected=False):

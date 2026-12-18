@@ -1,5 +1,32 @@
 # Unreleased
 
+## Frequency projection and MESS assembly
+
+Vibrational projection now uses a deterministic mass-weighted basis. Invalid
+rotor definitions stop optimization or export so the input can be corrected.
+A missing Hessian or unusable scan still allows harmonic treatment. MESS uses
+full-precision coordinates for explicit rotational constants. If a 3N−6
+spectrum requires three rotations but the geometry has a vanishing moment,
+KinBot rejects the inconsistent record before MESS export.
+
+Rigid transition states now count only graph-allowed proper rotations that
+preserve every atom within 0.05 Å. This can lower a barrier symmetry number
+and increase its rate. With other factors fixed, a change from 2 to 1 doubles
+that saddle's contribution. An ambiguous, non-closed set of rotations gives a
+warning and external symmetry number 1.
+
+Loose encounter complexes use one rigid rotor at the calculated relative
+pose. A rotation must preserve the full complex. Connected wells keep graph
+symmetry. Connected saddles with at least one projected hindered rotor also
+keep graph symmetry because the scans can cover exchanged poses. Rigid
+saddle conformers and saddles whose scans all failed use the geometry check.
+Hydrogen bridges keep their dedicated symmetry rules. Internal rotor and
+optical factors are evaluated separately.
+
+PES workers export competing products and encounter complexes for global
+path selection. Regenerate worker MESS inputs for disconnected wells so
+different fragment pairs with the same ChemID have distinct population keys.
+
 ## Breaking changes in 2.5.0
 
 Start new KinBot and PES calculations in fresh directories. Results written

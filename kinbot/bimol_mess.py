@@ -16,7 +16,7 @@ import numpy as np
 import networkx as nx
 from ase import Atoms
 
-from kinbot import constants, frequencies, geometry
+from kinbot import constants, frequencies
 from kinbot.mess import MESS, finalize_mc_mess, pst_capture_potential, pst_exchange_divisor
 from kinbot.mess_mirrors import _reflect
 
@@ -194,33 +194,18 @@ class RecordRenderer(MESS):
             data.get('stereochemical_identity') or {} for data in fragments])
         blocks = []
         for members in product(*(self.members(d) for d in fragments)):
-            geometries, modes, rotors = [], [], []
-            explicit_constants, rotation_constants, masses = False, [], []
+            models, modes, rotors = [], [], []
             divisor, energy = float(exchange), 0.
             for data, member in zip(fragments, members):
                 raw_modes = member.get('raw_frequencies', member['frequencies_cm1'])
                 point = self.point(data)
-                rendered = self.rotor_geom(point, member['geometry'], raw_modes)
-                geometries.append(f"FragmentGeometry[angstrom] {len(data['atom'])}\n" + rendered)
-                forced = bool(self.rotor_core_line(point, member['geometry'], raw_modes))
-                explicit_constants |= forced
-                masses.append(sum(constants.exact_mass[a] for a in data['atom']))
-                if len(data['atom']) > 1:
-                    coords = np.array([[float(x) for x in line.split()[1:]]
-                                       for line in rendered.splitlines()
-                                       if len(line.split()) == 4 and line.split()[0] in data['atom']])
-                    moments = geometry.get_moments_of_inertia(coords, data['atom'])[0]
-                    rotation_constants.extend(([frequencies.ROTATIONAL_CONSTANT_FACTOR / moments[1]] * 2)
-                        if not forced and moments[0] / moments[1] < frequencies.MESS_LINEAR_MOMENT_RATIO
-                        else [frequencies.ROTATIONAL_CONSTANT_FACTOR / m for m in moments])
+                models.append((point, member['geometry'], raw_modes, point.name))
                 divisor *= member['sigma_ext'] / member['remaining_optical_weight']
                 energy += member['zero_energy_hartree']
                 modes.extend(frequencies.thermochemical_frequencies(member['frequencies_cm1'], False,
                                                                     self.par['imagfreq_threshold']))
                 rotors.append(self.rotors(data, geometry=True))
-            if explicit_constants:
-                geometries = ['FragmentMasses[amu] ' + ' '.join(map(str, masses)) +
-                              '\nRotationalConstants[1/cm] ' + ' '.join(map(str, rotation_constants)), '']
+            geometries = self._pst_fragments(models)
             stoich = ''.join(f'{atom}{count}' for atom, count in sorted(
                 Counter(sum((d['atom'] for d in fragments), [])).items()))
             blocks.append(self.pstrrhotpl.format(stoich=stoich, frag1=geometries[0], frag2=geometries[1],

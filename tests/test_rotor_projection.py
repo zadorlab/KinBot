@@ -72,6 +72,46 @@ def rotor_fixture(name, saddle=False):
 
 
 class TestPhysicalRotorProjection(unittest.TestCase):
+    def test_translated_atom_has_no_rotations_or_vibrations(self):
+        xyz = np.array([[-3.3673412843178974, .2, .3]])
+        atom = SimpleNamespace(atom=['S'], natom=1, geom=xyz, dihed=[],
+                               hir=SimpleNamespace(projection_status=['stale']))
+        translations, rotations = frequencies.rigid_body_vectors(xyz * 1.e-16, atom.atom)
+        np.testing.assert_array_equal(translations, np.eye(3))
+        np.testing.assert_array_equal(rotations, np.zeros((3, 3)))
+        for hessian in (None, np.zeros((3, 3))):
+            self.assertEqual(frequencies.get_frequencies(atom, hessian, xyz), ([], []))
+            self.assertEqual(atom.rotor_projection['external_rank'], 3)
+            self.assertEqual(atom.rotor_projection['internal_rank'], 0)
+            self.assertEqual(atom.hir.projection_status, [])
+            reference = atom.rotor_projection['reference']
+            self.assertEqual(reference['hessian_sha256'] is None, hessian is None)
+
+    def test_reversed_duplicate_rotor_cannot_discard_a_second_mode(self):
+        species, hessian, _ = rotor_fixture('ethanol_co')
+        species.dihed.append(species.dihed[0][::-1])
+        with self.assertRaisesRegex(np.linalg.LinAlgError, 'dependent'):
+            frequencies.get_frequencies(species, hessian, species.geom)
+
+    def test_invalid_axes_do_not_silently_drop_a_mode(self):
+        species, hessian, _ = rotor_fixture('ethane_cc')
+        species.geom[:, :2] = 0.
+        species.geom[:, 2] = np.arange(species.natom)
+        with self.assertRaisesRegex(np.linalg.LinAlgError, 'no rotational displacement'):
+            frequencies.get_frequencies(species, hessian, species.geom)
+        species.dihed[0][2] = species.dihed[0][1]
+        with self.assertRaisesRegex(np.linalg.LinAlgError, 'coincident axis atoms'):
+            frequencies.get_frequencies(species, hessian, species.geom)
+
+    def test_independent_rotors_are_projected_together_in_either_order(self):
+        species, hessian, _ = rotor_fixture('ethanol_co', saddle=True)
+        species.dihed.append(ROTORS['ethanol_cc'][2])
+        full, reduced = frequencies.get_frequencies(species, hessian, species.geom)
+        self.assertEqual(len(full) - len(reduced), 2)
+        species.dihed.reverse()
+        _, reversed_reduced = frequencies.get_frequencies(species, hessian, species.geom)
+        np.testing.assert_allclose(reduced, reversed_reduced, atol=1.e-6)
+
     def test_only_the_known_torsional_mode_is_removed(self):
         for name in ROTORS:
             for saddle in (False, True):

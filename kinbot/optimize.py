@@ -535,8 +535,6 @@ class Optimize:
                         time.sleep(1)
             # Complexes skip rotor scans, so shir alone can be 1 throughout L2.
             if self.shigh == 1 and self.shir == 1:
-                symmetry.calculate_symmetry(self.species)
-
                 # calculate the new frequencies with the internal rotations projected out
                 if (scan_rotors and not self.just_high
                         and not getattr(self, '_projection_failure', None)):
@@ -566,6 +564,8 @@ class Optimize:
                         getattr(self.species, attr), self.species.wellorts,
                         self.par.get('imagfreq_threshold', 50.)))
 
+                # Only successfully projected scans change the saddle model.
+                symmetry.calculate_symmetry(self.species)
                 publish_optimization_result(self)
 
                 # write the L3 input and read the L3 energy, if available

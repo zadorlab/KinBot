@@ -651,7 +651,7 @@ class TestBimol(unittest.TestCase):
                     script = Path(
                         f'{reaction.final_irc_name}_IRC_{direction}.py')
                     compile(script.read_text(), str(script), 'exec')
-                    self.assertIn('calc_vibrations', script.read_text())
+                    self.assertIn('profile_vibrations(mol, name,', script.read_text())
                 self.assertIn('.123', Path(
                     f'{reaction.final_irc_name}_IRC_F.py').read_text())
             finally:

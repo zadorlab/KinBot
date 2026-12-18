@@ -344,7 +344,7 @@ class QuantumChemistry:
                 'mult': mult,
                 'task': 'gradient',
                 'profile': self.qc_command,
-                'directory': os.path.basename(job)
+                'directory': job
             }
             if high_level:
                 kwargs['orcasimpleinput'] = f'EnGrad TightSCF {self.high_level_method} {self.high_level_basis} {self.orcasimpleinput}'
@@ -1011,12 +1011,12 @@ class QuantumChemistry:
             kwargs.pop('addsec', None)
             kwargs.pop('opt', None)
             kwargs.pop('freq', None)
-            template_file = f'{kb_path}/tpl/ase_sella_ts_end.tpl.py'
+            template_file = f'{kb_path}/tpl/ase_sella_opt_well.tpl.py'
         else:
             stage = 'opt_well' if self.qc == 'gauss' else 'ts_end'
             template_file = f'{kb_path}/tpl/ase_{self.qc}_{stage}.tpl.py'
         template = open(template_file, 'r').read()
-        template = template.format(label=job, frequency_mode=self.frequency_mode,
+        template = template.format(label=job, order=1, frequency_mode=self.frequency_mode,
                                    bimol=bool(self.par['bimol']),
                                    optimizer=self.optimizer,
                                    profiled=getattr(self, 'theory_level', None) is not None,
@@ -1297,34 +1297,19 @@ class QuantumChemistry:
                 logger.warning(err_msg)
                 return -1
 
-        template_file = f'{kb_path}/tpl/{self.queuing}_python.tpl'
-        # These workers keep their inputs and results below the calculation
-        # directory, including when a custom queue header changes directory.
+        if self.queuing not in ('pbs', 'slurm'):
+            raise ValueError(f'Unsupported queuing system {self.queuing}')
+        worker = Path(kb_path, 'tpl', f'{self.queuing}_python.tpl')
+        fields = dict(name=job, ppn=max(1, nproc), queue_name=self.queue_name, errdir='perm',
+                      slurm_feature=getattr(self, 'slurm_feature', ''),
+                      python_file=shlex.quote(job + '.py'), arguments='')
+        job_template = Path(template_head_file).read_text().format(**fields) + '\n'
+        # ORCA scratch belongs to the caller. Keep the script, calculator
+        # directory and completion log under the same relative job path.
         root_worker = self.par.get('bimol') and job.startswith(('bimol/', 'product_spin/'))
-        if self.qc == 'orca' and not root_worker:
-            python_file = f'{os.path.basename(job)}.py'
-        else:
-            python_file = f'{job}.py'
-        job_template = open(template_head_file, 'r').read()
-        if root_worker:
-            job_template += '\ncd ' + shlex.quote(os.getcwd()) + ' || exit 1\n'
-        job_template += open(template_file, 'r').read()
-        if self.qc == 'orca' and not root_worker:
-            if 'hir' not in job: 
-                job_template += '\ncp -r $SCRATCH_DIR/* $SLURM_SUBMIT_DIR/.\ncd /scratch/$USER\nrm -rf $SCRATCH_DIR'
-            else:
-                job_template += '\ncp -r $SCRATCH_DIR/* $SLURM_SUBMIT_DIR/hir/.\ncd /scratch/$USER\nrm -rf $SCRATCH_DIR'
-
-        if self.queuing == 'pbs':
-            job_template = job_template.format(name=job, ppn=max(1, nproc), queue_name=self.queue_name,
-                                               errdir='perm', python_file=python_file, arguments='')
-        elif self.queuing == 'slurm':
-            job_template = job_template.format(name=job, ppn=max(1, nproc), queue_name=self.queue_name, errdir='perm',
-                                               slurm_feature=self.slurm_feature, python_file=python_file, arguments='')
-        else:
-            logger.error('KinBot does not recognize queuing system {}.'.format(self.queuing))
-            logger.error('Exiting')
-            sys.exit()
+        if self.qc == 'orca' or root_worker:
+            job_template += 'cd ' + shlex.quote(os.getcwd()) + ' || exit 1\n'
+        job_template += worker.read_text().format(**fields)
 
         qu_file = '{}{}'.format(job, constants.qext[self.queuing])
         with open(qu_file, 'w') as f_out_qu:

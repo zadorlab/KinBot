@@ -333,7 +333,7 @@ def skip_rotor(name, rot):
 
 def calc_vibrations(mol, label):
     # this is a frequency calculator when ASE is used
-    mol.calc.label = f'{label}_vib'
+    mol.calc.label = os.path.basename(label) + '_vib'
     if 'chk' in mol.calc.parameters:
         del mol.calc.parameters['chk']
     from kinbot.ase_modules.calculators.gaussian import Gaussian
@@ -392,7 +392,7 @@ def profile_vibrations(mol, label, mode='auto'):
     The native Hessian is read from the checkpoint by QuantumChemistry later.
     """
     if mode != 'native_hessian':
-        return calc_vibrations(mol, os.path.basename(label))
+        return calc_vibrations(mol, label)
     from kinbot.ase_modules.calculators.gaussian import Gaussian
     from kinbot import reader_gauss
     from kinbot.utils import iowait

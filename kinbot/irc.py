@@ -237,11 +237,7 @@ class IRC:
                 kwargs.pop('guess', None)
                 prod_kwargs.pop('opt', None)
                 prod_kwargs.pop('freq', None)
-                if self.par['bimol']:
-                    template_file = (
-                        f'{kb_path}/tpl/ase_sella_bimol_irc.tpl.py')
-                else:
-                    template_file = f'{kb_path}/tpl/ase_sella_irc.tpl.py'
+                template_file = f'{kb_path}/tpl/ase_sella_irc.tpl.py'
             else:
                 template_file = f'{kb_path}/tpl/ase_{self.qc.qc}_irc.tpl.py'
             template = open(template_file, 'r').read()

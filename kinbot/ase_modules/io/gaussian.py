@@ -11,7 +11,7 @@ from ase.calculators.singlepoint import SinglePointCalculator
 from ase.data import atomic_masses_iupac2016, chemical_symbols
 from ase.units import Bohr, Hartree
 
-from kinbot.gaussian_input import route_options
+from kinbot.gaussian_input import route_options, scf_route
 
 try:
     from ase.io.zmatrix import parse_zmatrix
@@ -250,7 +250,7 @@ def write_gaussian_in(fd, atoms, properties=['energy'],
                       ioplist=None, addsec=None, spinlist=None,
                       zefflist=None, qmomlist=None, nmagmlist=None,
                       znuclist=None, radnuclearlist=None,
-                      **params):
+                      atomic_scf_symmetry=True, **params):
     '''
     Generates a Gaussian input file
 
@@ -334,7 +334,11 @@ def write_gaussian_in(fd, atoms, properties=['energy'],
         route section.
     '''
 
-    params = deepcopy(params)
+    if atomic_scf_symmetry not in (True, False):
+        raise ValueError('atomic_scf_symmetry must be a boolean')
+    if (len(atoms) == 1 and atomic_scf_symmetry and not (extra or ioplist or addsec)
+            and all(opt.lower() == 'read' for opt in route_options(params.get('guess')))):
+        params = scf_route(params, symmetry=True)
 
     if properties is None:
         properties = ['energy']

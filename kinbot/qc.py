@@ -710,16 +710,8 @@ class QuantumChemistry:
             kwargs = self.merge_kwargs(kwargs)
         kwargs.pop('opt', None)
         if self.qc == 'gauss':
-            # Recovery has no predecessor checkpoint under its new job name.
-            # Preserve electronic-state choices (e.g. broken-symmetry Mix).
-            guess = kwargs.get('guess')
-            if isinstance(guess, str):
-                options = [option.strip() for option in guess.strip('()').split(',')
-                           if option.strip().lower() != 'read']
-                if any(options):
-                    kwargs['guess'] = ','.join(options)
-                else:
-                    kwargs.pop('guess', None)
+            from kinbot.gaussian_input import fresh_guess
+            fresh_guess(kwargs)
             kwargs.update(freq='', chk=os.path.basename(job), label=job)
             template_file = f'{kb_path}/tpl/ase_gauss_opt_well.tpl.py'
         else:

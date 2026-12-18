@@ -46,3 +46,37 @@ def merge_gaussian_kwargs(base, override):
             value = ','.join(parts.values())
         result[key] = value
     return result
+
+
+def fresh_guess(params):
+    """Drop only the checkpoint dependency for a new calculation."""
+    key = next((k for k in params if k.lower() == 'guess'), 'guess')
+    options = [opt for opt in route_options(params.pop(key, None))
+               if keyword(opt) != 'read']
+    if options:
+        params['guess'] = ','.join(options)
+
+
+def scf_route(params, *, symmetry=False, retry=False):
+    """Adjust algorithm controls without relaxing the requested thresholds."""
+    flags = {'varacc', 'novaracc', 'varint', 'novarint', 'incfock', 'noincfock', 'maxcycle'}
+    algorithm = []
+    if symmetry:
+        flags.update(('symm', 'nosymm'))
+        algorithm.append('Symm')
+    if retry:
+        flags.update('qc xqc yqc sd ssd dm diis nodiis cdiis ediis fermi nofermi damp '
+                     'nodamp maxconventionalcycles maxconventional'.split())
+        algorithm.append('CDIIS')
+    result = dict(params)
+    if symmetry:
+        for key in params:
+            if key.lower() in {'symm', 'symmetry', 'nosymm', 'nosymmetry'}:
+                result.pop(key)
+    key = next((k for k in params if k.lower() == 'scf'), 'scf')
+    options = route_options(result.pop(key, None))
+    cycles = next((int(opt.split('=')[1]) for opt in options if keyword(opt) == 'maxcycle'), 256)
+    kept = [opt for opt in options if keyword(opt) not in flags]
+    algorithm.extend(['NoVarAcc', 'NoIncFock', f'MaxCycle={max(256, cycles) if retry else cycles}'])
+    result['scf'] = ','.join(kept + algorithm)
+    return result

@@ -224,9 +224,9 @@ class TestSelectedHessian(unittest.TestCase):
                 calculator = SinglePointCalculator(Atoms(point.atom, positions=point.geom),
                     energy=-10., forces=np.zeros((len(atoms), 3)))
                 raw = [] if len(atoms) == 1 else [500., 1000., 1500.]
-                with patch.dict('sys.modules', {'fairchem.core': SimpleNamespace(
+                with patch('kinbot.fairchem_utils.load_predictor', return_value=object()) as predictor, \
+                        patch.dict('sys.modules', {'fairchem.core': SimpleNamespace(
                             FAIRChemCalculator=Mock(return_value=calculator))}), \
-                        patch('kinbot.fairchem_utils.load_predictor', return_value=object()) as predictor, \
                         patch('sella.Sella') as optimizer, \
                         patch('ase.io.read', return_value=[atoms]), patch('ase.io.write'), \
                         patch('kinbot.frequencies.calc_vibrations',

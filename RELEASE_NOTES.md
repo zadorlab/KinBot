@@ -1,5 +1,21 @@
 # Unreleased
 
+## Reaction paths and QC workers
+
+KinBot preserves signed torsions and both ring-puckering directions when
+building a path. IRC restarts check each direction separately. Gaussian
+workers use accepted path points and check the atom order, charge and spin.
+
+Gaussian `calc_kwargs` preserve scalar overrides. Set `scf_recovery`,
+`atomic_scf_symmetry` or `diatomic_scf_symmetry` to `false` to disable the
+corresponding recovery or symmetry handling. A retry saves the failed inputs
+and keeps the requested theory and convergence threshold.
+
+ASE optimizers can continue from the current step when the step budget runs
+out. `KINBOT_OPTIMIZATION_STEP_RETRIES` accepts 0, 1 (default) or 2 extensions.
+ORCA workers keep nested job paths. Named UMA models can use a pinned or
+unambiguous local checkpoint.
+
 ## Frequency projection and MESS assembly
 
 Vibrational projection now uses a deterministic mass-weighted basis. Invalid

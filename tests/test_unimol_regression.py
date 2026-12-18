@@ -151,11 +151,11 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
         l1 = Path(f'conf/{point.chemid}_0003.py').read_text()
         l0 = Path(f'conf/{point.chemid}_semi_emp_0004.py').read_text()
         ring = Path(f'conf/{point.chemid}_r0001_0000.py').read_text()
-        self.assertIn("'mem': '700MW,1GB'", l1)
-        self.assertNotIn("'mem': '700MW,2GB'", l1)
+        self.assertIn("'mem': '1GB'", l1)
+        self.assertNotIn("'mem': '2GB'", l1)
         for generated in (l0, ring):
-            self.assertIn("'mem': '700MW,2GB'", generated)
-            self.assertNotIn("'mem': '700MW,1GB'", generated)
+            self.assertIn("'mem': '2GB'", generated)
+            self.assertNotIn("'mem': '1GB'", generated)
 
 
 if __name__ == '__main__':

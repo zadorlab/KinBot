@@ -11,6 +11,8 @@ from ase.calculators.singlepoint import SinglePointCalculator
 from ase.data import atomic_masses_iupac2016, chemical_symbols
 from ase.units import Bohr, Hartree
 
+from kinbot.gaussian_input import route_options
+
 try:
     from ase.io.zmatrix import parse_zmatrix
 except ModuleNotFoundError:
@@ -202,10 +204,8 @@ def _format_route_params(params):
         # val are the same
         if not val or (isinstance(val, str) and key.lower() == val.lower()):
             out.append(key)
-        elif not isinstance(val, str) and isinstance(val, Iterable):
-            out.append('{}({})'.format(key, ','.join(val)))
         else:
-            out.append('{}({})'.format(key, val))
+            out.append(f"{key}({','.join(route_options(val))})")
     return out
 
 
@@ -1226,6 +1226,15 @@ def _compare_merge_configs(configs, new):
         oldres.update(newres)
 
 
+class SCFFailure(RuntimeError):
+    """Gaussian emitted an unconverged density, even if its process exited zero."""
+
+
+_scf_boundary = re.compile(
+    r'orientation:|termination|1\\1\\GINC|Forces \(Hartrees/Bohr\)|'
+    r'^(?:E2\s*[=(]|E3\s*=|E4\(|DEMP5\s*=|Wavefunction amplitudes)', re.I)
+
+
 def read_gaussian_out(fd, index=-1):
     configs = []
     atoms = None
@@ -1233,8 +1242,18 @@ def read_gaussian_out(fd, index=-1):
     dipole = None
     forces = None
     convergence = False
+    failure = None
     for line in fd:
         line = line.strip()
+        lower = line.lower()
+        if 'convergence criterion not met' in lower or 'convergence failure -- run terminated' in lower:
+            failure = SCFFailure(f'Gaussian SCF failed: {line}')
+        elif failure:
+            # XQC can solve the same density after conventional DIIS fails.
+            if 'rotation gradient small -- convergence achieved' in lower:
+                failure = None
+            elif _scf_boundary.search(line):
+                raise failure
         if line.startswith(r'1\1\GINC'):
             # We've reached the "archive" block at the bottom, stop parsing
             break
@@ -1337,6 +1356,8 @@ def read_gaussian_out(fd, index=-1):
                     break
                 forces.append(list(map(float, match.group(2, 3, 4))))
             forces = np.array(forces) * Hartree / Bohr
+    if failure:
+        raise failure
     if atoms is not None:
         atoms.calc = SinglePointCalculator(
             atoms, energy=energy, dipole=dipole, forces=forces,

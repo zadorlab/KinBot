@@ -22,7 +22,8 @@ from kinbot.stationary_pt import StationaryPoint
 
 
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])
-@pytest.mark.parametrize('job', ['bimol/ch4_oh/search', 'product_spin/ch3_state'])
+@pytest.mark.parametrize('job', ['bimol/ch4_oh/search', 'product_spin/ch3_state',
+                                 'conf/conformer', 'hir/angle'])
 def test_orca_nested_worker_starts_from_calculation_directory(
         tmp_path, monkeypatch, queue, job):
     root = tmp_path / 'calculation directory'
@@ -35,8 +36,8 @@ def test_orca_nested_worker_starts_from_calculation_directory(
         qc='orca', qc_command='orca', queuing=queue, queue_template='header',
         queue_job_limit=0)))
     par = Parameters('input.json', show_warnings=False).par
-    par['bimol'] = 1
-    qc = QuantumChemistry(par).l1
+    par['bimol'] = int(job.startswith(('bimol/', 'product_spin/')))
+    qc = QuantumChemistry(par).for_level('l1')
     monkeypatch.setattr(qc, 'check_qc', lambda name: 0)
     Path(job).parent.mkdir(parents=True)
     Path(job + '.py').write_text(

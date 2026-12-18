@@ -140,6 +140,7 @@ class Gaussian(FileIOCalculator):
     implemented_properties = ['energy', 'forces', 'dipole']
     command = 'GAUSSIAN < PREFIX.com > PREFIX.log'
     discard_results_on_any_change = True
+    optimizer_forces = False
 
     def __init__(self, *args, label='Gaussian', command=None, **kwargs):
         FileIOCalculator.__init__(self, *args, label=label, **kwargs)
@@ -222,6 +223,8 @@ class Gaussian(FileIOCalculator):
     def write_input(self, atoms, properties=None, system_changes=None):
         FileIOCalculator.write_input(self, atoms, properties, system_changes)
         route = self.parameters.copy()
+        if self.optimizer_forces and not {'opt', 'freq', 'irc'} & route.keys():
+            properties = ('energy', 'forces')
         for key in ('scf_recovery', 'diatomic_scf_symmetry'):
             if route.pop(key, True) not in (True, False):
                 raise ValueError(f'{key} must be a boolean')
@@ -233,6 +236,10 @@ class Gaussian(FileIOCalculator):
         output = read(self.label + '.log', format='gaussian-out')
         self.calc = output.calc
         self.results = output.calc.results
+        if self.optimizer_forces and self.parameters.get('chk') and 'guess' not in self.parameters:
+            path = Path(self.directory) / self.parameters['chk']
+            if path.is_file() or Path(str(path) + '.chk').is_file():
+                self.parameters['guess'] = 'Read'
 
     # Method(s) defined in the old calculator, added here for
     # backwards compatibility

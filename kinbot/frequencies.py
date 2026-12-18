@@ -338,16 +338,8 @@ def calc_vibrations(mol, label):
         del mol.calc.parameters['chk']
     from kinbot.ase_modules.calculators.gaussian import Gaussian
     if isinstance(mol.calc, Gaussian):
-        # Displacements run without the optimization checkpoint. Keep
-        # other guess options, but do not ask Gaussian to read that file.
-        guess = mol.calc.parameters.get('guess')
-        if isinstance(guess, str):
-            options = [option.strip() for option in guess.strip('()').split(',')
-                       if option.strip().lower() != 'read']
-            if options:
-                mol.calc.parameters['guess'] = ','.join(options)
-            else:
-                mol.calc.parameters.pop('guess', None)
+        from kinbot.gaussian_input import fresh_guess
+        fresh_guess(mol.calc.parameters)
     # Compute frequencies in a separate temporary directory to avoid
     # conflicts accessing the cache in parallel calculations.
     if not os.path.isdir(f'{label}_vib'):
@@ -390,10 +382,11 @@ def profile_vibrations(mol, label, mode='auto'):
     from kinbot.utils import iowait
     if not isinstance(mol.calc, Gaussian):
         raise ValueError('Native Hessians after Sella require Gaussian.')
-    kwargs = dict(mol.calc.parameters)
-    for key in ('force', 'opt', 'guess', 'geom'):
-        kwargs.pop(key, None)
-    kwargs.update(freq='', chk=os.path.basename(label))
+    from kinbot.gaussian_input import fresh_guess
+    kwargs = {key: value for key, value in mol.calc.parameters.items()
+              if key.lower() not in {'force', 'opt', 'geom', 'symm', 'symmetry', 'nosymm', 'nosymmetry'}}
+    fresh_guess(kwargs)
+    kwargs.update(freq='', symmetry='PG=C1', chk=os.path.basename(label))
     mol.calc = Gaussian(label=label, command=mol.calc.command, **kwargs)
     mol.get_potential_energy()
     iowait(label + '.log', 'gauss')

@@ -374,6 +374,16 @@ def calc_vibrations(mol, label):
     return freqs, zpe, hessian
 
 
+def checked_frequencies(natom, frequencies, zpe):
+    """Require a complete linear or nonlinear spectrum with its own finite ZPE."""
+    values = np.asarray(frequencies, dtype=float)
+    counts = (0,) if natom == 1 else (1,) if natom == 2 else (3 * natom - 6, 3 * natom - 5)
+    if (values.ndim != 1 or values.size not in counts or not np.isfinite(values).all()
+            or zpe is None or not np.isfinite(zpe)):
+        raise ValueError('Incomplete or nonfinite vibrational analysis')
+    return values
+
+
 def profile_vibrations(mol, label, mode='auto'):
     """Evaluate frequencies on the same calculator as the optimization.
 

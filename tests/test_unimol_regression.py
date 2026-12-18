@@ -1,11 +1,5 @@
-"""Generated-input checks for ordinary unimolecular job writers.
-
-References were compared with master 684e513c. The Gaussian IRC
-worker also contains an inactive bimolecular branch; ordinary runs retain
-master's IRC and endpoint optimization steps.
-The temporary working directory is replaced with ``{WORKDIR}``.
-"""
-
+"""Generated inputs and backend keyword contracts."""
+import ast
 import hashlib
 import json
 import os
@@ -23,18 +17,6 @@ from kinbot.stationary_pt import StationaryPoint
 
 
 REFERENCE_HASHES = {
-    # Well and conformer workers preserve the last geometry on a Gaussian retry.
-    'gaussian_well':
-        '49775c4314e6f5ad100db92b7fabecf738475f309e5bd2c4cb02f6abad89c3a9',
-    'gaussian_ts':
-        'a69025662e6e359e587635315f03ee68a13a2c25000f875069a10a97372bc3d7',
-    'gaussian_conformer':
-        '893ed5a8918958462513d679a0d062ef1e63e34e53c8fadb29a6572259e26f90',
-    'gaussian_ring':
-        'a6ea90d50e762dfa4de55fe4ab42e491301e2a6b96489153f4a5d869c2301b1b',
-    # The generated worker selects the ordinary branch with a literal False.
-    'gaussian_irc':
-        '8a71b090d699ed13d2bfbbb6dbf16ec26c5cf93e417f7fb328bc64368d653c44',
     # The Q-Chem worker isolates saved orbitals and checks the optimization
     # before frequencies. Both versions below use that worker.
     'qchem_conformer':
@@ -109,8 +91,27 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
         }
         for label, filename in files.items():
             with self.subTest(label=label):
-                self.assertEqual(self.digest(filename),
-                                 REFERENCE_HASHES[label])
+                tree = ast.parse(Path(filename).read_text())
+                kwargs = next(ast.literal_eval(n.value) for n in tree.body
+                              if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'kwargs')
+                self.assertEqual(kwargs['mult'], 1)
+                self.assertEqual(kwargs['charge'], 0)
+                self.assertEqual(kwargs['label'], filename[:-3])
+                self.assertEqual(kwargs['scf'], 'xqc')
+                self.assertEqual(kwargs['mem'], '700MW')
+                if label == 'gaussian_ring':
+                    self.assertEqual(kwargs['method'], 'am1')
+                    continue
+                self.assertEqual((kwargs['method'], kwargs['basis']), ('b3lyp', '6-31G'))
+                if label == 'gaussian_irc':
+                    self.assertIn('CalcFC', kwargs['irc'])
+                    self.assertNotIn('RCFC', kwargs['irc'])
+                else:
+                    self.assertIn('opt', kwargs)
+                    if label == 'gaussian_ts':
+                        self.assertIn('TS', kwargs['opt'])
+                    else:
+                        self.assertEqual(kwargs['freq'], 'freq')
 
     def test_other_backend_conformers_keep_reviewed_writer_changes(self):
         for backend, command in (

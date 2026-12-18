@@ -233,7 +233,7 @@ class QuantumChemistry:
                         kwargs['guess'] = 'Read'
                     kwargs['irc'] = 'RCFC,{},MaxPoints={},StepSize={},MaxCycle={}'.format(irc, self.irc_maxpoints, self.irc_stepsize, self.irc_maxcycle)
                 else:
-                    kwargs['irc'] = 'RCFC,CalcFC,{},MaxPoints={},StepSize={},MaxCycle={}'.format(irc, self.irc_maxpoints, self.irc_stepsize, self.irc_maxcycle)
+                    kwargs['irc'] = 'CalcFC,{},MaxPoints={},StepSize={},MaxCycle={}'.format(irc, self.irc_maxpoints, self.irc_stepsize, self.irc_maxcycle)
                 kwargs.pop('freq', None)
             if high_level:
                 kwargs['method'] = self.high_level_method
@@ -1013,7 +1013,8 @@ class QuantumChemistry:
             kwargs.pop('freq', None)
             template_file = f'{kb_path}/tpl/ase_sella_ts_end.tpl.py'
         else:
-            template_file = f'{kb_path}/tpl/ase_{self.qc}_ts_end.tpl.py'
+            stage = 'opt_well' if self.qc == 'gauss' else 'ts_end'
+            template_file = f'{kb_path}/tpl/ase_{self.qc}_{stage}.tpl.py'
         template = open(template_file, 'r').read()
         template = template.format(label=job, frequency_mode=self.frequency_mode,
                                    bimol=bool(self.par['bimol']),
@@ -1386,67 +1387,34 @@ class QuantumChemistry:
         logger.debug(f'SUBMITTED {job} on {now.ctime()}')
         return 1  # important to keep it 1, this is the natural counter of jobs submitted
 
-    def get_qc_geom(self,
-                    job,
-                    natom,
-                    wait=0,
-                    allow_error=0,
-                    previous=0,
-                    reorder: bool = False):
-        '''
-        Get the geometry from the ase database file.
-        Returns it, with the following conditions about the status of the job.
-        If wait = 0, return an (1, empty array) when the job is still running (instead of the geometry).
-        If wait = 1, wait for the job to finish.
-        If wait = 2, return the last geometry while the job is still running.
-            This option is to monitor the formation of bimolecular products.
-        If allow_error = 0, do not read the final geometry if the status is not 'normal'
-        if allow_error = 1, read the geometry even though there is an error in the output file
-            This option is to read the final IRC geometry when it did not converge
-        If previous = 0, read the last geometry, this is the normal behaviour
-        if previous = 1, read the geometry before the last one, this is needed in scan types so
-            that the max energy point is taken, not the one after that
-        '''
-        geom = np.zeros((natom, 3))
-        atoms = np.full(natom, 'H')
-        check = self.check_qc(job)
-        if check == 'error' and not allow_error:
-            if reorder:
-                return -1, geom, atoms
-            else:
-                return -1, geom
-        status = 0
-        while 1:
-            check = self.check_qc(job)
-            if check == 'running':
-                if wait == 1:
-                    time.sleep(1)
-                elif wait == 2:
-                    status = 2
-                    break
-                else:
-                    if reorder:
-                        return 1, geom, atoms
-                    else:
-                        return 1, geom
-            else:
-                break
-        if check == 'missing':
-            return (-1, geom, atoms) if reorder else (-1, geom)
-        if check != 'normal':
-            if not allow_error:
-                if wait != 2:
-                    if reorder:
-                        return -1, geom, atoms
-                    else:
-                        return -1, geom
+    def get_qc_geom(self, job, natom, wait=0, allow_error=0, previous=0,
+                    reorder: bool = False, *, allow_unstamped=False):
+        """Read a saved geometry, optionally stepping back one row for a scan.
 
-        # A failed IRC can supply its last geometry. A row from a previous
-        # submission cannot stand in for an interrupted attempt.
+        wait=1 blocks and wait=2 can report an active geometry with status 2.
+        allow_error accepts failed steps. After the IRC wait, allow_unstamped
+        accepts only a fresh geometry from an unfinished product log.
+        """
+        def unavailable(status):
+            empty = (status, np.zeros((natom, 3)))
+            return (*empty, np.full(natom, 'H')) if reorder else empty
+
+        check = self.check_qc(job)
+        while check == 'running' and wait == 1:
+            time.sleep(1)
+            check = self.check_qc(job)
+        if check == 'running' and wait != 2:
+            return unavailable(1)
+        if check == 'missing' or (check == 'error' and not allow_error):
+            return unavailable(-1)
+        before = getattr(self, '_rows_at_submit', {}).get(job)
+        recover = allow_unstamped and check == 0 and before is not None
+        if check != 'normal' and not (recover or allow_error or wait == 2):
+            return unavailable(-1)
         rows = list(self.db.select(name=job))
-        before = getattr(self, '_rows_at_submit', {}).get(job, 0)
-        if len(rows) <= previous or (allow_error and len(rows) <= before):
-            return (-1, geom, atoms) if reorder else (-1, geom)
+        if len(rows) <= previous or ((recover or allow_error) and len(rows) <= (before or 0)):
+            return unavailable(-1)
+        status = 2 if check == 'running' else 0
         mol = rows[-1 - previous].toatoms()
         return (status, mol.positions, mol.symbols) if reorder else (status, mol.positions)
 
@@ -1839,88 +1807,33 @@ class QuantumChemistry:
             logger.error('Exiting')
             sys.exit()
 
-        logger.debug('Checking for job {} in db'.format(job))
-        if last is not None:
-            logger.debug('{} is in db'.format(job))
-            for i in range(1):
-                if self.qc == 'gauss':
-                    log_file = job + '.log'
-                elif self.qc == 'qchem':
-                    log_file = job + '.out'
-                elif self.qc == 'orca':
-                    log_file = job + '_sella.log'
-                elif self.qc == 'fc':
-                    log_file = job + '_sella.log'
-                else:
-                    raise ValueError('Unknown code')
-                # The Sella templates stamp 'done' in {job}_sella.log, the
-                # other templates in the QC program's output. With use_sella both
-                # kinds of job run, so take the Sella log when it is there.
-                if getattr(self, 'use_sella', False) and os.path.exists(job + '_sella.log'):
-                    log_file = job + '_sella.log'
-                done_marker = (self.par.get('bimol') and job.startswith(('bimol/', 'product_spin/'))
-                               and os.path.exists(job + '.done'))
-                log_file_exists = os.path.exists(log_file)
-                if log_file_exists and not done_marker:
-                    with open(log_file, 'r') as f:
-                        try:
-                            last_line = f.readlines()[-1]
-                            if 'done' not in last_line:
-                                if self.queuing == 'local' and not self.par['error_missing_local']:
-                                    return 'error'
-                                logger.debug(f'Log file {log_file} is present, '
-                                             'but has no "done" stamp.')
-                                return 0
-                        except IndexError:
-                            logger.debug(f'Log file {log_file} is present, but it is empty.')
-                            if self.queuing == 'local' and not self.par['error_missing_local']:
-                                return 'error'
-                            return 0
-                    logger.debug('Log file is present after {} iterations'.format(i))
-                elif done_marker:
-                    pass
-                else:
-                    if self.queuing == 'local' and not self.par['error_missing_local']:
-                        return 'error'
-                    logger.debug('Checking againg for log file')
-                    time.sleep(1)
-                    log_file_exists = os.path.exists(log_file)
-                    if not log_file_exists:
-                        logger.debug(f'Log file {log_file} is not present.')
-                        return 0
-            
-                # by deleting a log file, you allow restarting a job
-                # open the database
-                rows = list(self.db.select(name=job))
-                # The job writes its pkl before the done stamp, and the two
-                # can become visible in either order over the network. Until
-                # this submission's row is in, the last row belongs to an
-                # earlier step of the same job and must not be reported.
-                expected = getattr(self, '_rows_at_submit', {}).get(job)
-                if expected is not None and len(rows) <= expected:
-                    logger.debug(f'{job}: done stamp seen before its result '
-                                 f'row ({len(rows)} rows, {expected} at submission).')
-                    return 0
-                data = None
-                # take the last entry
-                for row in rows:
-                    if hasattr(row, 'data'):
-                        data = row.data
-                if data is None:
-                    logger.debug('Data is not in database...')
-                    return 0
-                else:
-                    logger.debug('Returning status {}'.format(data['status']))
-                    return data['status']
+        if last is not None and self._stamped(job):
+            # The stamp and database row can become visible in either order.
+            # Read the latest row *after* confirming this submission added one.
+            before = getattr(self, '_rows_at_submit', {}).get(job)
+            if before is not None and self.db.count(name=job) <= before:
+                return 0
+            latest = next(self.db.select(name=job, sort='-id', limit=1), None)
+            if latest is not None and 'status' in latest.data:
+                return latest.data['status']
+        if self.queuing == 'local' and not self.par['error_missing_local']:
+            return 'error'
+        return 0
 
-            logger.debug('log file {} does not exist'.format(log_file))
-            return 0
-        else:
-            logger.debug('job {} is not in database'.format(job))
-            if self.queuing == 'local' and not self.par['error_missing_local']:
-                logger.debug('local qu error')
-                return 'error'
-            return 0
+    def _stamped(self, job):
+        """Check the worker's final line without loading an entire QC log."""
+        suffix = dict(gauss='.log', qchem='.out', orca='_sella.log', fc='_sella.log')[self.qc]
+        if getattr(self, 'use_sella', False) and Path(job + '_sella.log').is_file():
+            suffix = '_sella.log'
+        if (self.par.get('bimol') and job.startswith(('bimol/', 'product_spin/'))
+                and Path(job + '.done').is_file()):
+            suffix = '.done'
+        try:
+            with open(job + suffix, 'rb') as log:
+                log.seek(max(0, log.seek(0, os.SEEK_END) - 128))
+                return log.read().rstrip().split(b'\n')[-1].strip() == b'done'
+        except FileNotFoundError:
+            return False
 
     def limit_jobs(self):
         '''

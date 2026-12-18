@@ -573,8 +573,7 @@ class TestBimol(unittest.TestCase):
         self.assertEqual(transition_state.freq, [-400., 200.])
         self.assertEqual(transition_state.reduced_freqs, [-400., 200.])
 
-    @patch('kinbot.qc.connect')
-    def test_final_gaussian_irc_uses_selected_geometry_and_fresh_hessian(self, _):
+    def test_final_gaussian_irc_uses_selected_geometry_and_fresh_hessian(self):
         parameters = default_parameters()
         parameters.update(bimol=1, qc='gauss', use_sella=0)
         qc = QuantumChemistry(parameters)
@@ -629,8 +628,7 @@ class TestBimol(unittest.TestCase):
             finally:
                 os.chdir(old)
 
-    @patch('kinbot.qc.connect')
-    def test_final_sella_irc_script_uses_selected_geometry(self, _):
+    def test_final_sella_irc_script_uses_selected_geometry(self):
         parameters = default_parameters()
         parameters['bimol'] = 1
         parameters['use_sella'] = 1

@@ -72,16 +72,14 @@ class TestRingPucker(unittest.TestCase):
         rxn = reaction([1, 0, 2, 3, 6])
         _, _, change, _ = rxn.get_constraints(rxn.dihstep + 1, STEP13)
         zero_based = [[c - 1 for c in ci[:-1]] + [ci[-1]] for ci in change]
-        success, moved = modify_geom.modify_coordinates(
-            rxn.species, 'test', STEP13.copy(), zero_based, rxn.species.bond)
-        self.assertEqual(success, 1)
-        self.assertAlmostEqual(geometry.calc_dihedral(*moved[[1, 0, 2, 3]])[0], 15., delta=0.2)
-        self.assertAlmostEqual(np.linalg.norm(moved[1] - moved[6]), 1.2, delta=0.03)
-        self.assertAlmostEqual(np.linalg.norm(moved[3] - moved[6]), 1.35, delta=0.03)
-        # The same changes with the pucker first lose it to the bond refinement.
-        _, flat = modify_geom.modify_coordinates(
-            rxn.species, 'test', STEP13.copy(), zero_based[-1:] + zero_based[:-1], rxn.species.bond)
-        self.assertLess(abs(geometry.calc_dihedral(*flat[[1, 0, 2, 3]])[0]), 5.)
+        for targets in (zero_based, zero_based[-1:] + zero_based[:-1]):
+            with self.subTest(targets=targets):
+                success, moved = modify_geom.modify_coordinates(
+                    rxn.species, 'test', STEP13.copy(), targets, rxn.species.bond)
+                self.assertEqual(success, 1)
+                self.assertAlmostEqual(geometry.calc_dihedral(*moved[[1, 0, 2, 3]])[0], 15., delta=0.2)
+                self.assertAlmostEqual(np.linalg.norm(moved[1] - moved[6]), 1.2, delta=0.03)
+                self.assertAlmostEqual(np.linalg.norm(moved[3] - moved[6]), 1.35, delta=0.03)
 
     def test_gaussian_job_starts_at_the_pucker_and_freezes_it_without_a_value(self):
         rxn = reaction([1, 0, 2, 3, 6])

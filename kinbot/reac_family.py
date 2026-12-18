@@ -211,7 +211,8 @@ def carry_out_reaction(rxn, step, command, bimol=0):
             kwargs.pop('opt', None)
             template_file = f'{kb_path}/tpl/ase_sella_ts_end.tpl.py'
         else:
-            template_file = f'{kb_path}/tpl/ase_{qc.qc}_ts_end.tpl.py'
+            stage = 'opt_well' if qc.qc == 'gauss' else 'ts_end'
+            template_file = f'{kb_path}/tpl/ase_{qc.qc}_{stage}.tpl.py'
         template = open(template_file, 'r').read()
     
         template = template.format(label=rxn.instance_name, bimol=bimol,

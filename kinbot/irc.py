@@ -68,10 +68,9 @@ class IRC:
         reference_identity = require_supported_identity(self.rxn.species)
         for i, direction in enumerate(directions):
             irc_name = '{}_IRC_{}_prod'.format(instance_name, direction[0])
-            err, geom = self.qc.get_qc_geom(irc_name,
-                                                self.rxn.species.natom,
-                                                allow_error=1)
-            if err == -1:
+            err, geom = self.qc.get_qc_geom(
+                irc_name, self.rxn.species.natom, allow_unstamped=not self.par['bimol'])
+            if err != 0:
                 return 0
             if self.problem_in_geom(geom):
                 # this happens seldom that all the atoms are
@@ -225,11 +224,6 @@ class IRC:
                                                   self.rxn.species.nel,
                                                   irc=direction.lower(),
                                                   start_from_geom=start_from_geometry)
-            if self.par['bimol'] and start_from_geometry and self.qc.qc == 'gauss':
-                # The final bimolecular IRC uses the selected TS coordinates,
-                # not the discovery checkpoint and its force constants.
-                kwargs['irc'] = ','.join(option for option in kwargs['irc'].split(',')
-                                         if option.upper() != 'RCFC')
             prod_kwargs = self.qc.get_qc_arguments(irc_name + '_prod', self.rxn.species.mult, self.rxn.species.charge, self.rxn.species.nel)
             if self.qc.qc == 'gauss':
                 #prod_kwargs['opt'] = 'CalcFC, Tight'

@@ -333,21 +333,13 @@ def skip_rotor(name, rot):
 
 def calc_vibrations(mol, label):
     # this is a frequency calculator when ASE is used
-    mol.calc.label = f'{label}_vib'
+    mol.calc.label = os.path.basename(label) + '_vib'
     if 'chk' in mol.calc.parameters:
         del mol.calc.parameters['chk']
     from kinbot.ase_modules.calculators.gaussian import Gaussian
     if isinstance(mol.calc, Gaussian):
-        # Displacements run without the optimization checkpoint. Keep
-        # other guess options, but do not ask Gaussian to read that file.
-        guess = mol.calc.parameters.get('guess')
-        if isinstance(guess, str):
-            options = [option.strip() for option in guess.strip('()').split(',')
-                       if option.strip().lower() != 'read']
-            if options:
-                mol.calc.parameters['guess'] = ','.join(options)
-            else:
-                mol.calc.parameters.pop('guess', None)
+        from kinbot.gaussian_input import fresh_guess
+        fresh_guess(mol.calc.parameters)
     # Compute frequencies in a separate temporary directory to avoid
     # conflicts accessing the cache in parallel calculations.
     if not os.path.isdir(f'{label}_vib'):
@@ -376,6 +368,16 @@ def calc_vibrations(mol, label):
     return freqs, zpe, hessian
 
 
+def checked_frequencies(natom, frequencies, zpe):
+    """Require a complete linear or nonlinear spectrum with its own finite ZPE."""
+    values = np.asarray(frequencies, dtype=float)
+    counts = (0,) if natom == 1 else (1,) if natom == 2 else (3 * natom - 6, 3 * natom - 5)
+    if (values.ndim != 1 or values.size not in counts or not np.isfinite(values).all()
+            or zpe is None or not np.isfinite(zpe)):
+        raise ValueError('Incomplete or nonfinite vibrational analysis')
+    return values
+
+
 def profile_vibrations(mol, label, mode='auto'):
     """Evaluate frequencies on the same calculator as the optimization.
 
@@ -384,16 +386,17 @@ def profile_vibrations(mol, label, mode='auto'):
     The native Hessian is read from the checkpoint by QuantumChemistry later.
     """
     if mode != 'native_hessian':
-        return calc_vibrations(mol, os.path.basename(label))
+        return calc_vibrations(mol, label)
     from kinbot.ase_modules.calculators.gaussian import Gaussian
     from kinbot import reader_gauss
     from kinbot.utils import iowait
     if not isinstance(mol.calc, Gaussian):
         raise ValueError('Native Hessians after Sella require Gaussian.')
-    kwargs = dict(mol.calc.parameters)
-    for key in ('force', 'opt', 'guess', 'geom'):
-        kwargs.pop(key, None)
-    kwargs.update(freq='', chk=os.path.basename(label))
+    from kinbot.gaussian_input import fresh_guess
+    kwargs = {key: value for key, value in mol.calc.parameters.items()
+              if key.lower() not in {'force', 'opt', 'geom', 'symm', 'symmetry', 'nosymm', 'nosymmetry'}}
+    fresh_guess(kwargs)
+    kwargs.update(freq='', symmetry='PG=C1', chk=os.path.basename(label))
     mol.calc = Gaussian(label=label, command=mol.calc.command, **kwargs)
     mol.get_potential_energy()
     iowait(label + '.log', 'gauss')

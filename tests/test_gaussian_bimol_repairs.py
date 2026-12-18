@@ -59,8 +59,16 @@ def test_gaussian_retry_does_not_repeat_cartesian(tmp_path):
     log.write_text('Error termination request processed by link 9999.\n')
     kwargs = dict(opt='CalcFC', freq='')
     for _ in range(3):
-        kwargs = reader_gauss.correct_kwargs(str(log), kwargs, bimol=True)
+        kwargs = reader_gauss.correct_kwargs(str(log), kwargs)
     assert kwargs['opt'] == 'CalcAll,Cartesian'
+
+
+def test_gaussian_orientation_must_match_input_atoms(tmp_path):
+    log = tmp_path / 'geo.log'
+    log.write_text(' Input orientation:\n ----\n Center\n Number\n ----\n'
+                   ' 1 1 0 0.0 0.0 0.0\n 2 8 0 0.0 0.0 1.0\n')
+    with pytest.raises(ValueError, match='atom order'):
+        reader_gauss.read_geom(log, Atoms('OH'))
 
 
 def test_native_irc_export_uses_accepted_points_in_file_order(tmp_path):
@@ -114,12 +122,14 @@ def _run_irc_worker(tmp_path, monkeypatch, outputs, bimol=True):
             calls.append((self.kwargs.copy(), atoms.positions.copy()))
             if label == 'irc':
                 output, failure = outputs.pop(0)
+                if output is None:
+                    raise RuntimeError('Worker failed before replacing the old log')
                 Path('irc.log').write_text(output)
                 Path('irc.com').write_text(str(self.kwargs))
                 if failure:
                     raise RuntimeError('Gaussian corrector failed')
             else:
-                Path(label + '.log').write_text('Normal termination\n')
+                Path(label + '.log').write_text('Normal termination of Gaussian 16\n')
             return -1.
 
     class Database:
@@ -131,10 +141,7 @@ def _run_irc_worker(tmp_path, monkeypatch, outputs, bimol=True):
     monkeypatch.setattr(utils, 'iowait', lambda *a: None)
     monkeypatch.setattr(reader_gauss, 'read_freq', lambda *a: [100.])
     monkeypatch.setattr(reader_gauss, 'read_zpe', lambda *a: .01)
-    if not bimol:
-        monkeypatch.setattr(reader_gauss, 'read_geom', lambda filename, atoms, **kwargs: atoms.positions.copy())
-        monkeypatch.setattr(reader_gauss, 'read_all_irc_geoms', Mock(side_effect=AssertionError(
-            'Ordinary Gaussian IRCs must retain their previous endpoint recovery.')))
+    monkeypatch.setattr(reader_gauss, 'read_geom', lambda filename, atoms, **kwargs: atoms.positions.copy())
     template = Path(kb_path, 'tpl', 'ase_gauss_irc.tpl.py').read_text()
     script = template.format(working_dir=tmp_path, label='irc', atom=['H', 'H'], bimol=bimol,
         geom=[[0., 0., 0.], [0., 0., 1.5]], qc_command='unused',
@@ -159,9 +166,17 @@ def test_no_accepted_irc_points_retry_from_ts_and_do_not_optimize_endpoint(tmp_p
     assert not Path('irc.xyz').exists()
 
 
+def test_failed_launch_cannot_reuse_a_previous_irc_table(tmp_path, monkeypatch):
+    (tmp_path / 'irc.log').write_text(_irc_point(.2) + 'Normal termination of Gaussian 16\n')
+    calls, rows = _run_irc_worker(tmp_path, monkeypatch, [(None, True)])
+    assert len(calls) == 1 and rows[0][1]['data']['status'] == 'error'
+    assert not Path('irc.xyz').exists()
+
+
 def test_successful_retry_uses_accepted_point_for_endpoint(tmp_path, monkeypatch):
     calls, rows = _run_irc_worker(tmp_path, monkeypatch,
-        [('Error termination\n', True), (_irc_point(.2), False)])
+        [('Maximum number of corrector steps exceeded.\nError termination\n', True),
+         (_irc_point(.2) + 'Normal termination of Gaussian 16\n', False)])
     assert len(calls) == 3
     assert calls[-1][0]['label'] == 'irc_prod'
     assert calls[-1][1][0, 2] == .2
@@ -179,15 +194,30 @@ def test_partial_irc_uses_last_accepted_point_not_failed_trial(tmp_path, monkeyp
     assert 'energy' not in rows[0][1]['data']
 
 
-def test_ordinary_irc_keeps_existing_endpoint_recovery(tmp_path, monkeypatch):
-    calls, rows = _run_irc_worker(tmp_path, monkeypatch,
-        [('Error termination\n', True)] * 2, bimol=False)
-    assert len(calls) == 3
-    assert calls[1][0]['irc'] == calls[0][0]['irc']
-    assert calls[-1][0]['label'] == 'irc_prod'
-    assert rows[0][1]['data'] == {'status': 'normal'}
-    assert not Path('irc.irc_attempt1.log').exists()
+@pytest.mark.parametrize('output', [
+    'Error termination\n', 'Normal termination\n', 'CURRENT STRUCTURE\ntruncated',
+    _irc_point(.2).replace(' 1 1 ', ' 1 8 '),
+    'Charge = 1 Multiplicity = 2\n' + _irc_point(.2)])
+def test_ordinary_irc_rejects_missing_or_wrong_endpoint(tmp_path, monkeypatch, output):
+    calls, rows = _run_irc_worker(tmp_path, monkeypatch, [(output, True)], bimol=False)
+    assert len(calls) == 1 and rows[0][1]['data']['status'] == 'error'
     assert not Path('irc.xyz').exists()
+
+
+def test_ordinary_irc_uses_accepted_endpoint(tmp_path, monkeypatch):
+    calls, rows = _run_irc_worker(tmp_path, monkeypatch,
+                                  [(_irc_point(.3) + 'Error termination', True)], bimol=False)
+    assert len(calls) == 2 and calls[1][1][0, 2] == .3
+    assert rows[0][1]['data']['irc_completed'] is False
+
+
+def test_incomplete_spectrum_cannot_validate_an_endpoint():
+    from kinbot.frequencies import checked_frequencies
+    for freq, zpe in [([], .02), ([1, 2], .02), ([1, np.nan, 3], .02), ([1, 2, 3], np.nan)]:
+        with pytest.raises(ValueError, match='vibrational'):
+            checked_frequencies(3, freq, zpe)
+    for count in (3, 4):
+        assert len(checked_frequencies(3, [120.] * count, .02)) == count
 
 
 @pytest.mark.parametrize('scan,raises,ending,expected', [
@@ -211,7 +241,7 @@ def test_constrained_gaussian_step(tmp_path, monkeypatch, scan, raises, ending, 
     monkeypatch.setattr(Gaussian, 'get_potential_energy', calculate)
     script = Path(kb_path, 'tpl/ase_gauss_ts_search.tpl.py').read_text()
     exec(script.format(working_dir=tmp_path, label='oh', geom=geom, atom=['O', 'H'],
-                       scan=scan, kwargs={}, qc_command='g16'), {})
+                       scan=scan, kwargs={'opt':'CalcFC'}, qc_command='g16'), {})
     row = connect('kinbot.db').get(name='oh')
     assert row.data.status == expected
     if raises or expected == 'error':
@@ -221,7 +251,9 @@ def test_constrained_gaussian_step(tmp_path, monkeypatch, scan, raises, ending, 
         assert row.positions[1, 2] == 1.
 
 
-def test_gaussian_well_retry_keeps_last_geometry(tmp_path, monkeypatch):
+@pytest.mark.parametrize('reason, count', [('No orientation', 1),
+    ('Error in internal coordinate system', 2)])
+def test_gaussian_well_retry_keeps_last_geometry(tmp_path, monkeypatch, reason, count):
     from ase.db import connect
     from kinbot import kb_path
     monkeypatch.chdir(tmp_path)
@@ -229,13 +261,25 @@ def test_gaussian_well_retry_keeps_last_geometry(tmp_path, monkeypatch):
     attempts = []
     def calculate(self, atoms=None, **kwargs):
         attempts.append(atoms.positions.copy())
-        Path('oh.log').write_text(f'Attempt {len(attempts)}\nError termination\n')
+        Path('oh.log').write_text(f'Attempt {len(attempts)}\n{reason}\nError termination\n')
         raise RuntimeError('No Gaussian orientation table')
 
     monkeypatch.setattr(Gaussian, 'get_potential_energy', calculate)
     script = Path(kb_path, 'tpl/ase_gauss_opt_well.tpl.py').read_text()
     exec(script.format(working_dir=tmp_path, label='oh', geom=geom, atom=['O', 'H'],
-                       kwargs={}, qc_command='g16'), {})
-    np.testing.assert_array_equal(attempts, [geom] * 4)
-    assert Path('oh.opt_attempt1.log').read_text() == 'Attempt 1\nError termination\n'
+                       kwargs={'opt':'CalcFC'}, qc_command='g16'), {})
+    np.testing.assert_array_equal(attempts, [geom] * count)
+    if count == 2:
+        assert Path('oh.opt_attempt1.log').read_text().startswith('Attempt 1')
     assert connect('kinbot.db').get(name='oh').data.status == 'error'
+
+
+def test_last_harmonic_analysis_keeps_its_own_zpe(tmp_path):
+    out = tmp_path / 'opt.log'
+    out.write_text(" Harmonic frequencies\n Frequencies -- 1 2 3\n Zero-point correction= 0.1\n"
+                   " Harmonic frequencies\n Frequencies -- 4 5 6\n Zero-point correction= 0.2\n")
+    assert reader_gauss.read_freq(out, 'HHO') == [4, 5, 6]
+    assert reader_gauss.read_zpe(out) == .2
+    with out.open('a') as stream:
+        stream.write(' Harmonic frequencies\n Frequencies -- 7 8 9\n')
+    assert np.isnan(reader_gauss.read_zpe(out))

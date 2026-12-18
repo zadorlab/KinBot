@@ -68,10 +68,9 @@ class IRC:
         reference_identity = require_supported_identity(self.rxn.species)
         for i, direction in enumerate(directions):
             irc_name = '{}_IRC_{}_prod'.format(instance_name, direction[0])
-            err, geom = self.qc.get_qc_geom(irc_name,
-                                                self.rxn.species.natom,
-                                                allow_error=1)
-            if err == -1:
+            err, geom = self.qc.get_qc_geom(
+                irc_name, self.rxn.species.natom, allow_unstamped=not self.par['bimol'])
+            if err != 0:
                 return 0
             if self.problem_in_geom(geom):
                 # this happens seldom that all the atoms are
@@ -156,13 +155,8 @@ class IRC:
             return st_pts[prod_hit]
 
     def problem_in_geom(self, geom):
-        # check if interatomic distances are closer than 0.3 Angstrom
-        for i in range(len(geom)):
-            for j in range(i + 1, len(geom)):
-                dist = np.linalg.norm(geom[i] - geom[j])
-                if dist < 0.3:
-                    return 1
-        return 0
+        from kinbot.modify_geom import valid_geometry
+        return not valid_geometry(geom, self.rxn.species.natom, .3)
 
     def check_irc(self):
         instance_name = self._job_name()
@@ -183,6 +177,10 @@ class IRC:
         else:
             err, geom = self.qc.get_qc_geom(
                 self.rxn.instance_name, self.rxn.species.natom)
+            if err:
+                raise ValueError(f'{instance_name}: missing IRC starting geometry.')
+        if self.problem_in_geom(geom):
+            raise ValueError(f'{instance_name}: invalid IRC starting geometry.')
         directions = ['Forward', 'Reverse']
         for direction, state in zip(directions, status):
             # A retry must leave the other direction's checkpoint and script
@@ -190,6 +188,8 @@ class IRC:
             if state != 0:
                 continue
             irc_name = '{}_IRC_{}'.format(instance_name, direction[0])
+            if self.qc.check_qc(irc_name) != 0:
+                continue
             # This boolean is false if the checkpoint file is available
             # and true if no checkpoint file is found.
             # In the latter case, the geometry needs to be supplied to
@@ -224,11 +224,6 @@ class IRC:
                                                   self.rxn.species.nel,
                                                   irc=direction.lower(),
                                                   start_from_geom=start_from_geometry)
-            if self.par['bimol'] and start_from_geometry and self.qc.qc == 'gauss':
-                # The final bimolecular IRC uses the selected TS coordinates,
-                # not the discovery checkpoint and its force constants.
-                kwargs['irc'] = ','.join(option for option in kwargs['irc'].split(',')
-                                         if option.upper() != 'RCFC')
             prod_kwargs = self.qc.get_qc_arguments(irc_name + '_prod', self.rxn.species.mult, self.rxn.species.charge, self.rxn.species.nel)
             if self.qc.qc == 'gauss':
                 #prod_kwargs['opt'] = 'CalcFC, Tight'
@@ -242,11 +237,7 @@ class IRC:
                 kwargs.pop('guess', None)
                 prod_kwargs.pop('opt', None)
                 prod_kwargs.pop('freq', None)
-                if self.par['bimol']:
-                    template_file = (
-                        f'{kb_path}/tpl/ase_sella_bimol_irc.tpl.py')
-                else:
-                    template_file = f'{kb_path}/tpl/ase_sella_irc.tpl.py'
+                template_file = f'{kb_path}/tpl/ase_sella_irc.tpl.py'
             else:
                 template_file = f'{kb_path}/tpl/ase_{self.qc.qc}_irc.tpl.py'
             template = open(template_file, 'r').read()

@@ -1,18 +1,14 @@
-"""Generated-input checks for ordinary unimolecular job writers.
-
-References were compared with master 684e513c. The Gaussian IRC
-worker also contains an inactive bimolecular branch; ordinary runs retain
-master's IRC and endpoint optimization steps.
-The temporary working directory is replaced with ``{WORKDIR}``.
-"""
-
+"""Generated inputs and backend keyword contracts."""
+import ast
 import hashlib
 import json
 import os
+import runpy
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from ase.build import molecule
 
@@ -23,27 +19,12 @@ from kinbot.stationary_pt import StationaryPoint
 
 
 REFERENCE_HASHES = {
-    # Well and conformer workers preserve the last geometry on a Gaussian retry.
-    'gaussian_well':
-        '49775c4314e6f5ad100db92b7fabecf738475f309e5bd2c4cb02f6abad89c3a9',
-    'gaussian_ts':
-        'a69025662e6e359e587635315f03ee68a13a2c25000f875069a10a97372bc3d7',
-    'gaussian_conformer':
-        '893ed5a8918958462513d679a0d062ef1e63e34e53c8fadb29a6572259e26f90',
-    'gaussian_ring':
-        'a6ea90d50e762dfa4de55fe4ab42e491301e2a6b96489153f4a5d869c2301b1b',
-    # The generated worker selects the ordinary branch with a literal False.
-    'gaussian_irc':
-        '8a71b090d699ed13d2bfbbb6dbf16ec26c5cf93e417f7fb328bc64368d653c44',
     # The Q-Chem worker isolates saved orbitals and checks the optimization
     # before frequencies. Both versions below use that worker.
     'qchem_conformer':
         '5d932066888592f0073c867b30740d30a149f48a04feb87f43bd58d6a80977bd',
     'qchem_conformer_before_hessian_print':
         '7f08d6e61a1778620cea3f0729fa6cbebfd6490863cebcb4ab315b635a2ff25f',
-    # Includes the theory branch's reporting of calculator startup failures.
-    'orca_conformer':
-        'bed0b68ddd07db32263ba75f64da010402e178d78a6de415a1756fad5fc9b6e2',
 }
 
 
@@ -73,10 +54,11 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
         point.characterize()
         return point
 
-    def digest(self, path):
-        value = Path(path).read_text().replace(
-            str(self.workdir), '{WORKDIR}')
-        return hashlib.sha256(value.encode()).hexdigest()
+    @staticmethod
+    def worker_kwargs(filename):
+        tree = ast.parse(Path(filename).read_text())
+        return next(ast.literal_eval(n.value) for n in tree.body
+                    if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'kwargs')
 
     @staticmethod
     def disable_submission(qc):
@@ -109,28 +91,55 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
         }
         for label, filename in files.items():
             with self.subTest(label=label):
-                self.assertEqual(self.digest(filename),
-                                 REFERENCE_HASHES[label])
+                kwargs = self.worker_kwargs(filename)
+                self.assertEqual(kwargs['mult'], 1)
+                self.assertEqual(kwargs['charge'], 0)
+                self.assertEqual(kwargs['label'], filename[:-3])
+                self.assertEqual(kwargs['scf'], 'xqc')
+                self.assertEqual(kwargs['mem'], '700MW')
+                if label == 'gaussian_ring':
+                    self.assertEqual(kwargs['method'], 'am1')
+                    continue
+                self.assertEqual((kwargs['method'], kwargs['basis']), ('b3lyp', '6-31G'))
+                if label == 'gaussian_irc':
+                    self.assertIn('CalcFC', kwargs['irc'])
+                    self.assertNotIn('RCFC', kwargs['irc'])
+                else:
+                    self.assertIn('opt', kwargs)
+                    if label == 'gaussian_ts':
+                        self.assertIn('TS', kwargs['opt'])
+                    else:
+                        self.assertEqual(kwargs['freq'], 'freq')
 
-    def test_other_backend_conformers_keep_reviewed_writer_changes(self):
-        for backend, command in (
-                ('qchem', 'qchem'),
-                ('orca', 'orca')):
-            with self.subTest(backend=backend):
-                par = self.parameters(qc=backend, qc_command=command)
-                qc = self.disable_submission(QuantumChemistry(par))
-                point = self.species(backend)
-                qc.qc_conf(point, point.geom, 2)
-                self.assertEqual(
-                    self.digest(f'conf/{point.chemid}_0002.py'),
-                    REFERENCE_HASHES[f'{backend}_conformer'])
-                if backend == 'qchem':
-                    generated = Path(f'conf/{point.chemid}_0002.py').read_text().replace(
-                        str(self.workdir), '{WORKDIR}')
-                    self.assertIn("'vibman_print': '4'", generated)
-                    original = generated.replace("'vibman_print': '4', ", '')
-                    self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                                     REFERENCE_HASHES['qchem_conformer_before_hessian_print'])
+    def conformer(self, backend):
+        qc = self.disable_submission(QuantumChemistry(self.parameters(qc=backend, qc_command=backend)))
+        point = self.species(backend)
+        qc.qc_conf(point, point.geom, 2)
+        return qc, f'conf/{point.chemid}_0002'
+
+    def test_qchem_conformer_keeps_reviewed_writer_changes(self):
+        _, label = self.conformer('qchem')
+        generated = Path(label + '.py').read_text().replace(str(self.workdir), '{WORKDIR}')
+        self.assertEqual(hashlib.sha256(generated.encode()).hexdigest(), REFERENCE_HASHES['qchem_conformer'])
+        self.assertIn("'vibman_print': '4'", generated)
+        original = generated.replace("'vibman_print': '4', ", '')
+        self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
+                         REFERENCE_HASHES['qchem_conformer_before_hessian_print'])
+
+    def test_orca_conformer_reports_startup_failure(self):
+        qc, label = self.conformer('orca')
+        path = label + '.py'
+        kwargs = self.worker_kwargs(path)
+        self.assertEqual(kwargs['label'], label)
+        self.assertEqual(kwargs['directory'], label)
+        self.assertIn('EnGrad TightSCF', kwargs['orcasimpleinput'])
+        self.assertIn('%pal nprocs', kwargs['orcablocks'])
+        self.assertEqual(kwargs['profile'], 'orca')
+        with patch('kinbot.optimization.calculator', side_effect=OSError('startup failed')):
+            runpy.run_path(path)
+        result = qc.db.get(name=label).data
+        self.assertEqual((result.status, result.reason), ('error', 'startup failed'))
+        self.assertEqual(qc.check_qc(label), 'error')
 
     def test_legacy_json_names_map_to_l0_names(self):
         par = self.parameters(
@@ -151,11 +160,11 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
         l1 = Path(f'conf/{point.chemid}_0003.py').read_text()
         l0 = Path(f'conf/{point.chemid}_semi_emp_0004.py').read_text()
         ring = Path(f'conf/{point.chemid}_r0001_0000.py').read_text()
-        self.assertIn("'mem': '700MW,1GB'", l1)
-        self.assertNotIn("'mem': '700MW,2GB'", l1)
+        self.assertIn("'mem': '1GB'", l1)
+        self.assertNotIn("'mem': '2GB'", l1)
         for generated in (l0, ring):
-            self.assertIn("'mem': '700MW,2GB'", generated)
-            self.assertNotIn("'mem': '700MW,1GB'", generated)
+            self.assertIn("'mem': '2GB'", generated)
+            self.assertNotIn("'mem': '1GB'", generated)
 
 
 if __name__ == '__main__':

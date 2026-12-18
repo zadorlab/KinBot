@@ -4,6 +4,7 @@ import logging
 import numpy as np
 import copy
 from kinbot import constants
+from kinbot.gaussian_input import keyword, route_options, fresh_guess
 
 """
 Functions to read Gaussian output files.
@@ -74,8 +75,11 @@ def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
             if 'Input orientation:' in line:
                 first_atom = len(data) - index + 4
                 try:
-                    coords = np.array([line.split()[3:6] for line in
-                                       data[first_atom:first_atom + len(mol)]], dtype=float)
+                    table = [line.split() for line in data[first_atom:first_atom + len(mol)]]
+                    if any(len(row) < 6 or int(row[0]) != i or int(row[1]) != mol.numbers[i - 1]
+                           for i, row in enumerate(table, 1)):
+                        raise ValueError('Wrong atom order in Gaussian orientation table.')
+                    coords = np.array([row[3:6] for row in table], dtype=float)
                     if coords.shape != geom.shape or not np.isfinite(coords).all():
                         raise ValueError('Incomplete Gaussian orientation table.')
                 except ValueError:
@@ -126,19 +130,14 @@ def read_all_geoms(outfile, mol, charge=None, mult=None, from_line=0):
     return geoms
 
 def read_zpe(outfile):
-    """
-    Read the zpe
-    """
-
+    """Return the ZPE of the final harmonic analysis, if present."""
     with open(outfile) as f:
-        lines = f.readlines()
-
-    zpe = np.nan
-    for line in reversed(lines):
-        if 'Zero-point correction=' in line:
-            zpe = float(line.split()[2])
-
-    return zpe
+        for line in reversed(f.readlines()):
+            if 'Zero-point correction=' in line:
+                return float(line.split()[2])
+            if 'Harmonic frequencies' in line:
+                break
+    return np.nan
 
 
 def read_freq(outfile, atom):
@@ -149,22 +148,13 @@ def read_freq(outfile, atom):
     with open(outfile) as f:
         lines = f.readlines()
 
-    natom = len(atom)
-
     freq = []
-    if natom == 1:
-        return freq
-    else:
-        for line in lines:
-            if 'Frequencies' in line:
-                if natom == 2:
-                    freq.append(np.array(line.split()[2]).astype(float))
-                    break
-                else:
-                    f = np.array(line.split()[2:5]).astype(float)
-                    freq.extend(f)
-
-    return freq
+    for line in lines:
+        if 'Harmonic frequencies' in line:
+            freq.clear()
+        if line.lstrip().startswith('Frequencies -- '):
+            freq.extend(map(float, line.split()[2:]))
+    return freq if len(atom) > 1 else []
 
 
 def read_convergence(outfile):
@@ -352,57 +342,54 @@ def read_imag_mode(job, natom):
 
 
 def read_all_irc_geoms(outfile):
-    """
-    Read the IRC geometries from a Gaussian 16 log file.
-    Used in sampler code.
-    """
-
-    with open(outfile) as f:
-        lines = f.readlines()
-
-    geometries = []
-    atom = None
-    charge = mult = None
-    for index, line in enumerate(lines):
-        if 'Charge = ' in line:
-            charge = line.split()[2]
-            mult = line.split()[5]
-        if 'CURRENT STRUCTURE' in line:
-            # Corrector trial orientations are not accepted IRC points. Keep
-            # complete CURRENT STRUCTURE tables even if the last is truncated.
-            numbers, geom = [], []
-            for row in lines[index + 6:]:
-                if '-------' in row:
-                    if (numbers and np.all(np.isfinite(geom)) and
-                            (atom is None or numbers == atom.tolist())):
-                        atom = np.asarray(numbers, dtype=int)
-                        geometries.append(geom)
-                    break
-                fields = row.split()
+    """Read only closed CURRENT STRUCTURE tables, skipping trial orientations."""
+    frames = []
+    atom = charge = mult = rows = None
+    with open(outfile) as stream:
+        for line in stream:
+            if 'Charge =' in line and 'Multiplicity =' in line:
+                charge, mult = line.split()[2:6:3]
+            if 'CURRENT STRUCTURE' in line:
+                rows = []
+            elif rows is not None:
+                if '-------' in line and rows:
+                    numbers = np.array([r[0] for r in rows])
+                    geom = np.array([r[1:] for r in rows])
+                    if np.isfinite(geom).all() and (atom is None or np.array_equal(atom, numbers)):
+                        atom = numbers
+                        frames.append(geom)
+                    rows = None
+                    continue
+                fields = line.split()
+                if not rows and (not fields or not fields[0].isdigit()):
+                    if 'orientation:' in line:
+                        rows = None
+                    continue
                 try:
-                    if len(fields) != 5 or int(fields[0]) != len(numbers) + 1:
-                        break
-                    numbers.append(int(fields[1]))
-                    geom.append([float(v) for v in fields[2:5]])
+                    if len(fields) not in (5, 6) or int(fields[0]) != len(rows) + 1:
+                        rows = None
+                    else:
+                        rows.append((int(fields[1]), *map(float, fields[-3:])))
                 except ValueError:
-                    break
-    return atom, np.asarray(geometries) if geometries else None, charge, mult
+                    rows = None
+    return atom, np.asarray(frames) if frames else None, charge, mult
 
 
 def irc_retry_kwargs(kwargs):
-    """Retry from the original TS, with a fresh Hessian and smaller IRC step."""
+    """Recompute force constants for a failed corrector at the original TS."""
     result = kwargs.copy()
-    options = [value.strip() for value in result['irc'].split(',')]
-    step = next((int(value.split('=')[1]) for value in options
-                 if value.lower().startswith('stepsize=')), 10)
-    cycles = next((int(value.split('=')[1]) for value in options
-                   if value.lower().startswith('maxcycle=')), 20)
-    options = [value for value in options if value.lower() not in ('rcfc', 'calcfc', 'restart')
-               and not value.lower().startswith(('stepsize=', 'maxcycle='))]
-    options += ['CalcFC', f'StepSize={max(1, step // 2)}', f'MaxCycle={max(100, cycles)}']
-    result['irc'] = ','.join(options)
+    opts = {keyword(opt): opt for opt in route_options(result['irc'])}
+    if 'dvv' in opts:
+        return result
+    step = int(opts.pop('stepsize', 'StepSize=10').split('=')[1])
+    cycles = int(opts.pop('maxcycle', 'MaxCycle=20').split('=')[1])
+    for flag in ('rcfc', 'calcfc', 'restart'):
+        opts.pop(flag, None)
+    smaller = (-1 if step < 0 else 1) * max(1, abs(step) // 2)
+    result['irc'] = ','.join([*opts.values(), 'CalcFC', f'StepSize={smaller}',
+                              f'MaxCycle={max(100, cycles)}'])
     result.pop('geom', None)
-    result.pop('guess', None)
+    fresh_guess(result)
     return result
 
 
@@ -421,31 +408,21 @@ def write_irc_trajectory(outfile, destination):
     return False
 
 
-def correct_kwargs(outfile, kwargs, bimol=False):
-    """Function to correct errors by modifying the kwargs of the ase calculator.
-
-    @param outfile: Output file of gaussian (.log file)
-    @param kwargs: Original keyword arguments.
-    @return kwargs: New keyword arguments.
-    """
+def correct_kwargs(outfile, kwargs):
+    """Return a changed optimizer only for the matching native failure."""
+    from kinbot.utils import tail
     if 'opt' not in kwargs:
         return kwargs
-
-    from kinbot.utils import tail
-    outf_end = tail(outfile, 10)
-    # Bimolecular retries must not append the same Cartesian option repeatedly.
-    def has_cartesian():
-        options = kwargs['opt'].lower() if bimol else kwargs['opt']
-        return 'cartesian' in options
-
-    # Use cartesian coordinates when internal ones fail.
-    if 'Error in internal coordinate system' in outf_end \
-            and not has_cartesian():
-        kwargs['opt'] += ', cartesian'
-    elif 'Error termination request processed by link 9999.' in outf_end:
-        kwargs['opt'] = kwargs['opt'].replace('CalcFC', 'CalcAll')
-        kwargs.pop('freq', None)
-        if not has_cartesian():
-            kwargs['opt'] += ',Cartesian'
-
-    return kwargs
+    ending = tail(outfile, 15).lower()
+    limit = 'error termination request processed by link 9999' in ending
+    if not (limit or 'error in internal coordinate system' in ending):
+        return kwargs
+    result = kwargs.copy()
+    options = route_options(kwargs['opt'])
+    if limit and 'calcfc' in {keyword(opt) for opt in options}:
+        options = ['CalcAll' if keyword(opt) == 'calcfc' else opt for opt in options]
+        result.pop('freq', None)
+    if not any(keyword(opt) in ('cartesian', 'modredundant', 'modredun') for opt in options):
+        options.append('Cartesian')
+    result['opt'] = ','.join(options)
+    return result

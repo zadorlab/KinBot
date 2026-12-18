@@ -27,17 +27,16 @@ def carry_out_reaction(rxn, step, command, bimol=0):
 
     ts = True
     reuse_only = worker_par.get('profiled_l1_reuse_only', 0)
+    status = qc.check_qc(rxn.instance_name, ts_step=step > 0)
+    if status == 'running':
+        return step
     if reuse_only:
-        status = qc.check_qc(rxn.instance_name)
-        if status == 'running':
-            return step
         if status == 'error':
             return -1
         if status != 'normal':
             raise MissingL1Result(f'{rxn.instance_name}: completed L1 TS result is '
                                     'required by profiled_l1_reuse_only; no job was submitted.')
     if step > 0:
-        status = qc.check_qc(rxn.instance_name, ts_step=True)
         if status == 'missing':
             logger.warning('%s: TS search step %d left the queue without a result.',
                            rxn.instance_name, step)
@@ -50,19 +49,20 @@ def carry_out_reaction(rxn, step, command, bimol=0):
                                      max_step=rxn.max_step, scan=rxn.scan)
     if step == 0 or reuse_only:
         if qc.is_in_database(rxn.instance_name):
-            if qc.check_qc(rxn.instance_name) == 'normal':  # log file is present and is in the db
+            if status == 'normal':  # log file is present and is in the db
                 err, freq = qc.get_qc_freq(rxn.instance_name, rxn.species.natom)
                 if err == 0 and len(freq) > 0.:  # only final calculations have frequencies
                     err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom)
-                    step = rxn.max_step + 1  # this shortcuts the search, jumps to the end
-                    return step
+                    if err or not modify_geom.valid_geometry(geom, rxn.species.natom):
+                        return -1
+                    return rxn.max_step + 1
                 if reuse_only:
                     raise MissingL1Result(f'{rxn.instance_name}: L1 TS search is incomplete '
                                             '(final frequencies are missing); '
                                             'profiled_l1_reuse_only prevents further steps.')
-            if qc.check_qc(rxn.instance_name) == 'error':  # log file is not present
+            if status == 'error':  # log file is not present
                 err, geom = qc.get_qc_geom(rxn.instance_name, rxn.species.natom, allow_error=1)
-                if np.sum(geom) == 0:
+                if err or not modify_geom.valid_geometry(geom, rxn.species.natom):
                     return -1  # we don't want this to be repeated
 
         if rxn.skip and len(rxn.instance) < 4:
@@ -78,6 +78,9 @@ def carry_out_reaction(rxn, step, command, bimol=0):
                            rxn.instance_name, step)
             return -1
 
+    if not modify_geom.valid_geometry(geom, rxn.species.natom):
+        logger.error('%s: invalid input geometry at step %s', rxn.instance_name, step)
+        return -1
     step, fix, change, release = rxn.get_constraints(step, geom)
     logger.debug(f'status of constraints step {step} fix {fix} chage {change} release {release}')
 
@@ -101,6 +104,9 @@ def carry_out_reaction(rxn, step, command, bimol=0):
                                                        change_starting_zero,
                                                        rxn.species.bond,
                                                        write_files=0)
+        if success != 1 or not modify_geom.valid_geometry(geom, rxn.species.natom):
+            logger.error('%s: constraints failed at step %s', rxn.instance_name, step)
+            return -1
         for c in change:
             fix.append(c[:-1])
         change = []
@@ -203,12 +209,13 @@ def carry_out_reaction(rxn, step, command, bimol=0):
         if qc.use_sella:
             kwargs.pop('freq', None)
             kwargs.pop('opt', None)
-            template_file = f'{kb_path}/tpl/ase_sella_ts_end.tpl.py'
+            template_file = f'{kb_path}/tpl/ase_sella_opt_well.tpl.py'
         else:
-            template_file = f'{kb_path}/tpl/ase_{qc.qc}_ts_end.tpl.py'
+            stage = 'opt_well' if qc.qc == 'gauss' else 'ts_end'
+            template_file = f'{kb_path}/tpl/ase_{qc.qc}_{stage}.tpl.py'
         template = open(template_file, 'r').read()
     
-        template = template.format(label=rxn.instance_name, bimol=bimol,
+        template = template.format(label=rxn.instance_name, order=1, bimol=bimol,
                                 frequency_mode=qc.frequency_mode, optimizer=qc.optimizer,
                                 profiled=qc.theory_level is not None,
                                    kwargs=kwargs,

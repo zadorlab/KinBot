@@ -110,6 +110,7 @@ def clean_files(diagnostic=False, qc=None):
     import logging
     import numpy as np
     from kinbot.ase_modules.io.formats import read
+    from kinbot.ase_modules.io.gaussian import SCFFailure
     logger = logging.getLogger('KinBot')
     files = os.listdir()
 
@@ -158,7 +159,7 @@ def clean_files(diagnostic=False, qc=None):
             elif ff.endswith('.pkl'):
                 os.remove(ff)
         else:
-            if len(ff) > 4 and ff[-4:] == '.log':
+            if ff.endswith('.log') and os.path.isfile(ff[:-4] + '.com'):
                 log.append(ff)
 
     for ll in log:
@@ -173,7 +174,7 @@ def clean_files(diagnostic=False, qc=None):
         else:
             try:
                 atoms = read(ll)
-            except (StopIteration, ValueError):
+            except (StopIteration, ValueError, SCFFailure, IndexError):
                 continue
             else:
                 if len(atoms.positions) > 1 and np.all(atoms.positions == 0):

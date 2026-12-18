@@ -14,6 +14,7 @@ from kinbot.fairchem_utils import load_predictor
 @pytest.mark.parametrize('default_merge', [False, True])
 def test_compile_settings_for_old_and_new_fairchem_defaults(
         tmp_path, monkeypatch, local, enabled, default_merge):
+    monkeypatch.setenv('HF_HUB_CACHE', str(tmp_path / 'empty'))
     modules = {}
     for name in ('fairchem', 'fairchem.core', 'fairchem.core.units',
                  'fairchem.core.units.mlip_unit', 'fairchem.core.units.mlip_unit.api',
@@ -46,3 +47,20 @@ def test_compile_settings_for_old_and_new_fairchem_defaults(
     assert vars(settings) == dict(defaults, compile=bool(enabled),
                                  merge_mole=True if enabled else default_merge)
     assert defaults['compile'] is True
+
+
+def test_cache_rejects_ambiguous_or_missing_pins(tmp_path, monkeypatch):
+    from kinbot.fairchem_utils import checkpoint
+
+    monkeypatch.setenv('HF_HUB_CACHE', str(tmp_path))
+    repo = tmp_path / 'models--facebook--UMA'
+    for rev in 'ab':
+        filepath = repo / 'snapshots' / (rev * 40) / 'checkpoints/uma-test.pt'
+        filepath.parent.mkdir(parents=True)
+        filepath.touch()
+        assert checkpoint('uma-test') == (str(filepath) if rev == 'a' else None)
+    (repo / 'refs').mkdir()
+    (repo / 'refs/main').write_text('b' * 40)
+    assert checkpoint('uma-test') == str(filepath)
+    (repo / 'refs/main').write_text('c' * 40)
+    assert checkpoint('uma-test') is None

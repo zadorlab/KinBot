@@ -4,6 +4,7 @@ import numpy as np
 import copy
 
 from kinbot import geometry
+from kinbot.find_motif import start_motif
 
 logger = logging.getLogger('KinBot')
 
@@ -679,78 +680,37 @@ def add(j, list, zmat, zmat_atom, zmatorder, zmat_ref, atom, cart):
 
 
 def order_rotors(rotors, bond, natom, atom):
-    """
-    Order rotors such that the shortest path between two subsequent rotors
-    does not involve atoms of other rotors
-    path_length: negative in case of overlap, 0 in case of directly bonded
-    and positive in case of a pathway between both subsequent rotors
-    connecting list: empty list in case of overlap or if directly bonded,
-    chain atoms between to rotors in all other cases.
-    """
-
-    ordered = [rotors[0]]
-    path_length = []
-    connecting_list = []
-    connected_rotor = []
-
+    """Attach each successive rotor to its closest already placed rotor."""
+    ordered = rotors[:1]
+    lengths, paths, parents = [], [], []
     while len(ordered) < len(rotors):
-        min = 999
-        list = []
-        rotor = []
-        for r1 in rotors:
-            new = 1
-            for r2 in ordered:
-                if r1 == r2:
-                    new = 0
-            if new:
-                for r2 in ordered:
-                    m, l = get_minimum_pathway(bond, r1, r2, natom, atom)
-                    if m < min:
-                        rotor = r2
-                        next = r1
-                        min = m
-                        list = l
-        connected_rotor.append(rotor)
-        path_length.append(m)
-        ordered.append(next)
-        connecting_list.append(list)
-
-    return ordered, connecting_list, connected_rotor, path_length
+        choices = ((get_minimum_pathway(bond, r, parent, natom, atom), r, parent)
+                   for r in rotors if r not in ordered for parent in ordered)
+        (length, path), child, parent = min(choices, key=lambda choice: choice[0][0])
+        ordered.append(child)
+        parents.append(parent)
+        lengths.append(length)
+        paths.append(path)
+    return ordered, paths, parents, lengths
 
 
 def get_minimum_pathway(bond, r1, r2, natom, atom):
-    """
-    This method gets the minimum pathway between r1 and r2
-    if r1 and r2 overlaps, it returns a negative number with the number of overlapping atoms
-    if the two rotors are bonded with no overlap, it returns the value 0
-    if the rotors are not bonded, it returns the length of the minimum pathway between both,
-    and the pathway atoms
-    """
-
-    overlap = []
-    for a1 in r1:
-        for a2 in r2:
-            if a1 == a2:
-                overlap.append(a1)
-    if len(overlap) > 0:
+    """Return negative overlap, or the number of intervening atoms and shortest path."""
+    from collections import deque
+    overlap = [a for a in r1 if a in r2]
+    if overlap:
         return -len(overlap), overlap
-
-    # the rotors do not overlap, check for direct bonds
-    for a1 in r1:
-        for a2 in r2:
-            if bond[a1][a2] > 0:
-                return 0, [a1, a2]
-
-    # no bonds, check for the shortest pathway
-    for i in range(3, natom):
-        motif = ['X' for j in range(i)]
-        instances = start_motif(motif, natom, bond, atom, -1, [[k] for k in range(natom)])
-        for ins in instances:
-            if ins[0] in r1 and ins[-1] in r2:
-                return i - 2, ins
-            if ins[0] in r2 and ins[-1] in r1:
-                ins.reverse()
-                return i, ins
+    seen = set(r1)
+    paths = deque([i] for i in r1)
+    while paths:
+        path = paths.popleft()
+        for j in np.flatnonzero(np.asarray(bond[path[-1]]) > 0):
+            if j in r2:
+                return len(path) - 1, path + [int(j)]
+            if j not in seen:
+                seen.add(j)
+                paths.append(path + [int(j)])
+    raise ValueError(f'No bonded path between rotors {r1} and {r2}.')
 
 
 def estoktp_zmat(species, fname):
@@ -791,7 +751,8 @@ def estoktp_zmat(species, fname):
                 zmat_copy = copy.deepcopy(zmat)
                 zmat_copy[j][2] += float(k * 10)
                 cart = make_cart_from_zmat(zmat_copy, zmat_atom, zmat_ref, natom, atom, zmatorder)
-                cart = translate_and_rotate(cart, rotor[1], rotor[2])
+                cart = geometry.translate_and_rotate(
+                    cart, rotor[1], rotor[2])
 
                 f.write(write_cart(cart, atom))
 
@@ -902,28 +863,29 @@ def make_cart_from_zmat(zmat, zmat_atom, zmat_ref, natom, atom, zmatorder, err=F
 
                 # D is placed parallel to the B-C axis, relative to A (the origin)
                 # B->C vector
-                bc = [cart[c][j] - cart[b][j] for j in range(3)]
-                if err == True and np.linalg.norm(bc) == 0:
+                bc = np.asarray(cart[c] - cart[b], dtype=float)
+                bc_norm = np.linalg.norm(bc)
+                if bc_norm <= 1.e-12:
                     return -1
-                bc = bc / np.linalg.norm(bc)
-                # y/x = p
-                # z/x = q
-                # x^2 + y^2 + z^2 = r^2
-                # therefore x = sqrt(r ^ 2 / (p ^ 2 + q ^ 2 + 1))
-                p = bc[1] / bc[0]
-                q = bc[2] / bc[0]
+                bc = bc / bc_norm
                 r = zm[i][0]
-                if cart[c][0] > cart[b][0]:
-                    x = np.sqrt(r * r / (p * p + q * q + 1))
-                else:
-                    x = -np.sqrt(r * r / (p * p + q * q + 1))
-                cart[i] = [x, x * p, x * q]
+                cart[i] = r * bc
 
                 # A->B vector
-                ab = [cart[b][j] - cart[a][j] for j in range(3)]
+                ab = np.asarray(cart[b] - cart[a], dtype=float)
 
                 # |AB x BC|
-                n = np.cross(ab, bc) / np.linalg.norm(np.cross(ab, bc))
+                n = np.cross(ab, bc)
+                n_norm = np.linalg.norm(n)
+                if n_norm <= 1.e-12:
+                    # A linear reference triple needs a deterministic normal.
+                    axis = np.zeros(3)
+                    axis[np.argmin(np.abs(bc))] = 1.
+                    n = np.cross(axis, bc)
+                    n_norm = np.linalg.norm(n)
+                if n_norm <= 1.e-12:
+                    return -1
+                n = n / n_norm
 
                 # rotation around the normal to ABC by the angle
                 th = zm[i][1] - np.pi

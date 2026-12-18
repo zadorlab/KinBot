@@ -1119,7 +1119,8 @@ def test_profiled_sella_conformer_handoff_preserves_logs_modes_and_checkpoint(wo
     class FakeSella:
         def __init__(self, mol, trajectory, logfile, **kwargs):
             assert initial_guesses == [None]
-            assert mol.calc.parameters['guess'] == 'Read'
+            assert mol.calc.optimizer_forces
+            assert mol.calc.results['energy'] == -10.
             self.mol, self.trajectory, self.logfile = mol, trajectory, logfile
 
         def run(self, **kwargs):
@@ -1128,7 +1129,7 @@ def test_profiled_sella_conformer_handoff_preserves_logs_modes_and_checkpoint(wo
             return True
 
     def vibrate(mol, label, mode):
-        path = Path(Path(label).name + '_vib')
+        path = Path(label + '_vib')
         path.mkdir()
         path.joinpath('vib.xyz').write_text(str(len(mol)) + '\nmode\n' + ''.join(
             f'{symbol} 0 0 0 1 2 3\n' for symbol in mol.get_chemical_symbols()))

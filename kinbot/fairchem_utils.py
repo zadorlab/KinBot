@@ -1,6 +1,31 @@
 """Load FairChem models with KinBot's compilation setting."""
 
 import os
+import re
+from pathlib import Path
+
+
+def checkpoint(model):
+    """Prefer an explicit file, then a pinned or unambiguous local UMA snapshot."""
+    path = Path(model).expanduser()
+    if path.is_file():
+        return str(path)
+    if not re.fullmatch(r'uma-[\w.-]+', str(model)):
+        return None
+    cache = Path(os.environ.get('XDG_CACHE_HOME', '~/.cache'))
+    home = Path(os.environ.get('HF_HOME', cache / 'huggingface'))
+    hub = Path(os.environ.get('HF_HUB_CACHE', home / 'hub')).expanduser()
+    repo = hub / 'models--facebook--UMA'
+    pinned = repo / 'refs/main'
+    if pinned.is_file():
+        revision = pinned.read_text().strip()
+        if re.fullmatch('[0-9a-f]{40}', revision):
+            candidate = repo / 'snapshots' / revision / 'checkpoints' / f'{model}.pt'
+            if candidate.is_file():
+                return str(candidate)
+        return None
+    paths = [p for p in repo.glob(f'snapshots/*/checkpoints/{model}.pt') if p.is_file()]
+    return str(paths[0]) if len(paths) == 1 else None
 
 
 def load_predictor(model, device, *, compile_model=False):
@@ -16,9 +41,10 @@ def load_predictor(model, device, *, compile_model=False):
         # precomputed composition weights. A KinBot job keeps its composition,
         # charge and spin fixed, as required by this preparation.
         settings.merge_mole = True
-    if os.path.isfile(model):
+    path = checkpoint(model)
+    if path is not None:
         from fairchem.core.units.mlip_unit import load_predict_unit
-        return load_predict_unit(model, device=device, inference_settings=settings)
+        return load_predict_unit(path, device=device, inference_settings=settings)
     from fairchem.core import pretrained_mlip
     return pretrained_mlip.get_predict_unit(model, device=device,
                                           inference_settings=settings)

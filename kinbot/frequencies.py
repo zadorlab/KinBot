@@ -64,10 +64,10 @@ def moment_ratio(geom, atom):
 
 def rotational_constants(geom, atom):
     """Rotational constants in cm-1 from the principal moments (amu Angstrom^2)."""
-    moments = geometry.get_moments_of_inertia(np.asarray(geom, dtype=float), atom)[0]
-    cutoff = 3 * np.finfo(float).eps * max(moments)
-    return [np.inf if moment <= cutoff else ROTATIONAL_CONSTANT_FACTOR / moment
-            for moment in moments]
+    geom = np.asarray(geom, dtype=float)
+    _, rotations = rigid_body_vectors(geom - geometry.get_center_of_mass(geom, atom), atom)
+    moments = [r @ r for r in rotations]
+    return [ROTATIONAL_CONSTANT_FACTOR / m if m else np.inf for m in moments]
 
 
 def linearize(geom, atom):
@@ -95,7 +95,18 @@ def rigid_body_vectors(geom, atom):
     D = np.zeros((natom, 3, 3))
     for i, Pi in enumerate(P):
         D[i] = np.cross(Pi, I.T) * np.sqrt(constants.exact_mass[atom[i]])
-    return tvecs, [D[:, :, k].ravel() for k in range(3)]
+    # Squared rotation norms give the principal moments without cancellation
+    # in a tiny eigenvalue. Projection and MESS must drop the same axis.
+    rotations = D.transpose(2, 0, 1).reshape(3, -1)
+    moments = np.sum(rotations**2, axis=1)
+    rotations[moments <= 3 * np.finfo(float).eps * max(moments)] = 0.
+    return tvecs, list(rotations)
+
+
+def external_vectors(geom, atom):
+    """Unit translations and resolvable rotations of a centred geometry."""
+    translations, rotations = rigid_body_vectors(geom, atom)
+    return list(translations) + [r / np.linalg.norm(r) for r in rotations if r.any()]
 
 
 def assess_linearity(species, hess_mw, geom):
@@ -121,7 +132,7 @@ def assess_linearity(species, hess_mw, geom):
     k_axis = int(np.argmin(norms))
     if norms[k_axis] == 0.:
         result.update(linear=True, axis_mode=np.inf, noise_floor=0.,
-                      reason='exactly linear geometry')
+                      reason='numerically linear geometry')
         return result
     others = list(tvecs) + [rotations[k] / norms[k] for k in range(3) if k != k_axis]
     v = rotations[k_axis] / norms[k_axis]
@@ -219,9 +230,7 @@ def get_frequencies(species, hess, geom, checkdist=0, massweighted=False):
                            'If this species is linear, tighten the optimisation.')
     if verdict['linear']:
         geom = linearize(geom, atom)
-    tvecs, rotations = rigid_body_vectors(geom, atom)
-    norms = [np.linalg.norm(r) for r in rotations]
-    external = list(tvecs) + [r / n for r, n in zip(rotations, norms) if n > 1.e-8 * max(norms)]
+    external = external_vectors(geom, atom)
     freqs = _projected_frequencies(hess, external)
 
     internal = []

@@ -210,6 +210,18 @@ class TestMessGeometry(unittest.TestCase):
 class TestReverseMismatch(unittest.TestCase):
     """KinBot non-linear (3N-6) but MESS's I_min/I_mid < 1e-5 test would say linear."""
 
+    def test_soft_bend_at_the_rotational_precision_limit(self):
+        for angle, expected in [(179.99999, 3), (179.999996, 4), (179.999998, 4)]:
+            with self.subTest(angle=angle):
+                geom = co2(angle)
+                point = species_from('OCO', geom)
+                # A 40 cm-1 bend lies below the curvature threshold for linearity.
+                hessian = model_hessian(geom, kb=0.147 * (40 / 667)**2)
+                n, point.reduced_freqs = count(point, hessian)
+                line = writer().rotor_core_line(point)
+                self.assertEqual(n, expected)
+                self.assertEqual('RotationalConstants' in line, expected == 3)
+
     def test_quasi_linear_species_gets_explicit_rotational_constants(self):
         geom = co2(179.9)                                   # I_min/I_mid ~ 2e-7
         point = species_from('OCO', geom, name='co2')

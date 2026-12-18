@@ -1965,27 +1965,8 @@ class QuantumChemistry:
         return atom, geom, dummy
 
     def merge_kwargs(self, kwargs):
-        user_kwargs = self.par['calc_kwargs']
-        for key, uvalue in user_kwargs.items():
-            if key in kwargs:
-                user_val_dict, val_dict = {}, {}
-                for field in uvalue.split(','):
-                    if len(field.split('=')) == 1:
-                        user_val_dict[field] = None
-                    elif len(field.split('=')) == 2:
-                        user_val_dict[field.split('=')[0]] = field.split('=')[1]
-                    else:
-                        raise ValueError(f'Unexpected value: {uvalue}')
-                for field in kwargs[key].split(','):
-                    if len(field.split('=')) == 1:
-                        val_dict[field] = None
-                    elif len(field.split('=')) == 2:
-                        val_dict[field.split('=')[0]] = field.split('=')[1]
-                    else:
-                        raise ValueError(f'Unexpected value: {uvalue}')
-                val_dict.update(user_val_dict)
-                kwargs[key] = ','.join([f'{k}={v}' if v is not None else k for k, v in val_dict.items() ])
-                
-            else:
-                kwargs[key] = uvalue
-        return kwargs
+        overrides = self.par['calc_kwargs']
+        if self.qc == 'gauss':
+            from kinbot.gaussian_input import merge_gaussian_kwargs
+            return merge_gaussian_kwargs(kwargs, overrides)
+        return {**kwargs, **overrides}

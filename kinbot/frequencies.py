@@ -375,6 +375,9 @@ def calc_vibrations(mol, label):
     # The zero-point energy comes from the same projected frequencies.
     # ASE's own value also counts the residual translations and
     # rotations of the finite-difference Hessian whenever they are real.
+    if not np.all(np.isfinite(freqs)):
+        # NaN compares false with zero and would be dropped from the sum.
+        raise ValueError(f'{label}: non-finite projected frequencies; no zero-point energy.')
     zpe = 0.5 * sum(f for f in freqs if f > 0.) * units.invcm * EVtoHARTREE
     return freqs, zpe, hessian
 

@@ -69,6 +69,17 @@ class TestVibrationWorkingDirectory(unittest.TestCase):
             _, zpe, _ = frequencies.calc_vibrations(self.molecule, 'saddle')
         self.assertAlmostEqual(zpe * 219474.6313632, 2000., places=6)
 
+    def test_non_finite_frequencies_give_no_zero_point_energy(self):
+        # A failed force evaluation must not become a zero-point energy of zero.
+        vibrations = Mock(H=np.full((6, 6), np.nan))
+        point = Mock(geom=np.zeros((2, 3)))
+        with patch.object(frequencies, 'Vibrations', return_value=vibrations), \
+                patch.object(frequencies.StationaryPoint, 'from_ase_atoms', return_value=point), \
+                patch.object(frequencies, 'get_frequencies', return_value=([np.nan], [])):
+            with self.assertRaises(ValueError):
+                frequencies.calc_vibrations(self.molecule, 'h2')
+        self.assertEqual(Path.cwd(), self.directory)
+
     def test_gaussian_guess_read_leaves_with_the_checkpoint(self):
         # The Sella templates set guess=Read after the first energy; the
         # displaced points run without a chk file, where Gaussian aborts

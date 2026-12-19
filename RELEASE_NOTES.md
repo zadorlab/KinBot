@@ -27,6 +27,20 @@ PES workers export competing products and encounter complexes for global
 path selection. Regenerate worker MESS inputs for disconnected wells so
 different fragment pairs with the same ChemID have distinct population keys.
 
+## Zero-point energy of force-based frequency calculations
+
+Frequency calculations through ASE forces (for example with UMA) stored
+KinBot's projected frequencies next to ASE's zero-point energy. ASE sums every
+real mode of the unprojected finite-difference Hessian, so residual
+translations and rotations were counted whenever they came out real. The
+error was positive, different for every species (up to a few tens of cm⁻¹),
+and did not cancel in relative energies. The zero-point energy is now half
+the sum of the projected real frequencies, as in the Gaussian and Q-Chem
+routes. Non-finite projected frequencies stop the calculation.
+
+The calculation format is now `kinbot.calculation.v6`. Existing directories
+hold zero-point energies from the old formula and are not reused; rerun them.
+
 ## Breaking changes in 2.5.0
 
 Start new KinBot and PES calculations in fresh directories. Results written

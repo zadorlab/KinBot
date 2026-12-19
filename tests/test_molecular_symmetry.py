@@ -1,11 +1,11 @@
-"""Legacy rotational rules remain separate from spatial duplicate checks."""
+"""Molecular rotations, member geometries and spatial duplicate checks."""
 import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
 import numpy as np
 from ase.build import molecule
-from kinbot.molecular_symmetry import equivalent_geometry, geometric_mirror_states
+from kinbot.molecular_symmetry import equivalent_geometry, geometric_mirror_states, rigid_rotation_maps
 from kinbot.symmetry import calculate_symmetry, conformer_symmetry_numbers
 from kinbot.stationary_pt import StationaryPoint
 from kinbot.stereochemistry import conformer_symmetry
@@ -66,6 +66,77 @@ class TestLegacyConformerSymmetry(unittest.TestCase):
 
 
 class TestSpatialMappings(unittest.TestCase):
+    def test_fragment_rotation_must_preserve_the_entire_encounter(self):
+        geom = np.array([[0., 0., 0.], [.76, 0., .59], [-.76, 0., .59], [4., .5, 0.]])
+        point = StationaryPoint('encounter', 0, 2, atom=list('OHHH'), geom=geom)
+        point.characterize()
+        calculate_symmetry(point)
+        self.assertEqual(point.sigma_ext, 1)
+        aligned = geom.copy()
+        aligned[3] = [0., 0., 4.]
+        member = conformer_symmetry_numbers(point, aligned)
+        self.assertEqual(member['sigma_ext'], 2)
+        self.assertEqual(member['sigma_int'], point.sigma_int)
+        self.assertEqual(point.sigma_ext, 1)
+
+    def test_saddle_cannot_swap_unequally_stretched_arms(self):
+        geom = np.array([[0., 0., 0.], [.76, 0., .59], [-.76, 0., .59]])
+        point = StationaryPoint('saddle', 0, 1, atom=list('OHH'), geom=geom, wellorts=1)
+        point.characterize()
+        calculate_symmetry(point)
+        self.assertEqual(point.sigma_ext, 2)
+        unequal = geom.copy()
+        unequal[2, 0] -= .2
+        self.assertEqual(conformer_symmetry_numbers(point, unequal)['sigma_ext'], 1)
+
+    def test_scanned_saddle_counts_exchanged_torsional_poses_once(self):
+        from kinbot import frequencies
+        from kinbot.hindered_rotors import HIR, use_harmonic_model
+        from kinbot.stereo_identity import require_supported_identity
+
+        # Model a saddle with equivalent methyl arms at different scan angles.
+        atoms = molecule('CH3OCH3')
+        atoms.rotate_dihedral(2, 1, 0, 3, 30., indices=[3, 4, 5])
+        point = StationaryPoint('saddle', 0, 1, atom=atoms.get_chemical_symbols(),
+                                geom=atoms.positions)
+        point.characterize()
+        point.optical_reference = require_supported_identity(point)
+        point.wellorts = 1
+        self.assertEqual(len(point.dihed), 2)
+        calculate_symmetry(point)
+        self.assertEqual(point.sigma_ext, 1)
+        self.assertIn('whole-structure', point.sigma_ext_source)
+        internal = point.sigma_int
+        par = dict(nrotation=12, plot_hir_profiles=False, rotor_0_test=1)
+        point.hir = HIR(point, None, par)
+        point.hir.hir_status = [[0] * 12 for _ in point.dihed]
+        point.hir.hir_energies = [[-100.] * 12 for _ in point.dihed]
+        point.hir.hir_geoms = [[point.geom] * 12 for _ in point.dihed]
+        point.freq, point.reduced_freqs = frequencies.get_frequencies(
+            point, np.eye(3 * point.natom), point.geom)
+        self.assertEqual(point.rotor_projection['internal_rank'], 2)
+        calculate_symmetry(point)
+        self.assertEqual(point.sigma_ext, 2)
+        self.assertEqual(point.sigma_ext_source, 'KinBot graph symmetry rules')
+        self.assertEqual(point.sigma_int, internal)
+        self.assertEqual(conformer_symmetry_numbers(point)['sigma_ext'], 1)
+        self.assertEqual(point.sigma_ext, 2)
+        use_harmonic_model(point, par, 'no usable scans')
+        self.assertEqual(point.sigma_ext, 1)
+
+    def test_ambiguous_arm_exchanges_cannot_be_counted_as_a_group(self):
+        # Two pairs of arms fit separately, but exchanging the extremes fails.
+        a = np.arange(3) * (2 * np.pi / 3)
+        arms = np.column_stack([np.cos(a), np.sin(a), np.zeros(3)])
+        geom = np.vstack([np.zeros(3), arms * np.array([.94, 1., 1.06])[:, None]])
+        point = StationaryPoint('saddle', 0, 1, atom=list('NHHH'), geom=geom, wellorts=1)
+        point.characterize()
+        with self.assertLogs('KinBot', level='WARNING') as log:
+            calculate_symmetry(point)
+        self.assertEqual(point.sigma_ext, 1)
+        self.assertIn('closed symmetry group', log.output[0])
+        self.assertIn('external symmetry number 1', log.output[0])
+
     def test_chiral_geometry_retains_optical_pair_detection(self):
         atoms = molecule('CH4')
         point = SimpleNamespace(atom=['C', 'H', 'F', 'Cl', 'Br'], geom=atoms.positions)

@@ -85,10 +85,7 @@ def harmonic_midpoint_energy(species, aligned_mirror, hessian, *, hessian_unit):
     centered = original - geometry.get_center_of_mass(original, species.atom)
     verdict = frequencies.assess_linearity(species, hmw, centered)
     rigid_geometry = frequencies.linearize(centered, species.atom) if verdict['linear'] else centered
-    translations, rotations = frequencies.rigid_body_vectors(rigid_geometry, species.atom)
-    largest = max(np.linalg.norm(r) for r in rotations)
-    external = list(translations) + [r / np.linalg.norm(r) for r in rotations
-                                     if np.linalg.norm(r) > 1.e-8 * largest]
+    external = frequencies.external_vectors(rigid_geometry, species.atom)
     _, singular, vectors = np.linalg.svd(external, full_matrices=True)
     rank = int(np.sum(singular > 1.e-10 * singular[0]))
     vibrational = vectors[rank:]

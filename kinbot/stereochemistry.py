@@ -155,7 +155,7 @@ def assign_optical_metadata(species, tolerance=OPTICAL_RMSD_TOLERANCE):
 
 
 def conformer_symmetry(species, tolerance=OPTICAL_RMSD_TOLERANCE):
-    """Export legacy rotational numbers and separate optical observations."""
+    """Report rigid conformer rotations separately from optical coverage."""
     from kinbot.symmetry import conformer_symmetry_numbers
     from kinbot.molecular_symmetry import geometric_mirror_states
 

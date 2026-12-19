@@ -64,8 +64,10 @@ def moment_ratio(geom, atom):
 
 def rotational_constants(geom, atom):
     """Rotational constants in cm-1 from the principal moments (amu Angstrom^2)."""
-    moments = geometry.get_moments_of_inertia(np.asarray(geom, dtype=float), atom)[0]
-    return [ROTATIONAL_CONSTANT_FACTOR / moment for moment in moments]
+    geom = np.asarray(geom, dtype=float)
+    _, rotations = rigid_body_vectors(geom - geometry.get_center_of_mass(geom, atom), atom)
+    moments = [r @ r for r in rotations]
+    return [ROTATIONAL_CONSTANT_FACTOR / m if m else np.inf for m in moments]
 
 
 def linearize(geom, atom):
@@ -83,18 +85,28 @@ def rigid_body_vectors(geom, atom):
     (unnormalised; their norms are the square roots of the principal moments)
     for a geometry centred on its centre of mass."""
     natom = len(atom)
-    masses = np.repeat([constants.exact_mass[at] for at in atom], 3)
-    tvecs = np.zeros((3, 3 * natom))
-    for i in range(3):
-        ar = [np.array([1., 0., 0.] * natom) * np.sqrt(masses)]
-        tvecs[i] = np.roll(ar, i)
-        tvecs[i] /= np.linalg.norm(tvecs[i])
+    masses = np.array([constants.exact_mass[at] for at in atom])
+    tvecs = np.kron(np.sqrt(masses / masses.sum()), np.eye(3))
+    if natom == 1:
+        # Centering an atom can leave a roundoff-sized displacement.
+        return tvecs, [np.zeros(3) for _ in range(3)]
     I = geometry.get_moments_of_inertia(geom, atom)[1]
     P = np.dot(geom, I.T)
     D = np.zeros((natom, 3, 3))
     for i, Pi in enumerate(P):
         D[i] = np.cross(Pi, I.T) * np.sqrt(constants.exact_mass[atom[i]])
-    return tvecs, [D[:, :, k].ravel() for k in range(3)]
+    # Squared rotation norms give the principal moments without cancellation
+    # in a tiny eigenvalue. Projection and MESS must drop the same axis.
+    rotations = D.transpose(2, 0, 1).reshape(3, -1)
+    moments = np.sum(rotations**2, axis=1)
+    rotations[moments <= 3 * np.finfo(float).eps * max(moments)] = 0.
+    return tvecs, list(rotations)
+
+
+def external_vectors(geom, atom):
+    """Unit translations and resolvable rotations of a centred geometry."""
+    translations, rotations = rigid_body_vectors(geom, atom)
+    return list(translations) + [r / np.linalg.norm(r) for r in rotations if r.any()]
 
 
 def assess_linearity(species, hess_mw, geom):
@@ -120,7 +132,7 @@ def assess_linearity(species, hess_mw, geom):
     k_axis = int(np.argmin(norms))
     if norms[k_axis] == 0.:
         result.update(linear=True, axis_mode=np.inf, noise_floor=0.,
-                      reason='exactly linear geometry')
+                      reason='numerically linear geometry')
         return result
     others = list(tvecs) + [rotations[k] / norms[k] for k in range(3) if k != k_axis]
     v = rotations[k_axis] / norms[k_axis]
@@ -154,24 +166,26 @@ def thermochemical_frequencies(raw, wellorts=0, imagfreq_threshold=50.):
     return result
 
 
+def _projected_frequencies(hessian, constraints):
+    """Diagonalize only the complement of the mass-weighted constraints."""
+    _, singular, basis = np.linalg.svd(constraints, full_matrices=True)
+    cutoff = np.finfo(float).eps * len(hessian) * singular[0]
+    if np.count_nonzero(singular > cutoff) != len(constraints):
+        raise np.linalg.LinAlgError('Linearly dependent translation, rotation or rotor vectors')
+    vibrations = basis[len(constraints):]
+    values = np.linalg.eigvalsh(vibrations @ hessian @ vibrations.T)
+    return [convert_to_wavenumbers(value) for value in values]
+
+
 def get_frequencies(species, hess, geom, checkdist=0, massweighted=False):
-    """"Calculates three sets of frequencies:
+    """Return harmonic and rotor-reduced frequencies in cm⁻¹.
 
-    1: all the frequencies including translations and rotations
-    2: frequencies when translation and external rotations are projected out
-        these should be identical to the frequencies supplied by Gaussian
-    3: frequencies when internal rotations are also projected out
-
-    The units of the hessian should be: Hartree/Bohr^2
-
-    checkdist: if set to 1, then in the partitioning of the rotating fragments
-        only strongly bonded atoms are included
-    massweighted: whether the hessian is already mass-weighted or not.
+    The Hessian is in hartree/bohr², optionally mass-weighted in amu.
+    Set checkdist to restrict rotor partitions to strongly bonded atoms.
     """
-
     reference = geometry_reference(species, geom)
     reference['dihedrals'] = [list(map(int, rotor)) for rotor in species.dihed]
-    reference['hessian_sha256'] = array_fingerprint(hess)
+    reference['hessian_sha256'] = None if hess is None else array_fingerprint(hess)
     reference['hessian_source_job'] = getattr(species, 'hessian_source_job', None)
     reference['hessian_massweighted'] = bool(massweighted)
     reference['hessian_unit'] = ('hartree / (bohr^2 * amu)' if massweighted
@@ -179,34 +193,30 @@ def get_frequencies(species, hess, geom, checkdist=0, massweighted=False):
     atom = species.atom
     natom = species.natom
 
-    masses = []
-    for at in atom:
-        masses += [constants.exact_mass[at]] * 3
-    masses = np.array(masses)
+    hir = getattr(species, 'hir', None)
+    if hir is not None:
+        hir.projection_status = []
+    if natom == 1:
+        species.rotor_projection = {
+            'method': 'atomic_no_vibrations', 'reference': reference,
+            'external_rank': 3, 'internal_rank': 0, 'rotors': [],
+        }
+        return [], []
+
+    masses = np.repeat([constants.exact_mass[at] for at in atom], 3)
 
     # Translate molecule's center of mass to (0, 0, 0)
     geom = geom - geometry.get_center_of_mass(geom, atom)
 
     # Mass-weight the hessian
+    hess = np.asarray(hess)
     if not massweighted:
         # Cannot use /= on immutable arrays read from db. (Sella)
         hess = hess / np.sqrt(np.outer(masses, masses))
-    # The Hessian is symmetric up to numerical noise; enforce it so that the
-    # symmetric eigensolver below is exact and never returns complex modes.
+    # Average numerical noise in the two triangles before projection.
     hess = 0.5 * (hess + hess.T)
 
-    # STEP 1: calculate the initial frequencies
-    all_eigvals, all_eigvecs = np.linalg.eigh(hess)
-
-    all_modes = all_eigvecs.T
-    all_modes /= np.sqrt(masses[np.newaxis, :])
-    for mode in all_modes:
-        mode /= np.linalg.norm(mode)
-
-    # STEP 2: project out translation and rotation. For a linear molecule the
-    # rotation about the molecular axis is part of the degenerate bend and must
-    # stay in the spectrum; assess_linearity decides, and a linearised copy of
-    # the geometry then makes that rotation vanish exactly.
+    # A linear molecule keeps both components of the degenerate bend.
     verdict = assess_linearity(species, hess, geom)
     if natom >= 3:
         name = getattr(species, 'name', '')
@@ -220,51 +230,11 @@ def get_frequencies(species, hess, geom, checkdist=0, massweighted=False):
                            'If this species is linear, tighten the optimisation.')
     if verdict['linear']:
         geom = linearize(geom, atom)
-    tvecs, rotations = rigid_body_vectors(geom, atom)
-    norms = [np.linalg.norm(r) for r in rotations]
-    rvecs = np.array([r / n for r, n in zip(rotations, norms) if n > 1e-8 * max(norms)])
+    external = external_vectors(geom, atom)
+    freqs = _projected_frequencies(hess, external)
 
-    nvecs = 3 * natom - 3 - len(rvecs)
-    vecs = np.zeros((nvecs, 3 * natom))
-    n = 0
-
-    # Use Gram-Schmidt orthonormalization to build new projected basis.
-    # The details of this basis don't matter, because we're going to
-    # convert the eigenvectors of the projected Hessian back to Cartesian
-    # coordinates.
-    while n < nvecs:
-        vec = np.random.random(3 * natom)
-        vec /= np.linalg.norm(vec)
-        for tvec in tvecs:
-            vec -= np.dot(vec, tvec) * tvec
-        for rvec in rvecs:
-            vec -= np.dot(vec, rvec) * rvec
-        for i in range(n):
-            vec -= np.dot(vec, vecs[i]) * vecs[i]
-
-        if np.linalg.norm(vec) > 1e-4:
-            vecs[n] = vec / np.linalg.norm(vec)
-            n += 1
-
-    # Projected Hessian
-    Phess = np.dot(np.dot(vecs, hess), vecs.T)
-    eigvals, eigvecs = np.linalg.eigh(Phess)
-
-    modes = np.dot(eigvecs.T, vecs)
-    modes /= np.sqrt(masses[np.newaxis, :])
-    for mode in modes:
-        mode /= np.linalg.norm(mode)
-
-    freqs = [convert_to_wavenumbers(ei) for ei in sorted(eigvals)]
-
-    # STEP 3: project out internal rotations
-
-    # Build set of internal rotation vectors to project out
-    R = []
+    internal = []
     evidence = []
-    hir = getattr(species, 'hir', None)
-    if hir is not None:
-        hir.projection_status = []
     for rotor, rot in enumerate(species.dihed):
         if hir is not None and not hir.is_valid_rotor(rotor):
             evidence.append({'rotor_index': rotor, 'projected': False,
@@ -275,83 +245,31 @@ def get_frequencies(species, hess, geom, checkdist=0, massweighted=False):
                              'reason': 'rotor excluded for this stationary point'})
             continue
 
-        # partition the molecule in two parts divided by the rotor bond
-        Ri = np.zeros(3 * natom)
         l1, l2 = partition(species, rot, natom, checkdist=checkdist)
         # Construct the physical rotation in Cartesian coordinates. Weight
         # the displacement afterwards: differences of mass-weighted atom
         # positions do not describe rotation about the actual bond axis.
         axis = geom[rot[1]] - geom[rot[2]]
-        axis = axis / np.linalg.norm(axis)
-        for at in range(natom):
-            vect = geom[at] - geom[rot[2]]
-            proj = np.dot(vect, axis)*axis/np.linalg.norm(axis)**2
-            # vector perpendicular to the rotational axis through the atom
-            per = vect - proj
-            dist = np.linalg.norm(per)
-            if dist > 1e-6:
-                if at in l1:
-                    sign = 1
-                elif at in l2:
-                    sign = -1
-                else:
-                    sign = 0
-                rot_vect = (sign * np.cross(per, axis)
-                            * np.sqrt(constants.exact_mass[atom[at]]))
-                Ri[3*at:3*at+3] = rot_vect
-        # project the translational, external rotational and previous
-        # internal rotations out of the current vector
-        Ri = Ri / np.linalg.norm(Ri)
-        for tvec in tvecs:
-            Ri -= np.dot(Ri, tvec) * tvec
-        for rvec in rvecs:
-            Ri -= np.dot(Ri, rvec) * rvec
-        for Rj in R:
-            Ri -= np.dot(Ri, Rj) * Rj
-        Ri = Ri / np.linalg.norm(Ri)
-
-        R.append(Ri / np.linalg.norm(Ri))
+        length = np.linalg.norm(axis)
+        if not length:
+            raise np.linalg.LinAlgError(f'Rotor {rotor} has coincident axis atoms')
+        tangent = np.cross(geom - geom[rot[2]], axis / length)
+        tangent[np.linalg.norm(tangent, axis=1) <= 1.e-6] = 0.
+        signs = np.zeros(natom)
+        signs[l2] = -1.
+        signs[l1] = 1.
+        displacement = (signs[:, None] * tangent).ravel() * np.sqrt(masses)
+        norm = np.linalg.norm(displacement)
+        if not norm:
+            raise np.linalg.LinAlgError(f'Rotor {rotor} has no rotational displacement')
+        internal.append(displacement / norm)
         evidence.append({'rotor_index': rotor, 'projected': True, 'reason': None})
 
-    nvecs = 3 * natom - 3 - len(rvecs) - len(R)
-    vecs = np.zeros((nvecs, 3 * natom))
-    n = 0
-
-    # Use Gram-Schmidt orthonormalization to build new projected basis.
-    # The details of this basis don't matter, because we're going to
-    # convert the eigenvectors of the projected Hessian back to Cartesian
-    # coordinates.
-    while n < nvecs:
-        vec = np.random.random(3 * natom)
-        vec /= np.linalg.norm(vec)
-        for tvec in tvecs:
-            vec -= np.dot(vec, tvec) * tvec
-        for rvec in rvecs:
-            vec -= np.dot(vec, rvec) * rvec
-        for Rvec in R:
-            vec -= np.dot(vec, Rvec) * Rvec
-        for i in range(n):
-            vec -= np.dot(vec, vecs[i]) * vecs[i]
-
-        if np.linalg.norm(vec) > 1e-4:
-            vecs[n] = vec / np.linalg.norm(vec)
-            n += 1
-
-    # Projected Hessian
-    Phess = np.dot(np.dot(vecs, hess), vecs.T)
-    eigvals, eigvecs = np.linalg.eigh(Phess)
-
-    modes = np.dot(eigvecs.T, vecs)
-    modes /= np.sqrt(masses[np.newaxis, :])
-    for mode in modes:
-        mode /= np.linalg.norm(mode)
-
-    reduced_freqs = [convert_to_wavenumbers(ei) for ei in sorted(eigvals)]
-
+    reduced_freqs = _projected_frequencies(hess, external + internal) if internal else freqs.copy()
     species.rotor_projection = {
-        'method': 'mass_weighted_cartesian_tangent_gram_schmidt',
-        'reference': reference, 'external_rank': 3 + len(rvecs),
-        'internal_rank': len(R), 'rotors': evidence,
+        'method': 'mass_weighted_cartesian_tangent_svd',
+        'reference': reference, 'external_rank': len(external),
+        'internal_rank': len(internal), 'rotors': evidence,
     }
     if hir is not None:
         hir.projection_status = evidence
@@ -448,16 +366,17 @@ def calc_vibrations(mol, label):
         hessian = vib.H / 97.17370087
         st_pt = StationaryPoint.from_ase_atoms(mol)
         st_pt.characterize()
-        freqs, _ = get_frequencies(st_pt, hessian, st_pt.geom)
-        # The zero-point energy comes from the same projected frequencies.
-        # ASE's own value also counts the residual translations and
-        # rotations of the finite-difference Hessian whenever they are real.
-        zpe = 0.5 * sum(f for f in freqs if f > 0.) * units.invcm * EVtoHARTREE
-        return freqs, zpe, hessian
     except Exception:
         return None, None, None
     finally:
         os.chdir(init_dir)
+    # Invalid constraints are model errors, not a failed force calculation.
+    freqs, _ = get_frequencies(st_pt, hessian, st_pt.geom)
+    # The zero-point energy comes from the same projected frequencies.
+    # ASE's own value also counts the residual translations and
+    # rotations of the finite-difference Hessian whenever they are real.
+    zpe = 0.5 * sum(f for f in freqs if f > 0.) * units.invcm * EVtoHARTREE
+    return freqs, zpe, hessian
 
 
 def profile_vibrations(mol, label, mode='auto'):

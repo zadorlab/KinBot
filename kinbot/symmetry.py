@@ -1,5 +1,6 @@
 import os,sys
 import copy
+import networkx as nx
 import numpy as np
 
 from kinbot import geometry
@@ -33,13 +34,13 @@ def _threefold_atom_symmetry(coordinates, center, neighbors):
 
 
 def conformer_symmetry_numbers(species, geom=None):
-    """Apply the legacy rules to a member without modifying its parent.
+    """Apply the parent graph rules at a rigid conformer geometry.
 
-    Keep the characterized graph, atom IDs and TS bond unions. Only the
-    geometry used by the linear-axis and pyramidal-centre checks belongs to the member.
-    Spatial alignment tolerances do not determine rotational symmetry.
+    A saddle or disconnected member must also preserve the whole geometry.
+    Each RRHO member represents one pose, even if its parent has scans.
     """
     member = copy.copy(species)
+    member.hir = None
     member.geom = np.asarray(species.geom if geom is None else geom, dtype=float)
     calculate_symmetry(member)
     return {'sigma_ext': member.sigma_ext, 'sigma_int': member.sigma_int,
@@ -86,8 +87,15 @@ def configured_external_labels(species):
 
 
 def calculate_symmetry(species):
-    """Retain graph rules, vetoing external exchanges forbidden by fixed stereo."""
-    from kinbot.molecular_symmetry import reaction_atom_labels
+    """Use graph symmetry subject to fixed stereochemistry and reaction roles.
+
+    Limit the external divisor of a rigid saddle or disconnected complex to
+    proper rotations of the full structure. Connected wells and saddles with
+    projected hindered rotors keep the graph value: exchanged torsional poses
+    can already be covered by the scans. Internal divisors remain separate.
+    """
+    from kinbot.molecular_symmetry import chemical_graph, reaction_atom_labels, rigid_rotation_maps
+    species.sigma_ext_source = 'KinBot graph symmetry rules'
     atom_labels = reaction_atom_labels(species)
     _calculate_symmetry(species, external_atomid=atom_labels, internal_atomid=atom_labels)
     if getattr(species, 'hydrogen_bridges', ()):
@@ -106,6 +114,7 @@ def calculate_symmetry(species):
                     species.sigma_int[first][second] = view.sigma_int[first][second]
                     species.sigma_int[second][first] = view.sigma_int[second][first]
         species.sigma_ext = rotational_symmetry(species)
+        species.sigma_ext_source = 'KinBot hydrogen-bridge rotations'
         return
     labels = configured_external_labels(species)
     if labels is not None:
@@ -115,8 +124,18 @@ def calculate_symmetry(species):
                     for a, b in zip(atom_labels, labels)]
         _calculate_symmetry(view, external_atomid=combined, internal_atomid=atom_labels)
         species.sigma_ext = min(species.sigma_ext, view.sigma_ext)
-        # Keep the original internal-rotor convention and legacy nopt separate.
-        # Optical contributions are evaluated by the representation contract.
+    if species.sigma_ext <= 1:
+        return
+    # A candidate dihedral or a failed scan does not replace a harmonic mode.
+    projection = getattr(species, 'rotor_projection', None) or {}
+    rank = projection.get('internal_rank', 0)
+    scanned = (getattr(species, 'hir', None) is not None and rank > 0
+               and len(species.freq) - len(species.reduced_freqs) == rank)
+    rigid_saddle = getattr(species, 'wellorts', 0) and not scanned
+    if rigid_saddle or not nx.is_connected(chemical_graph(species)):
+        rotations = rigid_rotation_maps(species, labels=labels)
+        species.sigma_ext = min(species.sigma_ext, len(rotations))
+        species.sigma_ext_source = 'KinBot graph symmetry capped by whole-structure rotations'
 
 
 def _top_order(labels):

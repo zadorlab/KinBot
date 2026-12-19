@@ -19,6 +19,15 @@ _XYZ = re.compile(r'^(\s*[A-Z][a-z]?\s+)([-+\d.eE]+)(\s+[-+\d.eE]+\s+[-+\d.eE]+\
 logger = logging.getLogger('KinBot')
 
 
+def _population_key(point, identity):
+    # Different fragment partitions can share a ChemID. Disambiguate only
+    # the MESS metadata, keeping calculation and species names stable.
+    key = routing_name(point)
+    if any('.' in graph for graph in identity.get('canonical_graphs', ())):
+        return key + '-g' + identity['id']
+    return key
+
+
 def population_keys(species, population='specified'):
     own, mirror = [], []
     for point in species:
@@ -27,14 +36,14 @@ def population_keys(species, population='specified'):
             raise UnsupportedStereochemistry(
                 f'{point.name}: unsupported stereochemical reference: '
                 f'{identity.get("reason", "no assigned identity")}')
-        key = routing_name(point)
+        key = _population_key(point, identity)
         own.append(key)
         if population == 'racemic' or identity['id'] == identity['mirror_id']:
             mirror.append(key)
         else:
             view = copy.copy(point)
             view.optical_reference = dict(identity, id=identity['mirror_id'], mirror_id=identity['id'])
-            mirror.append(routing_name(view))
+            mirror.append(_population_key(view, view.optical_reference))
     return '_'.join(sorted(own)), '_'.join(sorted(mirror))
 
 

@@ -49,7 +49,9 @@ from kinbot.uncertaintyAnalysis import UQ
 from kinbot.config_log import config_log
 from kinbot.molecular_symmetry import proper_rmsd
 from kinbot.utils import queue_command
-from kinbot.vrc_tst_surfaces import VRC_TST_Surface 
+from kinbot.vrc_tst_surfaces import VRC_TST_Surface
+
+logger = logging.getLogger('KinBot')
 
 
 class PESInputError(ValueError):
@@ -163,15 +165,14 @@ def _main():
 
     # print the license message to the console
     print(license_message.message)
-    global logger
-    logger = config_log('KinBot', mode='pes')
+    config_log('KinBot', mode='pes')
 
     # initialize the parameters
     par = Parameters(input_file, show_warnings=True).par
 
     # set up the logging environment
     if par['verbose']:
-        logger = config_log('KinBot', mode='pes', level='debug')
+        config_log('KinBot', mode='pes', level='debug')
 
     msg = 'Starting the PES search at {}'.format(datetime.datetime.now())
     logger.info(msg)

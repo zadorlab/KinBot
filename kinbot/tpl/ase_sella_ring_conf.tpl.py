@@ -9,4 +9,5 @@ mol = Atoms(symbols={atom}, positions={geom})
 kwargs = {kwargs}
 base_0_fix = [[idx - 1 for idx in fix] for fix in {fix}]
 constrained(db, mol, '{label}', {Code}, kwargs, {sella_kwargs},
-            base_0_fix, changes={change}, fmax={fmax}, steps={steps})
+            base_0_fix, changes={change}, fmax={fmax}, steps={steps}, retry=True,
+            workdir='{working_dir}')

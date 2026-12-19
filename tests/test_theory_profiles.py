@@ -228,7 +228,7 @@ def test_global_compile_option_reaches_every_fairchem_worker(workspace, enabled,
     qc.qc_opt(point, point.geom, high_level=1)
     qc.qc_conf(point, point.geom, 0, semi_emp=1)
     qc.qc_conf(point, point.geom, 1)
-    qc.qc_ring_conf(point, point.geom, [[2, 1, 0, 3]], [60.], 0, 0)
+    qc.qc_ring_conf(point, point.geom, [[2, 1]], [[3, 2, 1, 4, 60.]], 0, 0)
     Path('hir').mkdir()
     qc.qc_hir(point, point.geom, 0, 0,
               [[int(atom) + 1 for atom in point.dihed[0]]], False)
@@ -279,7 +279,7 @@ def test_prescreen_ring_and_l1_conformer_workers_use_assigned_models(workspace):
     point = methanol()
     qc.qc_conf(point, point.geom, 0, semi_emp=1)
     qc.qc_conf(point, point.geom, 1)
-    qc.qc_ring_conf(point, point.geom, [[2, 1, 0, 3]], [60.], 0, 0)
+    qc.qc_ring_conf(point, point.geom, [[2, 1]], [[3, 2, 1, 4, 60.]], 0, 0)
     name = 'conf/' + routing_name(point)
     for job in (name + '_semi_emp_0000', name + '_r0000_0000'):
         assert_model(script(job), '/models/small.pt', 'cpu')
@@ -1128,7 +1128,7 @@ def test_profiled_sella_conformer_handoff_preserves_logs_modes_and_checkpoint(wo
             Path(self.logfile).write_text('mock converged\n')
             return True
 
-    def vibrate(mol, label, mode):
+    def vibrate(mol, label):
         path = Path(label + '_vib')
         path.mkdir()
         path.joinpath('vib.xyz').write_text(str(len(mol)) + '\nmode\n' + ''.join(
@@ -1137,9 +1137,10 @@ def test_profiled_sella_conformer_handoff_preserves_logs_modes_and_checkpoint(wo
 
     monkeypatch.setattr(gaussian_module, 'Gaussian', FakeGaussian)
     monkeypatch.setattr(sella, 'Sella', FakeSella)
-    monkeypatch.setattr(frequencies, 'profile_vibrations', vibrate)
+    monkeypatch.setattr(frequencies, 'calc_vibrations', vibrate)
     runpy.run_path(job + '.py')
     assert Path(job + '_sella.log').read_text().endswith('done\n')
+    assert not Path(job + '_vib').exists()
     assert Path(job + '_vib.xyz').is_file()
     np.testing.assert_array_equal(qc.read_imag_mode(job, point.natom), [[1, 2, 3]] * point.natom)
     assert qc.check_qc(job) == 'normal'

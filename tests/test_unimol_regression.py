@@ -32,7 +32,7 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
     def setUp(self):
         self.temporary = TemporaryDirectory()
         self.previous = Path.cwd()
-        self.workdir = Path(self.temporary.name)
+        self.workdir = Path(self.temporary.name).resolve()
         os.chdir(self.workdir)
         Path('conf').mkdir()
 
@@ -76,7 +76,7 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
         qc.qc_opt_ts(ts, ts.geom)
         qc.qc_conf(well, well.geom, 1)
         qc.qc_ring_conf(
-            well, well.geom, [[1, 2, 3, 4]], [60.], 0, 0)
+            well, well.geom, [[1, 2]], [[1, 2, 3, 4, 60.]], 0, 0)
         qc.get_qc_geom = lambda *args, **kwargs: (0, ts.geom)
         reaction = SimpleNamespace(
             qc=qc, species=ts, instance_name='reference_ts', par=par)
@@ -117,6 +117,35 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
         qc.qc_conf(point, point.geom, 2)
         return qc, f'conf/{point.chemid}_0002'
 
+    def test_numpy_constraints_and_unconverged_scan_guess(self):
+        import numpy as np
+        from ase.calculators.emt import EMT
+        from kinbot.reac_family import carry_out_reaction
+
+        qc = self.disable_submission(QuantumChemistry(self.parameters(use_sella=1)))
+        well = self.species()
+        ids = np.arange(1, 5, dtype=np.int64)
+        qc.qc_ring_conf(well, well.geom, [list(ids[:2])], [[*ids, np.float64(60.)]], 0, 0)
+        rxn = SimpleNamespace(qc=qc, species=well, instance_name='shift', max_step=3,
+                              scan=True, skip=False, reactant_bond=well.bond.copy(),
+                              get_constraints=lambda step, geom:
+                              (step, [], [[*ids[:2], np.float64(1.1)]], []))
+        with patch('kinbot.modify_geom.control_changes', return_value=False) as check, \
+                self.assertLogs('KinBot', 'WARNING') as log:
+            carry_out_reaction(rxn, 0, '')
+        self.assertIs(check.call_args.args[-1], rxn.reactant_bond)
+        self.assertIn('shift', ' '.join(log.output))
+        with patch('kinbot.optimization.calculator', return_value=EMT()), \
+                patch('sella.Sella') as optimizer:
+            optimizer.return_value.run.return_value = False
+            runpy.run_path('shift.py')
+            optimizer.return_value.run.return_value = True
+            runpy.run_path(f'conf/{well.chemid}_r0000_0000.py')
+        scan = qc.db.get(name='shift').data
+        self.assertEqual(scan.status, 'normal')
+        self.assertFalse(scan.converged)
+        self.assertEqual(qc.db.get(name=f'conf/{well.chemid}_r0000_0000').data.status, 'normal')
+
     def test_qchem_conformer_keeps_reviewed_writer_changes(self):
         _, label = self.conformer('qchem')
         generated = Path(label + '.py').read_text().replace(str(self.workdir), '{WORKDIR}')
@@ -131,7 +160,7 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
         path = label + '.py'
         kwargs = self.worker_kwargs(path)
         self.assertEqual(kwargs['label'], label)
-        self.assertEqual(kwargs['directory'], label)
+        self.assertEqual(kwargs['directory'], Path(label).name)
         self.assertIn('EnGrad TightSCF', kwargs['orcasimpleinput'])
         self.assertIn('%pal nprocs', kwargs['orcablocks'])
         self.assertEqual(kwargs['profile'], 'orca')
@@ -155,7 +184,7 @@ class TestUnimolecularGeneratedInputs(unittest.TestCase):
         qc.qc_conf(point, point.geom, 3)
         qc.qc_conf(point, point.geom, 4, semi_emp=1)
         qc.qc_ring_conf(
-            point, point.geom, [[1, 2, 3, 4]], [60.], 1, 0)
+            point, point.geom, [[1, 2]], [[1, 2, 3, 4, 60.]], 1, 0)
 
         l1 = Path(f'conf/{point.chemid}_0003.py').read_text()
         l0 = Path(f'conf/{point.chemid}_semi_emp_0004.py').read_text()

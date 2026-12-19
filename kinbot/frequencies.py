@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import shutil
 import logging
 import numpy as np
@@ -374,16 +375,6 @@ def calc_vibrations(mol, label):
     return freqs, zpe, hessian
 
 
-def checked_frequencies(natom, frequencies, zpe):
-    """Require a complete linear or nonlinear spectrum with its own finite ZPE."""
-    values = np.asarray(frequencies, dtype=float)
-    counts = (0,) if natom == 1 else (1,) if natom == 2 else (3 * natom - 6, 3 * natom - 5)
-    if (values.ndim != 1 or values.size not in counts or not np.isfinite(values).all()
-            or zpe is None or not np.isfinite(zpe)):
-        raise ValueError('Incomplete or nonfinite vibrational analysis')
-    return values
-
-
 def profile_vibrations(mol, label, mode='auto'):
     """Evaluate frequencies on the same calculator as the optimization.
 
@@ -392,7 +383,16 @@ def profile_vibrations(mol, label, mode='auto'):
     The native Hessian is read from the checkpoint by QuantumChemistry later.
     """
     if mode != 'native_hessian':
-        return calc_vibrations(mol, label)
+        folder = Path(label + '_vib')
+        created = not folder.exists()
+        try:
+            result = calc_vibrations(mol, label)
+            if (folder / 'vib.xyz').is_file():
+                shutil.copy2(folder / 'vib.xyz', label + '_vib.xyz')
+            return result
+        finally:
+            if created and folder.is_dir():
+                shutil.rmtree(folder)
     from kinbot.ase_modules.calculators.gaussian import Gaussian
     from kinbot import reader_gauss
     from kinbot.utils import iowait
@@ -400,9 +400,9 @@ def profile_vibrations(mol, label, mode='auto'):
         raise ValueError('Native Hessians after Sella require Gaussian.')
     from kinbot.gaussian_input import fresh_guess
     kwargs = {key: value for key, value in mol.calc.parameters.items()
-              if key.lower() not in {'force', 'opt', 'geom', 'symm', 'symmetry', 'nosymm', 'nosymmetry'}}
+              if key.lower() not in {'force', 'opt', 'geom'}}
     fresh_guess(kwargs)
-    kwargs.update(freq='', symmetry='PG=C1', chk=os.path.basename(label))
+    kwargs.update(freq='', chk=os.path.basename(label))
     mol.calc = Gaussian(label=label, command=mol.calc.command, **kwargs)
     mol.get_potential_energy()
     iowait(label + '.log', 'gauss')

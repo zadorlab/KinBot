@@ -2,19 +2,22 @@
 
 ## Reaction paths and QC workers
 
-KinBot preserves signed torsions and both ring-puckering directions when
-building a path. IRC restarts check each direction separately. Gaussian
-workers use accepted path points and check the atom order, charge and spin.
+KinBot fits signed torsions and ring puckers. A missed constraint warns and
+the search continues. Gaussian IRC jobs optimize products only from accepted
+path points, including those saved before an SCF retry.
 
-Gaussian `calc_kwargs` preserve scalar overrides. Set `scf_recovery`,
-`atomic_scf_symmetry` or `diatomic_scf_symmetry` to `false` to disable the
-corresponding recovery or symmetry handling. A retry saves the failed inputs
-and keeps the requested theory and convergence threshold.
+Gaussian checks SCF convergence across all calculation steps. Set
+`scf_recovery`, `atomic_scf_symmetry` or `diatomic_scf_symmetry` to `false`
+to disable the corresponding recovery or symmetry handling. A retry saves
+the failed inputs and retains the theory and convergence threshold.
 
-ASE optimizers can continue from the current step when the step budget runs
-out. `KINBOT_OPTIMIZATION_STEP_RETRIES` accepts 0, 1 (default) or 2 extensions.
-ORCA workers keep nested job paths. Named UMA models can use a pinned or
-unambiguous local checkpoint.
+Gaussian `calc_kwargs` replace scalar settings and merge compound keywords.
+For ORCA, Q-Chem and UMA, each override replaces the whole value, so an
+ORCA `orcasimpleinput` override must include the method and basis.
+
+Sella retries ring conformers and IRC products once in the other coordinate
+system. Bimolecular Sella IRCs use `irc_maxpoints` (default 30, previously
+fixed at 100). Named UMA models can use a cached checkpoint on offline nodes.
 
 ## Frequency projection and MESS assembly
 

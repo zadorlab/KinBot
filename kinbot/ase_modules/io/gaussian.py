@@ -1247,6 +1247,7 @@ def read_gaussian_out(fd, index=-1):
     forces = None
     convergence = False
     failure = None
+    archived = False
     for line in fd:
         line = line.strip()
         lower = line.lower()
@@ -1259,8 +1260,10 @@ def read_gaussian_out(fd, index=-1):
             elif _scf_boundary.search(line):
                 raise failure
         if line.startswith(r'1\1\GINC'):
-            # We've reached the "archive" block at the bottom, stop parsing
-            break
+            archived = True
+        # Keep the optimizer result, but check later links (e.g. Freq) for SCF errors.
+        if archived:
+            continue
 
         if (line == 'Input orientation:'
                 or line == 'Z-Matrix orientation:' 

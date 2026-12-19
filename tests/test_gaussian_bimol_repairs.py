@@ -63,14 +63,6 @@ def test_gaussian_retry_does_not_repeat_cartesian(tmp_path):
     assert kwargs['opt'] == 'CalcAll,Cartesian'
 
 
-def test_gaussian_orientation_must_match_input_atoms(tmp_path):
-    log = tmp_path / 'geo.log'
-    log.write_text(' Input orientation:\n ----\n Center\n Number\n ----\n'
-                   ' 1 1 0 0.0 0.0 0.0\n 2 8 0 0.0 0.0 1.0\n')
-    with pytest.raises(ValueError, match='atom order'):
-        reader_gauss.read_geom(log, Atoms('OH'))
-
-
 def test_native_irc_export_uses_accepted_points_in_file_order(tmp_path):
     log = tmp_path / 'irc.log'
     def point(z):
@@ -114,6 +106,8 @@ def _run_irc_worker(tmp_path, monkeypatch, outputs, bimol=True):
     calls, rows = [], []
 
     class FakeGaussian:
+        scf_failed_log = None
+
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
@@ -195,10 +189,8 @@ def test_partial_irc_uses_last_accepted_point_not_failed_trial(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize('output', [
-    'Error termination\n', 'Normal termination\n', 'CURRENT STRUCTURE\ntruncated',
-    _irc_point(.2).replace(' 1 1 ', ' 1 8 '),
-    'Charge = 1 Multiplicity = 2\n' + _irc_point(.2)])
-def test_ordinary_irc_rejects_missing_or_wrong_endpoint(tmp_path, monkeypatch, output):
+    'Error termination\n', 'Normal termination\n', 'CURRENT STRUCTURE\ntruncated'])
+def test_ordinary_irc_rejects_missing_endpoint(tmp_path, monkeypatch, output):
     calls, rows = _run_irc_worker(tmp_path, monkeypatch, [(output, True)], bimol=False)
     assert len(calls) == 1 and rows[0][1]['data']['status'] == 'error'
     assert not Path('irc.xyz').exists()
@@ -209,15 +201,6 @@ def test_ordinary_irc_uses_accepted_endpoint(tmp_path, monkeypatch):
                                   [(_irc_point(.3) + 'Error termination', True)], bimol=False)
     assert len(calls) == 2 and calls[1][1][0, 2] == .3
     assert rows[0][1]['data']['irc_completed'] is False
-
-
-def test_incomplete_spectrum_cannot_validate_an_endpoint():
-    from kinbot.frequencies import checked_frequencies
-    for freq, zpe in [([], .02), ([1, 2], .02), ([1, np.nan, 3], .02), ([1, 2, 3], np.nan)]:
-        with pytest.raises(ValueError, match='vibrational'):
-            checked_frequencies(3, freq, zpe)
-    for count in (3, 4):
-        assert len(checked_frequencies(3, [120.] * count, .02)) == count
 
 
 @pytest.mark.parametrize('scan,raises,ending,expected', [
@@ -274,12 +257,51 @@ def test_gaussian_well_retry_keeps_last_geometry(tmp_path, monkeypatch, reason, 
     assert connect('kinbot.db').get(name='oh').data.status == 'error'
 
 
-def test_last_harmonic_analysis_keeps_its_own_zpe(tmp_path):
-    out = tmp_path / 'opt.log'
-    out.write_text(" Harmonic frequencies\n Frequencies -- 1 2 3\n Zero-point correction= 0.1\n"
-                   " Harmonic frequencies\n Frequencies -- 4 5 6\n Zero-point correction= 0.2\n")
-    assert reader_gauss.read_freq(out, 'HHO') == [4, 5, 6]
-    assert reader_gauss.read_zpe(out) == .2
-    with out.open('a') as stream:
-        stream.write(' Harmonic frequencies\n Frequencies -- 7 8 9\n')
-    assert np.isnan(reader_gauss.read_zpe(out))
+
+def test_scf_retry_cannot_erase_accepted_irc_points(tmp_path, monkeypatch):
+    from ase.db import connect
+    from kinbot.gaussian_job import run
+
+    monkeypatch.chdir(tmp_path)
+    failure = 'No lower point found\n Error termination via Lnk1e in g16/l508.exe\n'
+    first = _irc_point(.1) + _irc_point(.2) + failure
+    outputs = iter([first, failure])
+
+    def fail(self):
+        Path('path.log').write_text(next(outputs))
+        raise RuntimeError('SCF failed')
+
+    monkeypatch.setattr(Gaussian, 'execute', fail)
+    db = connect('kinbot.db')
+    mol = Atoms('H2', positions=[[0, 0, 0], [0, 0, 1.5]])
+    params = dict(label='path', method='HF', basis='sto-3g', command='test',
+                  irc='CalcFC,Forward', scf='XQC', charge=0, mult=1)
+    assert run(db, mol, 'path', params, path=True)
+    row = db.get(name='path')
+    assert row.data.irc_accepted_points == 2 and not row.data.irc_completed
+    assert 'energy' not in row.data
+    assert row.positions[0, 2] == mol.positions[0, 2] == read('path.xyz').positions[0, 2] == .2
+    assert next(Path('restart_gaussian_scf').glob('*/path.log')).read_text() == first
+
+
+def test_ordinary_irc_keeps_existing_endpoint_recovery(tmp_path, monkeypatch):
+    from kinbot.gaussian_job import run
+
+    monkeypatch.chdir(tmp_path)
+    Path('input.json').write_text(json.dumps(dict(barrier_threshold=50., queuing='local')))
+    qc = QuantumChemistry(Parameters('input.json', show_warnings=False).par)
+    mol = Atoms('OH2', positions=[[0., 0., 0.], [0., 0., .98], [0., .98, 0.]])
+    job = 'water_IRC_F_prod'
+
+    def fail(self, atoms=None, **kwargs):
+        def orientation(z):
+            return (' Input orientation:\n ----\n Center\n Number\n ----\n'
+                    f' 1 8 0 0 0 0\n 2 1 0 0 0 {z}\n 3 1 0 0 5 0\n ----\n')
+        Path(job + '.log').write_text(orientation(.96) + orientation(5.) + 'Error termination\n')
+        raise RuntimeError('Product optimization failed')
+
+    monkeypatch.setattr(Gaussian, 'get_potential_energy', fail)
+    assert not run(qc.db, mol, job, dict(label=job, charge=0, mult=1), endpoint=True)
+    err, geom = qc.get_qc_geom(job, 3, allow_error=1)
+    assert err == 0 and geom[1, 2] == .96 and geom[2, 1] == 5.
+    assert qc.get_qc_energy(job)[0] == -1

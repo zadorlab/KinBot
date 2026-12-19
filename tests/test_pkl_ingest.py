@@ -4,6 +4,7 @@ import os
 import pickle
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -58,11 +59,10 @@ class TestPklIngest(unittest.TestCase):
         os.chdir(temporary.name)
 
     def qc(self, db):
-        qc = QuantumChemistry.__new__(QuantumChemistry)
-        qc.db = db
-        qc.qc = 'fc'
-        qc.queuing = 'local'
-        qc.par = {'error_missing_local': False}
+        qc = SimpleNamespace(db=db, qc='fc', queuing='local', job_ids={},
+                             par={'error_missing_local': False},
+                             is_in_database=lambda job: 0)
+        qc.ingest_pkl = lambda job: QuantumChemistry.ingest_pkl(qc, job)
         return qc
 
     def write_pkl(self):
@@ -72,7 +72,7 @@ class TestPklIngest(unittest.TestCase):
     def test_pkl_removed_mid_ingest_does_not_crash_and_row_is_written(self):
         self.write_pkl()
         db = connect('kinbot.db')
-        self.qc(DeletingDB(db)).check_qc(JOB)
+        QuantumChemistry.check_qc(self.qc(DeletingDB(db)), JOB)
         self.assertEqual(sum(1 for _ in db.select(name=JOB)), 1)
         self.assertFalse(Path(f'{JOB}.pkl').exists())
 
@@ -80,13 +80,13 @@ class TestPklIngest(unittest.TestCase):
         db = connect('kinbot.db')
         from ase import Atoms
         db.write(Atoms(PAYLOAD['sym'], PAYLOAD['pos']), name=JOB, data=PAYLOAD['data'])
-        self.qc(db).check_qc(JOB)
+        QuantumChemistry.check_qc(self.qc(db), JOB)
         self.assertEqual(sum(1 for _ in db.select(name=JOB)), 1)
 
     def test_pkl_is_ingested_and_removed_on_the_normal_path(self):
         self.write_pkl()
         db = connect('kinbot.db')
-        self.qc(db).check_qc(JOB)
+        QuantumChemistry.check_qc(self.qc(db), JOB)
         rows = list(db.select(name=JOB))
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].data['energy'], -1.0)
@@ -97,7 +97,7 @@ class TestPklIngest(unittest.TestCase):
         self.write_pkl()
         db = LaggingDB()
         with patch('kinbot.qc.time.sleep') as sleep:
-            self.qc(db).check_qc(JOB)
+            QuantumChemistry.check_qc(self.qc(db), JOB)
         self.assertEqual(len(db.rows), 1)
         self.assertEqual(sleep.call_count, 1)
         self.assertFalse(Path(f'{JOB}.pkl').exists())
@@ -106,7 +106,7 @@ class TestPklIngest(unittest.TestCase):
         Path(f'{JOB}.pkl').write_bytes(b'\x80\x04')  # truncated pickle
         qc = self.qc(connect('kinbot.db'))
         with patch('kinbot.qc.time.sleep'), self.assertLogs('KinBot', 'WARNING'):
-            self.assertIsNone(qc.ingest_pkl(JOB, max_wait=3))
+            self.assertIsNone(QuantumChemistry.ingest_pkl(qc, JOB, max_wait=3))
 
 
 if __name__ == '__main__':

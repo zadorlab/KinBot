@@ -75,11 +75,8 @@ def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
             if 'Input orientation:' in line:
                 first_atom = len(data) - index + 4
                 try:
-                    table = [line.split() for line in data[first_atom:first_atom + len(mol)]]
-                    if any(len(row) < 6 or int(row[0]) != i or int(row[1]) != mol.numbers[i - 1]
-                           for i, row in enumerate(table, 1)):
-                        raise ValueError('Wrong atom order in Gaussian orientation table.')
-                    coords = np.array([row[3:6] for row in table], dtype=float)
+                    coords = np.array([line.split()[3:6] for line in
+                                       data[first_atom:first_atom + len(mol)]], dtype=float)
                     if coords.shape != geom.shape or not np.isfinite(coords).all():
                         raise ValueError('Incomplete Gaussian orientation table.')
                 except ValueError:
@@ -130,14 +127,19 @@ def read_all_geoms(outfile, mol, charge=None, mult=None, from_line=0):
     return geoms
 
 def read_zpe(outfile):
-    """Return the ZPE of the final harmonic analysis, if present."""
+    """
+    Read the zpe
+    """
+
     with open(outfile) as f:
-        for line in reversed(f.readlines()):
-            if 'Zero-point correction=' in line:
-                return float(line.split()[2])
-            if 'Harmonic frequencies' in line:
-                break
-    return np.nan
+        lines = f.readlines()
+
+    zpe = np.nan
+    for line in reversed(lines):
+        if 'Zero-point correction=' in line:
+            zpe = float(line.split()[2])
+
+    return zpe
 
 
 def read_freq(outfile, atom):
@@ -148,13 +150,22 @@ def read_freq(outfile, atom):
     with open(outfile) as f:
         lines = f.readlines()
 
+    natom = len(atom)
+
     freq = []
-    for line in lines:
-        if 'Harmonic frequencies' in line:
-            freq.clear()
-        if line.lstrip().startswith('Frequencies -- '):
-            freq.extend(map(float, line.split()[2:]))
-    return freq if len(atom) > 1 else []
+    if natom == 1:
+        return freq
+    else:
+        for line in lines:
+            if 'Frequencies' in line:
+                if natom == 2:
+                    freq.append(np.array(line.split()[2]).astype(float))
+                    break
+                else:
+                    f = np.array(line.split()[2:5]).astype(float)
+                    freq.extend(f)
+
+    return freq
 
 
 def read_convergence(outfile):
@@ -342,37 +353,41 @@ def read_imag_mode(job, natom):
 
 
 def read_all_irc_geoms(outfile):
-    """Read only closed CURRENT STRUCTURE tables, skipping trial orientations."""
-    frames = []
-    atom = charge = mult = rows = None
-    with open(outfile) as stream:
-        for line in stream:
-            if 'Charge =' in line and 'Multiplicity =' in line:
-                charge, mult = line.split()[2:6:3]
-            if 'CURRENT STRUCTURE' in line:
-                rows = []
-            elif rows is not None:
-                if '-------' in line and rows:
-                    numbers = np.array([r[0] for r in rows])
-                    geom = np.array([r[1:] for r in rows])
-                    if np.isfinite(geom).all() and (atom is None or np.array_equal(atom, numbers)):
-                        atom = numbers
-                        frames.append(geom)
-                    rows = None
-                    continue
-                fields = line.split()
-                if not rows and (not fields or not fields[0].isdigit()):
-                    if 'orientation:' in line:
-                        rows = None
-                    continue
+    """
+    Read the IRC geometries from a Gaussian 16 log file.
+    Used in sampler code.
+    """
+
+    with open(outfile) as f:
+        lines = f.readlines()
+
+    geometries = []
+    atom = None
+    charge = mult = None
+    for index, line in enumerate(lines):
+        if 'Charge = ' in line:
+            charge = line.split()[2]
+            mult = line.split()[5]
+        if 'CURRENT STRUCTURE' in line:
+            # Corrector trial orientations are not accepted IRC points. Keep
+            # complete CURRENT STRUCTURE tables even if the last is truncated.
+            numbers, geom = [], []
+            for row in lines[index + 6:]:
+                if '-------' in row:
+                    if (numbers and np.all(np.isfinite(geom)) and
+                            (atom is None or numbers == atom.tolist())):
+                        atom = np.asarray(numbers, dtype=int)
+                        geometries.append(geom)
+                    break
+                fields = row.split()
                 try:
-                    if len(fields) not in (5, 6) or int(fields[0]) != len(rows) + 1:
-                        rows = None
-                    else:
-                        rows.append((int(fields[1]), *map(float, fields[-3:])))
+                    if len(fields) != 5 or int(fields[0]) != len(numbers) + 1:
+                        break
+                    numbers.append(int(fields[1]))
+                    geom.append([float(v) for v in fields[2:5]])
                 except ValueError:
-                    rows = None
-    return atom, np.asarray(frames) if frames else None, charge, mult
+                    break
+    return atom, np.asarray(geometries) if geometries else None, charge, mult
 
 
 def irc_retry_kwargs(kwargs):

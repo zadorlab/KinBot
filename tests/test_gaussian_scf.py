@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from ase import Atoms
 
-from kinbot.ase_modules.io.gaussian import read_gaussian_out, write_gaussian_in
+from kinbot.ase_modules.io.gaussian import SCFFailure, read_gaussian_out, write_gaussian_in
 from kinbot.qc import QuantumChemistry
 from kinbot.ase_modules.calculators.gaussian import Gaussian
 
@@ -58,6 +58,15 @@ def test_scf_done_cannot_mask_a_failed_density(end):
 @pytest.mark.parametrize('scf', ['', WARNING + ENERGY + RECOVERED])
 def test_accept_conventional_and_recovered_xqc(scf):
     assert read_gaussian_out(StringIO(HEADER + scf + ENERGY + END)).get_potential_energy() < 0
+
+
+def test_frequency_link_checks_its_own_density():
+    first = HEADER + ENERGY + " 1\\1\\GINC-host\\opt\\\n" + END
+    second = HEADER + WARNING + ENERGY
+    with pytest.raises(SCFFailure, match='SCF'):
+        read_gaussian_out(StringIO(first + second + END))
+    recovered = read_gaussian_out(StringIO(first + second + RECOVERED + ENERGY + END))
+    assert recovered.get_potential_energy() == read_gaussian_out(StringIO(first)).get_potential_energy()
 
 
 def test_cleanup_retains_scf_evidence_and_unrelated_logs(tmp_path, monkeypatch):

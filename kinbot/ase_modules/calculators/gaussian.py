@@ -175,6 +175,7 @@ class Gaussian(FileIOCalculator):
 
         self.results, self.calc = {}, None
         log = Path(self.label + '.log')
+        self.scf_failed_log = None
         before = log_stamp(log)
         try:
             return super().calculate(*args, **kwargs)
@@ -201,6 +202,7 @@ class Gaussian(FileIOCalculator):
             for path in {source, log, checkpoint}:
                 if path.is_file() and path.parent == log.parent:
                     copy2(path, archive)
+            self.scf_failed_log = archive / log.name
             self.parameters = type(original)(retry)
             try:
                 super().calculate(*args, **kwargs)

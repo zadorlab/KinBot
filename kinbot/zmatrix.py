@@ -680,37 +680,78 @@ def add(j, list, zmat, zmat_atom, zmatorder, zmat_ref, atom, cart):
 
 
 def order_rotors(rotors, bond, natom, atom):
-    """Attach each successive rotor to its closest already placed rotor."""
-    ordered = rotors[:1]
-    lengths, paths, parents = [], [], []
+    """
+    Order rotors such that the shortest path between two subsequent rotors
+    does not involve atoms of other rotors
+    path_length: negative in case of overlap, 0 in case of directly bonded
+    and positive in case of a pathway between both subsequent rotors
+    connecting list: empty list in case of overlap or if directly bonded,
+    chain atoms between to rotors in all other cases.
+    """
+
+    ordered = [rotors[0]]
+    path_length = []
+    connecting_list = []
+    connected_rotor = []
+
     while len(ordered) < len(rotors):
-        choices = ((get_minimum_pathway(bond, r, parent, natom, atom), r, parent)
-                   for r in rotors if r not in ordered for parent in ordered)
-        (length, path), child, parent = min(choices, key=lambda choice: choice[0][0])
-        ordered.append(child)
-        parents.append(parent)
-        lengths.append(length)
-        paths.append(path)
-    return ordered, paths, parents, lengths
+        min = 999
+        list = []
+        rotor = []
+        for r1 in rotors:
+            new = 1
+            for r2 in ordered:
+                if r1 == r2:
+                    new = 0
+            if new:
+                for r2 in ordered:
+                    m, l = get_minimum_pathway(bond, r1, r2, natom, atom)
+                    if m < min:
+                        rotor = r2
+                        next = r1
+                        min = m
+                        list = l
+        connected_rotor.append(rotor)
+        path_length.append(m)
+        ordered.append(next)
+        connecting_list.append(list)
+
+    return ordered, connecting_list, connected_rotor, path_length
 
 
 def get_minimum_pathway(bond, r1, r2, natom, atom):
-    """Return negative overlap, or the number of intervening atoms and shortest path."""
-    from collections import deque
-    overlap = [a for a in r1 if a in r2]
-    if overlap:
+    """
+    This method gets the minimum pathway between r1 and r2
+    if r1 and r2 overlaps, it returns a negative number with the number of overlapping atoms
+    if the two rotors are bonded with no overlap, it returns the value 0
+    if the rotors are not bonded, it returns the length of the minimum pathway between both,
+    and the pathway atoms
+    """
+
+    overlap = []
+    for a1 in r1:
+        for a2 in r2:
+            if a1 == a2:
+                overlap.append(a1)
+    if len(overlap) > 0:
         return -len(overlap), overlap
-    seen = set(r1)
-    paths = deque([i] for i in r1)
-    while paths:
-        path = paths.popleft()
-        for j in np.flatnonzero(np.asarray(bond[path[-1]]) > 0):
-            if j in r2:
-                return len(path) - 1, path + [int(j)]
-            if j not in seen:
-                seen.add(j)
-                paths.append(path + [int(j)])
-    raise ValueError(f'No bonded path between rotors {r1} and {r2}.')
+
+    # the rotors do not overlap, check for direct bonds
+    for a1 in r1:
+        for a2 in r2:
+            if bond[a1][a2] > 0:
+                return 0, [a1, a2]
+
+    # no bonds, check for the shortest pathway
+    for i in range(3, natom):
+        motif = ['X' for j in range(i)]
+        instances = start_motif(motif, natom, bond, atom, -1, [[k] for k in range(natom)])
+        for ins in instances:
+            if ins[0] in r1 and ins[-1] in r2:
+                return i - 2, ins
+            if ins[0] in r2 and ins[-1] in r1:
+                ins.reverse()
+                return i, ins
 
 
 def estoktp_zmat(species, fname):

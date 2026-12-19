@@ -75,7 +75,8 @@ def modify_coordinates(species, name, geom, changes, bond, write_files=0, err=Fa
     """Fit zero-based distance (Å), angle and torsion (degree) targets."""
     if not valid_geometry(geom, species.natom):
         return 0, geom
-    x = np.array(geom, dtype=float)
+    geom = np.asarray(geom, dtype=float)
+    x = geom.copy()
     frames = []
 
     def record(point, energy=0., gradient=None):
@@ -118,7 +119,7 @@ def modify_coordinates(species, name, geom, changes, bond, write_files=0, err=Fa
         if not valid_geometry(x, species.natom):
             return 0, geom
     try:
-        x = _fit(x, get_coords(species, bond, x, changes), record, torsions)
+        x = _fit(x, get_coords(species, bond, x, changes, geom), record, torsions)
     except (ZeroDivisionError, np.linalg.LinAlgError):
         return 0, geom
     if not valid_geometry(x, species.natom):
@@ -195,7 +196,7 @@ def write_zmat(zmat_atom, zmat_ref, zmat, geom, atom):
         ff.write('\n')
 
 
-def get_coords(species, bond, geom, changes):
+def get_coords(species, bond, geom, changes, original):
     """Distance targets, weighted local geometry and one-sided repulsion."""
     targets = {tuple(sorted((c[0], c[-2]))): c for c in changes}
     connected = np.asarray(bond) > 0
@@ -210,12 +211,15 @@ def get_coords(species, bond, geom, changes):
                 d2 = a*a + b*b - 2*a*b*np.cos(np.radians(change[-1]))
                 coords.append([i, j, d2, 10.])
             continue  # Signed torsions have their own residual.
+        # The initial rotation can stretch the opposite side of a ring.
+        if connected[i, j]:
+            d2 = np.sum((original[i] - original[j])**2)
+            coords.append([i, j, d2, 10.])
+            continue
         d2 = np.sum((geom[i] - geom[j])**2)
         if d2 >= 16.:
             continue
-        if connected[i, j]:
-            coords.append([i, j, d2, 1. / d2])
-        elif (connected[i] & connected[j]).any():
+        if (connected[i] & connected[j]).any():
             coords.append([i, j, d2, .5 / d2])
         else:
             limit = (1.2 * _contact(species.atom[i], species.atom[j]))**2

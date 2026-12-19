@@ -68,9 +68,10 @@ class IRC:
         reference_identity = require_supported_identity(self.rxn.species)
         for i, direction in enumerate(directions):
             irc_name = '{}_IRC_{}_prod'.format(instance_name, direction[0])
-            err, geom = self.qc.get_qc_geom(
-                irc_name, self.rxn.species.natom, allow_unstamped=not self.par['bimol'])
-            if err != 0:
+            err, geom = self.qc.get_qc_geom(irc_name,
+                                                self.rxn.species.natom,
+                                                allow_error=1)
+            if err == -1:
                 return 0
             if self.problem_in_geom(geom):
                 # this happens seldom that all the atoms are
@@ -165,6 +166,11 @@ class IRC:
         for i, direction in enumerate(directions):
             irc_name = '{}_IRC_{}'.format(instance_name, direction[0])
             status[i] = self.qc.check_qc(irc_name)
+            if status[i] == 'error' and self.qc.qc == 'gauss':
+                row = next(self.qc.db.select(name=irc_name, sort='-id', limit=1), None)
+                if row and row.data.get('irc_accepted_points') == 0:
+                    logger.warning('%s: %s', irc_name, row.data.get('reason', 'No accepted IRC point'))
+                    status[i] = 'no_point'
         return status
 
     def do_irc_calculations(self, status=(0, 0)):
@@ -178,9 +184,11 @@ class IRC:
             err, geom = self.qc.get_qc_geom(
                 self.rxn.instance_name, self.rxn.species.natom)
             if err:
-                raise ValueError(f'{instance_name}: missing IRC starting geometry.')
+                logger.error('%s: missing IRC starting geometry.', instance_name)
+                return -1
         if self.problem_in_geom(geom):
-            raise ValueError(f'{instance_name}: invalid IRC starting geometry.')
+            logger.error('%s: invalid IRC starting geometry.', instance_name)
+            return -1
         directions = ['Forward', 'Reverse']
         for direction, state in zip(directions, status):
             # A retry must leave the other direction's checkpoint and script

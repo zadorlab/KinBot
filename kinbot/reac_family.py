@@ -99,14 +99,15 @@ def carry_out_reaction(rxn, step, command, bimol=0):
         change_starting_zero.append(c_new)
 
     if len(change_starting_zero) > 0 and "frozen" not in rxn.instance_name:
-        success, geom = modify_geom.modify_coordinates(rxn.species, 
-                                                       rxn.instance_name, geom, 
-                                                       change_starting_zero,
-                                                       rxn.species.bond,
-                                                       write_files=0)
-        if success != 1 or not modify_geom.valid_geometry(geom, rxn.species.natom):
-            logger.error('%s: constraints failed at step %s', rxn.instance_name, step)
+        success, geom = modify_geom.modify_coordinates(
+            rxn.species, rxn.instance_name, geom, change_starting_zero,
+            getattr(rxn, 'reactant_bond', rxn.species.bond))
+        if not modify_geom.valid_geometry(geom, rxn.species.natom):
+            logger.error('%s: invalid fitted geometry at step %s', rxn.instance_name, step)
             return -1
+        if not success:
+            logger.warning('%s: geometry check failed at step %s. Continuing the search.',
+                           rxn.instance_name, step)
         for c in change:
             fix.append(c[:-1])
         change = []
@@ -194,7 +195,7 @@ def carry_out_reaction(rxn, step, command, bimol=0):
                                                 for key in worker_par['calc_kwargs'])),
                                 code=code,  # Sella
                                 Code=Code,  # Sella
-                                fix=get_unique_list_of_lists(fix),  # Sella
+                                fix=[list(map(int, row)) for row in get_unique_list_of_lists(fix)],
                                 sella_kwargs=skw,
                                 fmax=worker_par['sella_fmax'],
                                 steps=worker_par['sella_steps'],

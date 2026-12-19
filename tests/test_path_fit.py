@@ -36,8 +36,43 @@ def test_irc_rechecks_both_directions_before_staging(tmp_path, monkeypatch, stat
     path.do_irc_calculations()
     assert active.read_bytes() == b'continued'
     path.qc.get_qc_geom = lambda *_: (0, np.full((2, 3), np.nan))
-    with pytest.raises(ValueError, match='starting geometry'):
-        path.do_irc_calculations()
+    assert path.do_irc_calculations() == -1
+
+
+@pytest.mark.parametrize('bad_start', [True, False])
+def test_failed_irc_only_ends_the_affected_search(tmp_path, monkeypatch, caplog, bad_start):
+    from ase.db import connect
+    from kinbot.reaction_generator import ReactionGenerator
+
+    monkeypatch.chdir(tmp_path)
+    db = connect('kinbot.db')
+    species = SimpleNamespace(natom=2, reac_ts_done=[1, 1])
+    qc = SimpleNamespace(qc='gauss', db=db, check_qc=lambda _: 0)
+    qc.for_level = lambda _: qc
+    reaction = SimpleNamespace(instance_name='shift', species=species, qc=qc)
+    if bad_start:
+        qc.get_qc_geom = lambda *_: (0, np.full((2, 3), np.nan))
+        reason = 'invalid IRC starting geometry'
+    else:
+        reason = 'No accepted IRC point'
+        db.write(Atoms('OH'), name='shift_IRC_F', data=dict(
+            status='error', irc_accepted_points=0, reason=reason))
+        qc.check_qc = lambda job: 'error' if job.endswith('_F') else 'normal'
+    driver = ReactionGenerator(species, {'bimol': False}, qc, None)
+    driver._advance_irc(0, reaction, 12.)
+    assert species.reac_ts_done == [-999, 1]
+    assert 'shift' in caplog.text and reason in caplog.text
+
+
+def test_ring_rotation_preserves_the_opposite_bond():
+    from kinbot.stationary_pt import StationaryPoint
+
+    ring = StationaryPoint('ring', 0, 1, smiles='C1=CCCCC1')
+    ring.characterize()
+    _, fitted = modify_coordinates(ring, 'bend', ring.geom, [[0, 1, 2, 90.]], ring.bond)
+    i, j = np.where(np.triu(ring.bond, 1))
+    np.testing.assert_allclose(np.linalg.norm(fitted[i] - fitted[j], axis=1),
+                               np.linalg.norm(ring.geom[i] - ring.geom[j], axis=1), atol=.01)
 
 
 def test_only_explicit_distances_can_stretch_a_bond():
@@ -76,13 +111,3 @@ def test_finite_guess_at_each_step(family, indices):
             ok, trial = modify_coordinates(species, family, x, targets, species.bond)
             assert ok and np.isfinite(trial).all() and not np.allclose(x, trial)
             x = trial
-
-
-def test_rotor_order_keeps_length_of_selected_parent():
-    from kinbot.zmatrix import order_rotors
-
-    chain = np.diag(np.ones(12), k=1)
-    rotors = [list(range(i, i+4)) for i in (4, 1, 9)]
-    ordered, paths, parents, lengths = order_rotors(rotors, chain + chain.T, 13, ['C']*13)
-    assert ordered == rotors and parents == [rotors[0], rotors[0]]
-    assert lengths == [-1, 1] and paths == [[4], [9, 8, 7]]

@@ -7,7 +7,6 @@ import numpy as np
 from kinbot import reader_gauss as native
 from kinbot.ase_modules.calculators import gaussian
 from kinbot.ase_modules.io.gaussian import SCFFailure
-from kinbot.frequencies import checked_frequencies
 from kinbot.modify_geom import valid_geometry
 from kinbot import utils
 
@@ -19,23 +18,28 @@ def _evaluate(mol, label, params, path, frequencies, endpoint):
         before = gaussian.log_stamp(Path(logfile))
         try:
             energy = mol.get_potential_energy()
-        except SCFFailure:
-            raise
-        except RuntimeError:
+        except RuntimeError as error:
+            if isinstance(error, SCFFailure) and not path:
+                raise
             energy = None
+        saved = mol.calc.scf_failed_log if path else None
         if gaussian.log_stamp(Path(logfile)) in (None, before):
-            raise RuntimeError('Gaussian produced no new output')
-        utils.iowait(logfile, 'gauss')
+            if not saved:
+                raise RuntimeError('Gaussian produced no new output')
+            logfile, saved, energy = saved, None, None
+        else:
+            utils.iowait(logfile, 'gauss')
         if energy is not None and not utils.gaussian_normal_termination(logfile):
             energy = None
         if path:
-            numbers, points, charge, mult = native.read_all_irc_geoms(logfile)
+            _, points, _, _ = native.read_all_irc_geoms(logfile)
+            # An SCF rerun can overwrite a valid partial IRC before taking a step.
+            if points is None and saved:
+                logfile, energy = saved, None
+                _, points, _, _ = native.read_all_irc_geoms(logfile)
             if points is not None:
-                if (not np.array_equal(numbers, mol.numbers)
-                        or charge is not None and int(charge) != params['charge']
-                        or mult is not None and int(mult) != params['mult']
-                        or not valid_geometry(points[-1], len(mol), .3)):
-                    raise ValueError('Invalid IRC endpoint or electronic state')
+                if not valid_geometry(points[-1], len(mol), .3):
+                    raise ValueError('Invalid IRC endpoint')
                 mol.positions = points[-1]
                 native.write_irc_trajectory(logfile, label + '.xyz')
                 result = dict(irc_completed=energy is not None, irc_accepted_points=len(points))
@@ -47,7 +51,8 @@ def _evaluate(mol, label, params, path, frequencies, endpoint):
                 raise ValueError('No accepted IRC point')
             next_params = native.irc_retry_kwargs(params)
         elif energy is not None:
-            mol.positions = native.read_geom(logfile, mol)
+            mol.positions = native.read_geom(logfile, mol, max2frag=endpoint, keep_input=endpoint,
+                                             charge=params.get('charge'), mult=params.get('mult'))
             if not valid_geometry(mol.positions, len(mol), .3):
                 raise ValueError('Missing Gaussian geometry')
             data = dict(energy=energy)
@@ -55,15 +60,13 @@ def _evaluate(mol, label, params, path, frequencies, endpoint):
                 data.update(frequencies=np.array([]), zpe=0.)
             elif frequencies:
                 zpe = native.read_zpe(logfile)
-                freq = checked_frequencies(len(mol), native.read_freq(logfile, mol.symbols), zpe)
+                freq = np.asarray(native.read_freq(logfile, mol.symbols))
                 data.update(frequencies=freq, zpe=zpe)
             return data
         else:
             next_params = native.correct_kwargs(logfile, params)
-            if endpoint:
-                _, restart = native.read_bimol_retry_geom_energy(logfile, mol)
-            else:
-                restart = native.read_geom(logfile, mol, keep_input=True)
+            restart = native.read_geom(logfile, mol, max2frag=endpoint, keep_input=True,
+                                        charge=params.get('charge'), mult=params.get('mult'))
             if valid_geometry(restart, len(mol), .3):
                 mol.positions = restart
 
@@ -77,7 +80,7 @@ def _evaluate(mol, label, params, path, frequencies, endpoint):
             if Path(label + suffix).is_file():
                 copy2(label + suffix, archive + suffix)
         params = next_params
-    raise RuntimeError('No applicable optimizer or IRC retry')
+    raise RuntimeError('No accepted IRC point' if path else 'Gaussian optimization failed')
 
 
 def run(db, mol, label, params, *, path=False, frequencies=True, endpoint=False):

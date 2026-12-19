@@ -745,8 +745,8 @@ class TestBimol(unittest.TestCase):
             def for_level(self, level):
                 return self
 
-            def get_qc_geom(self, name, natom, *, allow_unstamped):
-                assert not allow_unstamped
+            def get_qc_geom(self, name, natom, allow_error=0):
+                assert allow_error == 1
                 return 0, reactant if '_F_' in name else product
 
         reaction = Abstraction(
@@ -767,8 +767,8 @@ class TestBimol(unittest.TestCase):
             def for_level(self, level):
                 return self
 
-            def get_qc_geom(self, name, natom, *, allow_unstamped):
-                assert not allow_unstamped
+            def get_qc_geom(self, name, natom, allow_error=0):
+                assert allow_error == 1
                 return 0, reactant if '_F_' in name else unexpected
 
         reaction = Abstraction(

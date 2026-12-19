@@ -344,10 +344,9 @@ def test_restart_retries_only_interrupted_irc_once(
 
 
 @pytest.mark.parametrize('queue', ['slurm', 'pbs'])
-@pytest.mark.parametrize('product_status,stamped', [
-    ('normal', False), ('error', False), ('error', True)])
+@pytest.mark.parametrize('product_status', ['normal', 'error'])
 def test_recover_current_irc_geometry_if_product_log_is_unfinished(
-        tmp_path, monkeypatch, queue, product_status, stamped):
+        tmp_path, monkeypatch, queue, product_status):
     """A worker can save the IRC product just before it stops writing the log."""
     from ase.build import molecule
     from kinbot.reaction_generator import ReactionGenerator
@@ -370,17 +369,10 @@ def test_recover_current_irc_geometry_if_product_log_is_unfinished(
         Path(label + '.log').write_text('done\n')
     qc.db.write(ethanol, name=product, data={'status': 'normal'})
     qc._rows_at_submit = {job: 0, product: 1}
-    # An old row alone cannot recover the endpoint of the current submission.
-    Path(product + '.log').write_text('done\n')
-    assert qc.get_qc_geom(product, len(products), allow_unstamped=True)[0] == -1
     qc.db.write(products, name=product, data={'status': product_status})
-    Path(product + '.log').write_text('done\n' if stamped else 'unfinished, not done\n')
+    Path(product + '.log').write_text('unfinished\n')
     driver = ReactionGenerator(parent, qc.par, qc, 'input.json')
     driver._advance_irc(0, rxn, 50.)
-    if stamped:
-        assert parent.reac_ts_done == [-999]
-        assert qc.get_qc_energy(product)[0] == -1
-        return
     assert parent.reac_ts_done == [1]
     clock[0] = 61.
     driver._advance_irc(0, rxn, 50.)

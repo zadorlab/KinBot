@@ -109,7 +109,8 @@ class ReactionGenerator:
             return
         reaction.irc = IRC(reaction, self.par)
         irc_status = reaction.irc.check_irc()
-        failed_irc = ('missing' in irc_status or (self.par['bimol'] and 'error' in irc_status))
+        failed_irc = ('missing' in irc_status or 'no_point' in irc_status
+                      or (self.par['bimol'] and 'error' in irc_status))
         if 0 in irc_status and not failed_irc:
             level = reaction.irc.qc.theory_level.upper() if self.par['bimol'] else 'L1'
             quantity = ('TS energy relative to the input reactants'
@@ -119,8 +120,9 @@ class ReactionGenerator:
                         quantity, barrier, level, reaction.instance_name)
             logger.info('\tStarting IRC calculations for %s',
                         reaction.instance_name)
-            reaction.irc.do_irc_calculations(irc_status)
-            return
+            if reaction.irc.do_irc_calculations(irc_status) != -1:
+                return
+            failed_irc = True
         if 'running' in irc_status:
             return
         quantity = ('TS energy relative to the input reactants'

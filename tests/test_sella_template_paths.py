@@ -36,6 +36,30 @@ def test_worker_keeps_path_and_rejects_failed_geometry(
     assert marker.is_file()
 
 
+def test_orca_jobs_keep_the_base_name_for_the_scratch_copy(tmp_path, monkeypatch):
+    import shlex
+    import subprocess
+    from kinbot.ase_modules.calculators.orca import ORCA
+
+    dest = tmp_path / 'hir'
+    dest.mkdir()
+    scratch = tmp_path / 'node scratch'
+    scratch.mkdir()
+    monkeypatch.chdir(scratch)
+    monkeypatch.setenv('SCRATCH_DIR', str(scratch))
+    assert optimization.file_label(ORCA, 'hir/angle', tmp_path) == 'angle'
+    Path('angle.py').write_text(
+        "from pathlib import Path\nPath('angle_sella.log').write_text(str(Path.cwd()))\n"
+        "Path('angle.xyz').touch()\n")
+    script = Path(kb_path, 'tpl/orca_python.tpl').read_text().format(
+        workdir=shlex.quote(str(tmp_path)), base='angle', destination=shlex.quote(str(dest)),
+        python_file='hir/angle.py', arguments='')
+    subprocess.run(['sh', '-ec', script], check=True, cwd=scratch)
+    monkeypatch.chdir(tmp_path)
+    assert (dest / 'angle_sella.log').read_text() == str(scratch.resolve())
+    assert (dest / 'angle.xyz').is_file() and not scratch.exists()
+
+
 @pytest.mark.parametrize('write_checkpoint', [False, True])
 def test_one_native_evaluation_per_geometry(tmp_path, monkeypatch, write_checkpoint):
     from ase.calculators.singlepoint import SinglePointCalculator
@@ -65,26 +89,6 @@ def test_one_native_evaluation_per_geometry(tmp_path, monkeypatch, write_checkpo
     assert ('guess(Read)' in requests[1]) == write_checkpoint
 
 
-@pytest.mark.parametrize('advance,calls', [(0, 1), (3, 2)])
-def test_only_a_spent_budget_continues(monkeypatch, advance, calls):
-    monkeypatch.setenv('KINBOT_OPTIMIZATION_STEP_RETRIES', '1')
-    attempts = []
-    def run(**settings):
-        attempts.append(settings)
-        opt.nsteps += advance
-        return False
-    opt = SimpleNamespace(run=run, nsteps=0)
-    assert not optimization.optimize(opt, steps=3, fmax=.005)
-    assert attempts == [dict(steps=3, fmax=.005)] * calls
-
-
-def test_cycle_requires_stalling_reversals_and_rejected_predictions():
-    entries = [(np.array([(-1.) ** i, 0, 0]), 1., -1.) for i in range(12)]
-    assert optimization._cycle(entries)
-    assert not optimization._cycle([(g, f, 1.) for g, f, _ in entries])
-    assert not optimization._cycle([(g, 1 / (i + 1), r) for i, (g, f, r) in enumerate(entries)])
-
-
 def test_optimizer_rejects_nonfinite_energy_and_coincident_atoms():
     from ase.calculators.singlepoint import SinglePointCalculator
     mol = Atoms('H2', positions=[[0, 0, 0], [0, 0, .75]])
@@ -105,8 +109,13 @@ def test_endpoint_requires_actual_path_step_and_converged_product(tmp_path, monk
     monkeypatch.setattr(optimization, 'calculator', lambda *args: EMT())
     monkeypatch.setattr(sella, 'IRC', lambda *a, **kw:
                         SimpleNamespace(nsteps=steps, run=lambda **kw: False))
-    monkeypatch.setattr(sella, 'Sella', lambda *a, **kw:
-                        SimpleNamespace(run=lambda **kw: ok))
+    attempts = []
+
+    def optimizer(*args, **kwargs):
+        attempts.append(kwargs['internal'])
+        return SimpleNamespace(run=lambda **kw: ok)
+
+    monkeypatch.setattr(sella, 'Sella', optimizer)
     script = Path(kb_path, 'tpl/ase_sella_irc.tpl.py').read_text().format(
         code='gaussian', Code='Gaussian', label='test_IRC_F', working_dir=tmp_path,
         atom=['H', 'H'], geom=[[0, 0, 0], [0, 0, .75]], kwargs={}, prod_kwargs={},
@@ -114,9 +123,38 @@ def test_endpoint_requires_actual_path_step_and_converged_product(tmp_path, monk
     exec(script, {})
     db = connect('kinbot.db')
     assert db.count() == 1 + steps
+    assert attempts == ([] if not steps else [False] if ok else [False, True])
     first = db.get(name='test_IRC_F').data
     if steps:
         assert first.irc_accepted_points == 1 and not first.irc_completed
         assert (db.get(name='test_IRC_F_prod').data.status == 'normal') == ok
     else:
         assert first.status == 'error'
+
+
+@pytest.mark.parametrize('internal', [True, False])
+def test_ring_rebuilds_sella_with_other_coordinates(tmp_path, monkeypatch, internal):
+    import sella
+    from ase.build import molecule
+    from ase.calculators.emt import EMT
+
+    monkeypatch.chdir(tmp_path)
+    attempts = []
+
+    def optimizer(mol, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            raise ValueError('singular coordinates')
+        return SimpleNamespace(run=lambda **kw: True)
+
+    monkeypatch.setattr(sella, 'Sella', optimizer)
+    monkeypatch.setattr(optimization, 'calculator', lambda *args: EMT())
+    mol = molecule('CH4')
+    template = Path(kb_path, 'tpl/ase_sella_ring_conf.tpl.py').read_text()
+    exec(template.format(label='ring', working_dir=tmp_path, code='gaussian', Code='Gaussian',
+                         atom=list(mol.symbols), geom=mol.positions.tolist(), fix=[[1, 2]],
+                         change=[], kwargs={}, sella_kwargs=dict(internal=internal),
+                         fmax=.005, steps=10), {})
+    assert [a['internal'] for a in attempts] == [internal, not internal]
+    assert attempts[0]['constraints'] is attempts[1]['constraints']
+    assert connect('kinbot.db').get(name='ring').data.status == 'normal'

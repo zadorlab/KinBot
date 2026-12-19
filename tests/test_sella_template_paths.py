@@ -59,6 +59,13 @@ def test_orca_jobs_keep_the_base_name_for_the_scratch_copy(tmp_path, monkeypatch
     assert (dest / 'angle_sella.log').read_text() == str(scratch.resolve())
     assert (dest / 'angle.xyz').is_file() and not scratch.exists()
 
+    # A scheduler may set SCRATCH_DIR to the submission root.
+    monkeypatch.setenv('SCRATCH_DIR', str(tmp_path))
+    Path('angle.py').write_text("raise SystemExit(7)")
+    (dest / 'angle.py').write_text("from pathlib import Path\nPath('hir/ran').touch()")
+    subprocess.run(['sh', '-ec', script], check=True)
+    assert Path('angle.py').is_file() and (dest / 'ran').is_file()
+
 
 @pytest.mark.parametrize('write_checkpoint', [False, True])
 def test_one_native_evaluation_per_geometry(tmp_path, monkeypatch, write_checkpoint):
@@ -100,15 +107,26 @@ def test_optimizer_rejects_nonfinite_energy_and_coincident_atoms():
         optimization.checked_energy(mol)
 
 
-@pytest.mark.parametrize('steps,ok', [(0, False), (1, False), (1, True)])
+@pytest.mark.parametrize('steps,ok', [(0, False), (1, False), (1, True), (2, True)])
 def test_endpoint_requires_actual_path_step_and_converged_product(tmp_path, monkeypatch, steps, ok):
     import sella
     from ase.calculators.emt import EMT
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(optimization, 'calculator', lambda *args: EMT())
-    monkeypatch.setattr(sella, 'IRC', lambda *a, **kw:
-                        SimpleNamespace(nsteps=steps, run=lambda **kw: False))
+
+    class PathSearch:
+        def __init__(self, mol, **kwargs):
+            self.mol = mol
+
+        def irun(self, **kwargs):
+            for self.nsteps in range(steps + 1):
+                self.mol.positions[1, 2] = .75 + .1 * self.nsteps
+                if self.nsteps == 2:
+                    raise RuntimeError('failed trial')
+                yield False
+
+    monkeypatch.setattr(sella, 'IRC', PathSearch)
     attempts = []
 
     def optimizer(*args, **kwargs):
@@ -122,14 +140,16 @@ def test_endpoint_requires_actual_path_step_and_converged_product(tmp_path, monk
         sella_kwargs={}, frequency_mode='auto', fmax=.01, steps=10, bimol=False, irc_maxpoints=1)
     exec(script, {})
     db = connect('kinbot.db')
-    assert db.count() == 1 + steps
+    assert db.count() == 1 + bool(steps)
     assert attempts == ([] if not steps else [False] if ok else [False, True])
     first = db.get(name='test_IRC_F').data
     if steps:
         assert first.irc_accepted_points == 1 and not first.irc_completed
+        assert 'energy' not in first
+        assert db.get(name='test_IRC_F_prod').positions[1, 2] == pytest.approx(.85)
         assert (db.get(name='test_IRC_F_prod').data.status == 'normal') == ok
     else:
-        assert first.status == 'error'
+        assert first.status == 'error' and first.irc_accepted_points == 0
 
 
 @pytest.mark.parametrize('internal', [True, False])

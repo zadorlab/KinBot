@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import shutil
 import logging
 import numpy as np
@@ -383,16 +384,13 @@ def profile_vibrations(mol, label, mode='auto'):
     The native Hessian is read from the checkpoint by QuantumChemistry later.
     """
     if mode != 'native_hessian':
-        folder = Path(label + '_vib')
-        created = not folder.exists()
-        try:
-            result = calc_vibrations(mol, label)
-            if (folder / 'vib.xyz').is_file():
-                shutil.copy2(folder / 'vib.xyz', label + '_vib.xyz')
+        job = Path(label)
+        with TemporaryDirectory(dir=job.parent, prefix='vib-') as tmp:
+            result = calc_vibrations(mol, str(Path(tmp) / job.name))
+            modes = Path(tmp) / (job.name + '_vib') / 'vib.xyz'
+            if result[0] is not None and modes.is_file():
+                shutil.copy2(modes, label + '_vib.xyz')
             return result
-        finally:
-            if created and folder.is_dir():
-                shutil.rmtree(folder)
     from kinbot.ase_modules.calculators.gaussian import Gaussian
     from kinbot import reader_gauss
     from kinbot.utils import iowait
@@ -406,5 +404,8 @@ def profile_vibrations(mol, label, mode='auto'):
     mol.calc = Gaussian(label=label, command=mol.calc.command, **kwargs)
     mol.get_potential_energy()
     iowait(label + '.log', 'gauss')
-    return (reader_gauss.read_freq(label + '.log', mol.get_chemical_symbols()),
-            reader_gauss.read_zpe(label + '.log'), None)
+    freqs = reader_gauss.read_freq(label + '.log', mol.get_chemical_symbols())
+    zpe = reader_gauss.read_zpe(label + '.log')
+    if not np.isfinite(zpe) or not np.isfinite(freqs).all():
+        raise ValueError(f'{label}: non-finite Gaussian frequencies or zero-point energy')
+    return freqs, zpe, None

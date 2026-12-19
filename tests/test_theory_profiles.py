@@ -319,6 +319,17 @@ def test_gaussian_ts_search_and_end_keep_profile_method_command_and_keywords(wor
         assert '/incorrect/global/command' not in text
 
 
+def test_sella_irc_drops_checkpoint_read_but_preserves_guess(workspace):
+    par = parameters(use_sella=1, calc_kwargs={'guess': 'Read,Mix,Always'})
+    qc = QuantumChemistry(par)
+    rxn = reaction(qc, par)
+    qc.get_qc_geom = Mock(return_value=(0, rxn.species.geom))
+    IRC(rxn, par).do_irc_calculations()
+    text = script(rxn.instance_name + '_IRC_F')
+    for name in ('kwargs', 'prod_kwargs'):
+        assert literal(text, name)['guess'] == 'Mix,Always'
+
+
 def test_ordinary_irc_uses_l1_model_for_path_and_endpoint(workspace):
     par = profile_parameters()
     qc = QuantumChemistry(par)
@@ -1069,6 +1080,9 @@ def test_native_frequency_after_sella_keeps_geometry_and_executable(workspace, m
     assert mol.calc.command.startswith('/profile/g16 ')
     assert mol.calc.parameters['chk'] == 'methanol'
     assert not {'force', 'opt', 'guess', 'geom'} & set(mol.calc.parameters)
+    monkeypatch.setattr(reader_gauss, 'read_zpe', lambda *a: np.nan)
+    with pytest.raises(ValueError, match='non-finite'):
+        profile_vibrations(mol, 'conf/methanol', 'native_hessian')
 
 
 def test_saved_hir_without_a_route_is_not_assigned_a_level(workspace):

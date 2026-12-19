@@ -166,7 +166,7 @@ class IRC:
         for i, direction in enumerate(directions):
             irc_name = '{}_IRC_{}'.format(instance_name, direction[0])
             status[i] = self.qc.check_qc(irc_name)
-            if status[i] == 'error' and self.qc.qc == 'gauss':
+            if status[i] == 'error':
                 row = next(self.qc.db.select(name=irc_name, sort='-id', limit=1), None)
                 if row and row.data.get('irc_accepted_points') == 0:
                     logger.warning('%s: %s', irc_name, row.data.get('reason', 'No accepted IRC point'))
@@ -242,7 +242,10 @@ class IRC:
             if self.qc.use_sella:
                 kwargs.pop('irc', None)
                 kwargs.pop('geom', None)
-                kwargs.pop('guess', None)
+                if self.qc.qc == 'gauss':
+                    from kinbot.gaussian_input import fresh_guess
+                    fresh_guess(kwargs)
+                    fresh_guess(prod_kwargs)
                 prod_kwargs.pop('opt', None)
                 prod_kwargs.pop('freq', None)
                 template_file = f'{kb_path}/tpl/ase_sella_irc.tpl.py'

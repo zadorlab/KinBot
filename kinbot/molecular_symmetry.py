@@ -155,6 +155,7 @@ def proper_fit(left, right):
 
 
 def proper_fit_errors(left, right):
+    """Per-atom distances after translation and a proper Kabsch rotation."""
     return np.linalg.norm(proper_fit(left, right) - right, axis=1)
 
 

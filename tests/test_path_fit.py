@@ -39,15 +39,15 @@ def test_irc_rechecks_both_directions_before_staging(tmp_path, monkeypatch, stat
     assert path.do_irc_calculations() == -1
 
 
-@pytest.mark.parametrize('bad_start', [True, False])
-def test_failed_irc_only_ends_the_affected_search(tmp_path, monkeypatch, caplog, bad_start):
+@pytest.mark.parametrize('bad_start,code', [(True, 'gauss'), (False, 'gauss'), (False, 'orca')])
+def test_failed_irc_only_ends_the_affected_search(tmp_path, monkeypatch, caplog, bad_start, code):
     from ase.db import connect
     from kinbot.reaction_generator import ReactionGenerator
 
     monkeypatch.chdir(tmp_path)
     db = connect('kinbot.db')
     species = SimpleNamespace(natom=2, reac_ts_done=[1, 1])
-    qc = SimpleNamespace(qc='gauss', db=db, check_qc=lambda _: 0)
+    qc = SimpleNamespace(qc=code, db=db, check_qc=lambda _: 0)
     qc.for_level = lambda _: qc
     reaction = SimpleNamespace(instance_name='shift', species=species, qc=qc)
     if bad_start:
@@ -73,6 +73,16 @@ def test_ring_rotation_preserves_the_opposite_bond():
     i, j = np.where(np.triu(ring.bond, 1))
     np.testing.assert_allclose(np.linalg.norm(fitted[i] - fitted[j], axis=1),
                                np.linalg.norm(ring.geom[i] - ring.geom[j], axis=1), atol=.01)
+
+
+def test_torsion_preserves_closing_bond_in_four_membered_ring():
+    from kinbot.stationary_pt import StationaryPoint
+
+    ring = StationaryPoint('ring', 0, 1, smiles='C1CCC1')
+    ring.characterize()
+    _, fitted = modify_coordinates(ring, 'twist', ring.geom, [[0, 1, 2, 3, 35.]], ring.bond)
+    assert np.linalg.norm(fitted[0] - fitted[3]) == pytest.approx(
+        np.linalg.norm(ring.geom[0] - ring.geom[3]), abs=.01)
 
 
 def test_only_explicit_distances_can_stretch_a_bond():

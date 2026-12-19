@@ -6,9 +6,9 @@ KinBot fits signed torsions and ring puckers. A missed constraint warns and
 the search continues. Gaussian IRC jobs optimize products only from accepted
 path points, including those saved before an SCF retry.
 
-Gaussian checks SCF convergence across all calculation steps. Set
-`scf_recovery`, `atomic_scf_symmetry` or `diatomic_scf_symmetry` to `false`
-to disable the corresponding recovery or symmetry handling. A retry saves
+Gaussian checks SCF convergence across all calculation steps. In
+`calc_kwargs`, set `scf_recovery`, `atomic_scf_symmetry` or
+`diatomic_scf_symmetry` to `false` to disable that option. A retry saves
 the failed inputs and retains the theory and convergence threshold.
 
 Gaussian `calc_kwargs` replace scalar settings and merge compound keywords.

@@ -18,9 +18,9 @@ label = file_label({Code}, '{label}', '{working_dir}')
 direction = {{'F': 'forward', 'R': 'reverse'}}[label[-1]]
 
 
-def save(name, **data):
-    db.write(mol, name='{label}' + name[len(label):], data=data)
-    with open(name + '_sella.log', 'a') as handle:
+def save(suffix, **data):
+    db.write(mol, name='{label}' + suffix, data=data)
+    with open(label + suffix + '_sella.log', 'a') as handle:
         handle.write('done\n')
 
 
@@ -28,18 +28,31 @@ try:
     with attach(mol, {Code}, kwargs):
         irc = IRC(mol, trajectory=label + '.traj', dx=.1, eta=1e-4, gamma=0,
                   logfile=label + '_sella.log', keep_going=True)
-        completed = irc.run(fmax=.01, steps={irc_maxpoints}, direction=direction)
-        if irc.nsteps < 1 or not valid_geometry(mol.positions, len(mol), .3):
+        data = dict(irc_completed=False, irc_accepted_points=0)
+        try:
+            # ASE yields the initial saddle too. Only completed steps are endpoints.
+            for completed in irc.irun(fmax=.01, steps={irc_maxpoints}, direction=direction):
+                if not irc.nsteps:
+                    continue
+                if not valid_geometry(mol.positions, len(mol), .3):
+                    raise ValueError('Invalid IRC geometry')
+                last = mol.get_positions()
+                data.update(irc_completed=bool(completed), irc_accepted_points=irc.nsteps)
+        except (RuntimeError, ValueError) as error:
+            if not data['irc_accepted_points']:
+                raise
+            data.update(irc_completed=False, reason=str(error))
+        if not data['irc_accepted_points']:
             raise ValueError('IRC produced no usable step')
+        mol.positions = last
         if Path(label + '.traj').is_file():
             write(label + '.xyz', read(label + '.traj', index=':'))
-        data = dict(irc_completed=bool(completed), irc_accepted_points=irc.nsteps)
-        if completed:
+        if data['irc_completed']:
             data['energy'] = checked_energy(mol)
 except Exception as error:
-    save(label, status='error', reason=str(error))
+    save('', status='error', reason=str(error), irc_completed=False, irc_accepted_points=0)
 else:
-    save(label, status='normal', **data)
+    save('', status='normal', **data)
     name = label + '_prod'
     try:
         with attach(mol, {Code}, prod_kwargs):
@@ -54,6 +67,6 @@ else:
             if Path(name + '.traj').is_file():
                 write(name + '.xyz', read(name + '.traj', index=':'))
     except Exception as error:
-        save(name, status='error', reason=str(error))
+        save('_prod', status='error', reason=str(error))
     else:
-        save(name, status='normal', **data)
+        save('_prod', status='normal', **data)

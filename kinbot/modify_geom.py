@@ -198,8 +198,10 @@ def write_zmat(zmat_atom, zmat_ref, zmat, geom, atom):
 
 def get_coords(species, bond, geom, changes, original):
     """Distance targets, weighted local geometry and one-sided repulsion."""
-    targets = {tuple(sorted((c[0], c[-2]))): c for c in changes}
     connected = np.asarray(bond) > 0
+    # A torsion across a four-membered ring still has a closing bond.
+    targets = {tuple(sorted((c[0], c[-2]))): c for c in changes
+               if len(c) < 5 or not connected[c[0], c[-2]]}
     coords = []
     for i, j in zip(*np.triu_indices(species.natom, 1)):
         change = targets.get((i, j))

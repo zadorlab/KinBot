@@ -44,8 +44,41 @@ class TestVibrationWorkingDirectory(unittest.TestCase):
             freq, zpe, hess = frequencies.calc_vibrations(self.molecule, 'success')
         self.assertEqual(Path.cwd(), self.directory)
         self.assertEqual(freq, [100., 200., 300.])
-        self.assertEqual(zpe, 0.5 * frequencies.EVtoHARTREE)
+        # Half the sum of the projected frequencies, not ASE's own value.
+        self.assertAlmostEqual(zpe, 300. / 219474.6313632, places=12)
         np.testing.assert_allclose(hess, np.eye(9) / 97.17370087)
+
+    def test_zero_point_energy_ignores_residual_rotations(self):
+        # OH with UMA: the stretch is 3711 cm-1; the unprojected Hessian
+        # also had two rotations at +20 cm-1, which ASE added to its ZPE.
+        vibrations = Mock(H=np.eye(6))
+        vibrations.get_zero_point_energy.return_value = 1875.5 * frequencies.units.invcm
+        point = Mock(geom=np.zeros((2, 3)))
+        with patch.object(frequencies, 'Vibrations', return_value=vibrations), \
+                patch.object(frequencies.StationaryPoint, 'from_ase_atoms', return_value=point), \
+                patch.object(frequencies, 'get_frequencies', return_value=([3711.], [])):
+            _, zpe, _ = frequencies.calc_vibrations(self.molecule, 'oh')
+        self.assertAlmostEqual(zpe * 219474.6313632, 1855.5, places=6)
+
+    def test_zero_point_energy_skips_the_imaginary_mode(self):
+        vibrations = Mock(H=np.eye(9))
+        point = Mock(geom=np.zeros((3, 3)))
+        with patch.object(frequencies, 'Vibrations', return_value=vibrations), \
+                patch.object(frequencies.StationaryPoint, 'from_ase_atoms', return_value=point), \
+                patch.object(frequencies, 'get_frequencies', return_value=([-800., 1000., 3000.], [])):
+            _, zpe, _ = frequencies.calc_vibrations(self.molecule, 'saddle')
+        self.assertAlmostEqual(zpe * 219474.6313632, 2000., places=6)
+
+    def test_non_finite_frequencies_give_no_zero_point_energy(self):
+        # A failed force evaluation must not become a zero-point energy of zero.
+        vibrations = Mock(H=np.full((6, 6), np.nan))
+        point = Mock(geom=np.zeros((2, 3)))
+        with patch.object(frequencies, 'Vibrations', return_value=vibrations), \
+                patch.object(frequencies.StationaryPoint, 'from_ase_atoms', return_value=point), \
+                patch.object(frequencies, 'get_frequencies', return_value=([np.nan], [])):
+            with self.assertRaises(ValueError):
+                frequencies.calc_vibrations(self.molecule, 'h2')
+        self.assertEqual(Path.cwd(), self.directory)
 
     def test_gaussian_guess_read_leaves_with_the_checkpoint(self):
         # The Sella templates set guess=Read after the first energy; the

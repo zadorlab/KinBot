@@ -3,7 +3,7 @@ import shutil
 import logging
 import numpy as np
 from ase.data import atomic_numbers, covalent_radii
-from ase import Atoms
+from ase import Atoms, units
 from ase.vibrations import Vibrations
 
 from kinbot import constants
@@ -363,7 +363,6 @@ def calc_vibrations(mol, label):
         # Use kinbot frequencies to avoid mixing low vib frequencies with
         # the values associated with external rotations.
         _ = vib.get_frequencies()
-        zpe = vib.get_zero_point_energy() * EVtoHARTREE
         hessian = vib.H / 97.17370087
         st_pt = StationaryPoint.from_ase_atoms(mol)
         st_pt.characterize()
@@ -373,6 +372,13 @@ def calc_vibrations(mol, label):
         os.chdir(init_dir)
     # Invalid constraints are model errors, not a failed force calculation.
     freqs, _ = get_frequencies(st_pt, hessian, st_pt.geom)
+    # The zero-point energy comes from the same projected frequencies.
+    # ASE's own value also counts the residual translations and
+    # rotations of the finite-difference Hessian whenever they are real.
+    if not np.all(np.isfinite(freqs)):
+        # NaN compares false with zero and would be dropped from the sum.
+        raise ValueError(f'{label}: non-finite projected frequencies; no zero-point energy.')
+    zpe = 0.5 * sum(f for f in freqs if f > 0.) * units.invcm * EVtoHARTREE
     return freqs, zpe, hessian
 
 

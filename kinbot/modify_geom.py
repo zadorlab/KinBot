@@ -87,10 +87,9 @@ def modify_coordinates(species, name, geom, changes, bond, write_files=0, err=Fa
             frames.append(frame)
 
     record(x)
-    torsions = []
+    torsions = [change for change in changes if len(change) == 5]
     for *atoms, target in changes:
         if len(atoms) == 4:
-            torsions.append([*atoms, target])
             symbols, refs, zmat, order = zmatrix.make_zmat_from_cart(species, atoms, x, 2)
             delta = target - zmat[3][2]
             zmat[3][2] = target
@@ -100,7 +99,8 @@ def modify_coordinates(species, name, geom, changes, bond, write_files=0, err=Fa
             trial = zmatrix.make_cart_from_zmat(zmat, symbols, refs, species.natom,
                                                 species.atom, order, err=err)
             if not valid_geometry(trial, species.natom):
-                return 0, geom
+                x = geom
+                break
             x = proper_fit(trial, x)
             record(x)
         elif len(atoms) == 3:
@@ -117,13 +117,23 @@ def modify_coordinates(species, name, geom, changes, bond, write_files=0, err=Fa
                     x[at] = perform_rotation(x[at], x[j], axis, angle)
                 record(x, 1.)
         if not valid_geometry(x, species.natom):
-            return 0, geom
-    try:
-        x = _fit(x, get_coords(species, bond, x, changes, geom), record, torsions)
-    except (ZeroDivisionError, np.linalg.LinAlgError):
-        return 0, geom
-    if not valid_geometry(x, species.natom):
-        return 0, geom
+            x = geom
+            break
+
+    # A preliminary rotation can fold a ring onto itself. Rebuild the
+    # distance targets from the unrotated geometry if validation fails.
+    fitted, success = geom, 0
+    for start in ([x] if np.array_equal(x, geom) else [x, geom]):
+        try:
+            targets = get_coords(species, bond, start, changes, geom)
+            trial = _fit(start, targets, record, torsions)
+        except (ZeroDivisionError, np.linalg.LinAlgError):
+            continue
+        if valid_geometry(trial, species.natom):
+            fitted = trial
+            success = control_changes(species, name, geom, fitted, changes, bond)
+            if success:
+                break
 
     if write_files:
         count = 0
@@ -131,7 +141,7 @@ def modify_coordinates(species, name, geom, changes, bond, write_files=0, err=Fa
             count += 1
         write(f'{name}_{count}.xyz', frames)
         write(f'{name}_{count}.traj', frames)
-    return control_changes(species, name, geom, x, changes, bond), x
+    return success, fitted
 
 
 def valid_geometry(geom, natom, minimum=1.e-12):
@@ -199,27 +209,45 @@ def write_zmat(zmat_atom, zmat_ref, zmat, geom, atom):
 def get_coords(species, bond, geom, changes, original):
     """Distance targets, weighted local geometry and one-sided repulsion."""
     connected = np.asarray(bond) > 0
-    # A torsion across a four-membered ring still has a closing bond.
-    targets = {tuple(sorted((c[0], c[-2]))): c for c in changes
-               if len(c) < 5 or not connected[c[0], c[-2]]}
+    # Keep original bonds through preliminary rotations. Requested lengths
+    # take precedence, regardless of the order of the constraints.
+    lengths = {(i, j): np.linalg.norm(original[i] - original[j])
+               for i, j in zip(*np.where(np.triu(connected, 1)))}
+    lengths.update({tuple(sorted(c[:2])): c[2] for c in changes if len(c) == 3})
+    targets = {pair: d*d for pair, d in lengths.items()}
+    for change in changes:
+        if len(change) != 4:
+            continue
+        i, k, j, degrees = change
+        ik, jk, ij = (tuple(sorted(pair)) for pair in ((i, k), (j, k), (i, j)))
+        a, b, c = lengths.get(ik), lengths.get(jk), lengths.get(ij)
+        cosine = np.cos(np.radians(degrees))
+        if c is None:
+            if a is None:
+                a = np.linalg.norm(geom[i] - geom[k])
+            if b is None:
+                b = np.linalg.norm(geom[j] - geom[k])
+            targets[ij] = a*a + b*b - 2*a*b*cosine
+        elif (a is None) != (b is None):
+            # A ring fixes the opposite side. Solve for the free leg if unique.
+            leg, fixed = (ik, b) if a is None else (jk, a)
+            if c > fixed:
+                distance = fixed*cosine + np.sqrt(c*c - fixed*fixed*(1 - cosine*cosine))
+                targets[leg] = distance**2
+
+    torsions = {tuple(sorted((c[0], c[3]))) for c in changes if len(c) == 5}
+    radii = [covalent_radii[atomic_numbers[a]] for a in species.atom]
     coords = []
     for i, j in zip(*np.triu_indices(species.natom, 1)):
-        change = targets.get((i, j))
-        if change:
-            if len(change) == 3:
-                coords.append([i, j, change[-1]**2, 10.])
-            elif len(change) == 4:
-                a, b = np.linalg.norm(geom[[i, j]] - geom[change[1]], axis=1)
-                d2 = a*a + b*b - 2*a*b*np.cos(np.radians(change[-1]))
-                coords.append([i, j, d2, 10.])
-            continue  # Signed torsions have their own residual.
-        # The initial rotation can stretch the opposite side of a ring.
-        if connected[i, j]:
-            d2 = np.sum((original[i] - original[j])**2)
-            coords.append([i, j, d2, 10.])
+        if (i, j) in targets:
+            coords.append([i, j, targets[i, j], 10.])
             continue
         d2 = np.sum((geom[i] - geom[j])**2)
         if d2 >= 16.:
+            continue
+        # Even two atoms with a common neighbor can collide during a ring fold.
+        coords.append([i, j, (radii[i] + radii[j])**2, 10., 1])
+        if (i, j) in torsions:
             continue
         if (connected[i] & connected[j]).any():
             coords.append([i, j, d2, .5 / d2])

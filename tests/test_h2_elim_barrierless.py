@@ -27,6 +27,23 @@ def benzenium(charge=1):
     return point
 
 
+def test_benzenium_addition_fits_angle_with_requested_bond_length():
+    from ase import Atoms
+    from scipy.spatial.distance import pdist
+    from kinbot.modify_geom import modify_coordinates
+    from kinbot.reactions.reac_R_Addition_MultipleBond import RAdditionMultipleBond
+
+    point = benzenium()
+    rxn = RAdditionMultipleBond(point, None, {}, [5, 0, 1], 'R_Addition_MultipleBond_6_1_2')
+    _, _, changes, _ = rxn.get_constraints(0, point.geom)
+    targets = [[*(i - 1 for i in indices), value] for *indices, value in changes]
+    ok, geom = modify_coordinates(point, rxn.instance_name, point.geom, targets, point.bond)
+    atoms = Atoms(list(point.atom), geom)
+    assert ok and min(pdist(geom[:6])) > 1.
+    assert atoms.get_angle(5, 0, 1) == pytest.approx(90., abs=.05)
+    assert atoms.get_distance(0, 1) == pytest.approx(targets[1][-1], abs=.001)
+
+
 def find(point, tmp_path, **settings):
     filename = tmp_path / 'input.json'
     options = dict(barrier_threshold=100.,

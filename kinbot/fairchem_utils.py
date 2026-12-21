@@ -30,11 +30,13 @@ def checkpoint(model):
 
 def load_predictor(model, device, *, compile_model=False):
     """Load a local checkpoint or a named pretrained model."""
-    from fairchem.core.units.mlip_unit.api.inference import inference_settings_default
+    from fairchem.core.units.mlip_unit.api import inference
 
     # FairChem 2.22 enabled compilation by default. Short KinBot jobs often
     # finish before faster force evaluations repay that startup cost.
-    settings = inference_settings_default()
+    settings = (inference.inference_settings_default()
+                if hasattr(inference, 'inference_settings_default')
+                else inference.inference_settings_single_point())
     settings.compile = compile_model
     if compile_model:
         # FairChem 2.14 can fail in compiled UMA force evaluations without
@@ -42,12 +44,21 @@ def load_predictor(model, device, *, compile_model=False):
         # charge and spin fixed, as required by this preparation.
         settings.merge_mole = True
     path = checkpoint(model)
+    options = dict(device=device, inference_settings=settings)
     if path is not None:
         from fairchem.core.units.mlip_unit import load_predict_unit
-        return load_predict_unit(path, device=device, inference_settings=settings)
+        if Path(model).expanduser().is_file():
+            return load_predict_unit(path, **options)
+        # A named UMA checkpoint needs both tables from the same snapshot.
+        # Let FairChem resolve the complete model if the local cache is partial.
+        refs = Path(path).parents[1] / 'references'
+        atoms, elements = refs / 'iso_atom_elem_refs.yaml', refs / 'form_elem_refs.yaml'
+        if atoms.is_file() and elements.is_file():
+            from omegaconf import OmegaConf
+            return load_predict_unit(path, atom_refs=OmegaConf.load(atoms),
+                                     form_elem_refs=OmegaConf.load(elements)['refs'], **options)
     from fairchem.core import pretrained_mlip
-    return pretrained_mlip.get_predict_unit(model, device=device,
-                                          inference_settings=settings)
+    return pretrained_mlip.get_predict_unit(model, **options)
 
 
 def uma_model(model, calculator=None):

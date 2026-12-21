@@ -99,24 +99,33 @@ class GaussianIRC(GaussianDynamics):
     }
 
 
-def _recovery(log, params, atoms):
-    """Use native terminal evidence. Never replace custom occupation models."""
+def _scf_failure(log):
+    """Classify the terminal Gaussian link, including nonzero exits before ASE reads it."""
     with log.open('rb') as stream:
         stream.seek(max(0, log.stat().st_size - 65536))
         tail = stream.read().decode(errors='replace').lower()
+    link, abort, reason = tail.rpartition('error termination')
+    if 'l508.exe' in reason and ('no lower point found' in link or 'convergence failure' in link):
+        return 'qc'
+    if ('convergence criterion not met' in tail and
+            (('scfchk:' in link and 'required' in link and 'l701.exe' in reason)
+             or (not abort and 'normal termination' in tail))):
+        return 'density'
+    if 'l502.exe' in reason and 'convergence failure' in link:
+        return 'scf'
+
+
+def _recovery(failure, params, atoms):
+    """Never replace custom occupation models or retry an exhausted SCF route."""
     values = {k.lower(): v for k, v in params.items()}
-    automatic = not any(values.get(key) for key in ('extra', 'addsec', 'ioplist', 'spinlist'))
+    if not values.get('scf_recovery', True) or any(
+            values.get(key) for key in ('extra', 'addsec', 'ioplist', 'spinlist')):
+        return
     plain = all(opt.lower() == 'read' for opt in route_options(values.get('guess')))
-    symmetric = (automatic and plain and len(atoms) == 2 and int(values.get('mult', 1)) > 1
+    symmetric = (plain and len(atoms) == 2 and int(values.get('mult', 1)) > 1
                  and values.get('diatomic_scf_symmetry', True)
                  and not {'opt', 'irc', 'geom', 'freq'} & values.keys())
-    link, abort, reason = tail.rpartition('error termination')
-    qc = (abort and 'l508.exe' in reason
-          and ('no lower point found' in link or 'convergence failure' in link))
-    density = ('convergence criterion not met' in tail and
-               (('scfchk:' in link and 'required' in link and 'l701.exe' in reason)
-                or (not abort and 'normal termination' in tail)))
-    if not automatic or not (qc or (density and symmetric)):
+    if failure != 'qc' and not (failure == 'density' and symmetric):
         return
     retry = scf_route(params, symmetry=symmetric, retry=True)
     if symmetric:
@@ -125,6 +134,12 @@ def _recovery(log, params, atoms):
     old = {opt.lower() for opt in route_options(values.get('scf'))}
     if old != {opt.lower() for opt in route_options(retry['scf'])} or symmetric:
         return retry, symmetric
+
+
+def checkpoint_path(log, params):
+    """Resolve Link 0 filenames relative to the Gaussian working directory."""
+    path = log.parent / (params.get('chk') or log.stem + '.chk')
+    return path if path.suffix else path.with_suffix('.chk')
 
 
 def log_stamp(path):
@@ -141,6 +156,7 @@ class Gaussian(FileIOCalculator):
     command = 'GAUSSIAN < PREFIX.com > PREFIX.log'
     discard_results_on_any_change = True
     optimizer_forces = False
+    irc_checkpoint = None
 
     def __init__(self, *args, label='Gaussian', command=None, **kwargs):
         FileIOCalculator.__init__(self, *args, label=label, **kwargs)
@@ -180,29 +196,30 @@ class Gaussian(FileIOCalculator):
         try:
             return super().calculate(*args, **kwargs)
         except RuntimeError as error:
-            if not self.parameters.get('scf_recovery', True) or log_stamp(log) in (before, None):
+            if log_stamp(log) in (before, None):
+                raise
+            failure = _scf_failure(log)
+            if not failure:
                 raise
             original = self.parameters
-            attempt = _recovery(log, original, self.atoms)
+            attempt = _recovery(failure, original, self.atoms)
             if not attempt:
-                raise
+                raise SCFFailure(f'Gaussian SCF failed: {error}') from error
             retry, symmetric = attempt
             source = log.with_suffix('.com')
-            signature = sha256(source.read_bytes()).hexdigest()
+            signature = sha256(os.fsencode(log.name) + b'\0' + source.read_bytes()).hexdigest()
             archive = log.parent / 'restart_gaussian_scf' / signature
             try:
                 archive.mkdir(parents=True)
             except FileExistsError:
                 raise SCFFailure(f'Gaussian SCF retry already attempted: {archive}') from error
-            checkpoint = Path(original.get('chk') or log.name[:-4] + '.chk')
-            if not checkpoint.is_absolute():
-                checkpoint = log.parent / checkpoint
-            if not checkpoint.suffix:
-                checkpoint = checkpoint.with_suffix('.chk')
+            checkpoint = checkpoint_path(log, original)
             for path in {source, log, checkpoint}:
                 if path.is_file() and path.parent == log.parent:
                     copy2(path, archive)
             self.scf_failed_log = archive / log.name
+            if self.irc_checkpoint is not None:
+                copy2(self.irc_checkpoint, checkpoint)
             self.parameters = type(original)(retry)
             try:
                 super().calculate(*args, **kwargs)
@@ -212,10 +229,12 @@ class Gaussian(FileIOCalculator):
                     if (other.get_chemical_symbols() != self.atoms.get_chemical_symbols()
                             or abs(other.get_distance(0, 1) - self.atoms.get_distance(0, 1)) > 2e-5):
                         raise SCFFailure('Gaussian symmetry retry changed geometry')
-            except Exception:
+            except Exception as retry_error:
                 self.results, self.calc = {}, None
                 if log.is_file():
                     copy2(log, archive / 'failure.log')
+                    if not isinstance(retry_error, SCFFailure) and _scf_failure(log):
+                        raise SCFFailure(f'Gaussian SCF retry failed: {retry_error}') from retry_error
                 raise
             finally:
                 self.parameters = original

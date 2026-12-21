@@ -85,20 +85,20 @@ LINK508 = 'No lower point found\n Error termination via Lnk1e in g16/l508.exe\n'
 LINK701 = WARNING + 'SCFChk: convergence required\n Error termination in g16/l701.exe\n'
 
 
-def run(tmp_path, monkeypatch, outputs, atom='S', **options):
+def run(tmp_path, monkeypatch, outputs, atom='S', label='s', **options):
     monkeypatch.chdir(tmp_path)
-    calc = Gaussian(command='test', label='s', charge=0, mult=3, basis='cc-pVDZ',
+    calc = Gaussian(command='test', label=label, charge=0, mult=3, basis='cc-pVDZ',
                     method='B3LYP', Symm='None', scf='XQC,Conver=10,MaxCycle=512', **options)
     mol = Atoms(atom)
     mol.calc = calc
     calls = []
 
     def execute():
-        calls.append(Path('s.com').read_text())
+        calls.append(Path(label + '.com').read_text())
         text = outputs[len(calls) - 1]
         if text:
-            Path('s.log').write_text(HEADER + text)
-            Path('s.chk').write_bytes(b'checkpoint')
+            Path(label + '.log').write_text(HEADER + text)
+            Path(label + '.chk').write_bytes(b'checkpoint')
         if not text or 'Error termination' in text:
             raise RuntimeError('native failure')
 
@@ -130,6 +130,35 @@ def test_no_replay_for_stale_custom_or_unrelated_failures(tmp_path, monkeypatch,
     with pytest.raises(RuntimeError):
         mol.get_potential_energy()
     assert len(calls) == 1 and 'scf_' not in calls[0] and '_symmetry' not in calls[0]
+
+
+@pytest.mark.parametrize('failure,enabled,count', [
+    (LINK508, True, 2), (LINK508, False, 1),
+    ('Convergence failure -- run terminated.\nError termination in g16/l502.exe', True, 1)])
+def test_sella_never_changes_coordinates_for_scf_failure(tmp_path, monkeypatch, failure, enabled, count):
+    import sella
+    from kinbot.optimization import run_sella
+
+    mol, calls = run(tmp_path, monkeypatch, [failure, failure], scf_recovery=enabled)
+    attempts = []
+
+    def optimizer(mol, **options):
+        attempts.append(options['internal'])
+        return SimpleNamespace(run=lambda **kw: mol.get_potential_energy())
+
+    monkeypatch.setattr(sella, 'Sella', optimizer)
+    with pytest.raises(SCFFailure):
+        run_sella(mol, 's', {}, steps=10, fmax=.01, retry=True)
+    assert attempts == [False] and len(calls) == count
+
+
+def test_identical_inputs_under_distinct_labels_get_independent_retries(tmp_path, monkeypatch):
+    mol, calls = run(tmp_path, monkeypatch, [LINK508, ENERGY + END])
+    assert mol.get_potential_energy() < 0
+    mol, other = run(tmp_path, monkeypatch, [LINK508, ENERGY + END], label='other')
+    assert mol.get_potential_energy() < 0
+    assert calls == other
+    assert len(list(Path('restart_gaussian_scf').iterdir())) == 2
 
 
 def test_rejected_retry_is_bounded_across_restart(tmp_path, monkeypatch):

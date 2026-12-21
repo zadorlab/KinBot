@@ -115,6 +115,9 @@ def _run_irc_worker(tmp_path, monkeypatch, outputs, bimol=True):
             label = self.kwargs['label']
             calls.append((self.kwargs.copy(), atoms.positions.copy()))
             if label == 'irc':
+                if Path('irc.chk').exists():
+                    assert Path('irc.chk').read_bytes() == b'saddle'
+                    Path('irc.chk').write_bytes(b'trial')
                 output, failure = outputs.pop(0)
                 if output is None:
                     raise RuntimeError('Worker failed before replacing the old log')
@@ -135,7 +138,8 @@ def _run_irc_worker(tmp_path, monkeypatch, outputs, bimol=True):
     monkeypatch.setattr(utils, 'iowait', lambda *a: None)
     monkeypatch.setattr(reader_gauss, 'read_freq', lambda *a: [100.])
     monkeypatch.setattr(reader_gauss, 'read_zpe', lambda *a: .01)
-    monkeypatch.setattr(reader_gauss, 'read_geom', lambda filename, atoms, **kwargs: atoms.positions.copy())
+    monkeypatch.setattr(reader_gauss, 'read_geom',
+                        lambda filename, atoms, **kwargs: (atoms.positions.copy(), True))
     template = Path(kb_path, 'tpl', 'ase_gauss_irc.tpl.py').read_text()
     script = template.format(working_dir=tmp_path, label='irc', atom=['H', 'H'], bimol=bimol,
         geom=[[0., 0., 0.], [0., 0., 1.5]], qc_command='unused',
@@ -147,6 +151,7 @@ def _run_irc_worker(tmp_path, monkeypatch, outputs, bimol=True):
 
 
 def test_no_accepted_irc_points_retry_from_ts_and_do_not_optimize_endpoint(tmp_path, monkeypatch):
+    (tmp_path / 'irc.chk').write_bytes(b'saddle')
     calls, rows = _run_irc_worker(tmp_path, monkeypatch,
         [('Input orientation: corrector trial\nError termination\n', True)] * 2)
     assert len(calls) == 2
@@ -157,6 +162,7 @@ def test_no_accepted_irc_points_retry_from_ts_and_do_not_optimize_endpoint(tmp_p
     assert rows[-1][1]['data']['status'] == 'error'
     assert rows[-1][1]['data']['irc_accepted_points'] == 0
     assert Path('irc.irc_attempt1.log').exists()
+    assert Path('irc.irc_attempt1.chk').read_bytes() == b'trial'
     assert not Path('irc.xyz').exists()
 
 
@@ -258,16 +264,21 @@ def test_gaussian_well_retry_keeps_last_geometry(tmp_path, monkeypatch, reason, 
 
 
 
-def test_scf_retry_cannot_erase_accepted_irc_points(tmp_path, monkeypatch):
+@pytest.mark.parametrize('retry', ['', _irc_point(.05)])
+def test_scf_retry_cannot_erase_accepted_irc_points(tmp_path, monkeypatch, retry):
     from ase.db import connect
     from kinbot.gaussian_job import run
 
     monkeypatch.chdir(tmp_path)
     failure = 'No lower point found\n Error termination via Lnk1e in g16/l508.exe\n'
-    first = _irc_point(.1) + _irc_point(.2) + failure
-    outputs = iter([first, failure])
+    first = ''.join(_irc_point(i / 10) for i in range(1, 7)) + failure
+    outputs = iter([first, retry + failure])
+    checkpoint = Path('path.chk')
+    checkpoint.write_bytes(b'saddle')
 
     def fail(self):
+        assert checkpoint.read_bytes() == b'saddle'
+        checkpoint.write_bytes(b'trial')
         Path('path.log').write_text(next(outputs))
         raise RuntimeError('SCF failed')
 
@@ -275,16 +286,21 @@ def test_scf_retry_cannot_erase_accepted_irc_points(tmp_path, monkeypatch):
     db = connect('kinbot.db')
     mol = Atoms('H2', positions=[[0, 0, 0], [0, 0, 1.5]])
     params = dict(label='path', method='HF', basis='sto-3g', command='test',
-                  irc='CalcFC,Forward', scf='XQC', charge=0, mult=1)
+                  irc='RCFC,Forward', chk='path', geom='AllCheck', guess='Read',
+                  scf='XQC', charge=0, mult=1)
     assert run(db, mol, 'path', params, path=True)
     row = db.get(name='path')
-    assert row.data.irc_accepted_points == 2 and not row.data.irc_completed
+    assert row.data.irc_accepted_points == 6 and not row.data.irc_completed
     assert 'energy' not in row.data
-    assert row.positions[0, 2] == mol.positions[0, 2] == read('path.xyz').positions[0, 2] == .2
-    assert next(Path('restart_gaussian_scf').glob('*/path.log')).read_text() == first
+    assert row.positions[0, 2] == mol.positions[0, 2] == read('path.xyz').positions[0, 2] == .6
+    saved, = Path('restart_gaussian_scf').iterdir()
+    assert (saved / 'path.log').read_text() == first
+    assert (saved / 'path.chk').read_bytes() == b'trial'
+    assert (saved / 'failure.log').read_text() == retry + failure
 
 
-def test_ordinary_irc_keeps_existing_endpoint_recovery(tmp_path, monkeypatch):
+@pytest.mark.parametrize('normal', [False, True])
+def test_ordinary_irc_keeps_only_recovered_coordinates(tmp_path, monkeypatch, normal):
     from kinbot.gaussian_job import run
 
     monkeypatch.chdir(tmp_path)
@@ -293,15 +309,24 @@ def test_ordinary_irc_keeps_existing_endpoint_recovery(tmp_path, monkeypatch):
     mol = Atoms('OH2', positions=[[0., 0., 0.], [0., 0., .98], [0., .98, 0.]])
     job = 'water_IRC_F_prod'
 
-    def fail(self, atoms=None, **kwargs):
+    def product(self, atoms=None, **kwargs):
         def orientation(z):
             return (' Input orientation:\n ----\n Center\n Number\n ----\n'
                     f' 1 8 0 0 0 0\n 2 1 0 0 0 {z}\n 3 1 0 0 5 0\n ----\n')
-        Path(job + '.log').write_text(orientation(.96) + orientation(5.) + 'Error termination\n')
+        end = 'Normal termination of Gaussian 16\n' if normal else 'Error termination\n'
+        Path(job + '.log').write_text(orientation(.96) + orientation(5.) + end)
+        if normal:
+            self.results['energy'] = -5.
+            return -5.
         raise RuntimeError('Product optimization failed')
 
-    monkeypatch.setattr(Gaussian, 'get_potential_energy', fail)
+    monkeypatch.setattr(Gaussian, 'get_potential_energy', product)
+    monkeypatch.setattr(reader_gauss, 'read_freq', lambda *a: [1500., 3000., 3100.])
+    monkeypatch.setattr(reader_gauss, 'read_zpe', lambda *a: .02)
     assert not run(qc.db, mol, job, dict(label=job, charge=0, mult=1), endpoint=True)
     err, geom = qc.get_qc_geom(job, 3, allow_error=1)
     assert err == 0 and geom[1, 2] == .96 and geom[2, 1] == 5.
     assert qc.get_qc_energy(job)[0] == -1
+    assert qc.get_qc_freq(job, 3)[0] == qc.get_qc_zpe(job)[0] == -1
+    row = qc.db.get(name=job)
+    assert 'energy' not in row and not {'energy', 'frequencies', 'zpe'}.intersection(row.data)

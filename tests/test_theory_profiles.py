@@ -100,6 +100,17 @@ def assert_model(text, model, device):
     assert '/models/global.pt' not in text
 
 
+@pytest.mark.parametrize('sella', [0, 1])
+def test_unprofiled_intermediate_keeps_scf_controls_and_am1(workspace, sella):
+    controls = dict(scf_recovery=False, atomic_scf_symmetry=False, diatomic_scf_symmetry=False)
+    par = parameters(use_sella=sella, calc_kwargs=dict(controls, method='B3LYP'))
+    rxn = reaction(QuantumChemistry(par), par)
+    carry_out_reaction(rxn, 0, '')
+    options = literal(script(rxn.instance_name), 'kwargs')
+    assert options['method'] == 'am1'
+    assert controls.items() <= options.items()
+
+
 def test_ordinary_am1_prescreen_keeps_requested_g09(workspace):
     par = parameters(semi_emp_conformer_search=1, semi_emp_method='am1')
     assert resolve_profiles(par) == {}
@@ -353,12 +364,11 @@ def test_fairchem_irc_point_limit_changes_only_bimolecular_workers(workspace, bi
     IRC(rxn, par).do_irc_calculations()
     for direction in ('F', 'R'):
         tree = ast.parse(script(rxn.instance_name + '_IRC_' + direction))
-        calls = {node.func.value.id: node for node in ast.walk(tree)
-                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                 and isinstance(node.func.value, ast.Name) and node.func.attr == 'run'}
-        steps = lambda call: next(ast.literal_eval(k.value) for k in call.keywords if k.arg == 'steps')
-        assert steps(calls['irc']) == expected
-        assert steps(calls['opt']) == 250
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        irc, = [node for node in calls if getattr(node.func, 'id', None) == 'follow_irc']
+        opt, = [node for node in calls if getattr(node.func, 'attr', None) == 'run']
+        assert ast.literal_eval(irc.args[2]) == expected
+        assert next(ast.literal_eval(k.value) for k in opt.keywords if k.arg == 'steps') == 250
 
 
 def test_final_bimol_irc_and_endpoints_use_selected_l2_gaussian(workspace):

@@ -64,6 +64,36 @@ def test_failed_irc_only_ends_the_affected_search(tmp_path, monkeypatch, caplog,
     assert 'shift' in caplog.text and reason in caplog.text
 
 
+def test_failed_rotation_retries_from_input_with_both_requested_lengths(monkeypatch):
+    from kinbot import modify_geom
+
+    x = np.array([[-1., 0., 0.], [0., 0., 0.], [0., 1., 0.]])
+    bond = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]])
+    species = SimpleNamespace(natom=3, atom=list('CCC'))
+    starts = []
+    fit = modify_geom._fit
+
+    def folded(start, *args):
+        starts.append(start.copy())
+        return .2 * start if len(starts) == 1 else fit(start, *args)
+
+    monkeypatch.setattr(modify_geom, '_fit', folded)
+    changes = [[0, 1, 2, 110.], [1, 0, 1.3], [2, 1, 1.6]]
+    ok, fitted = modify_coordinates(species, 'bend', x, changes, bond)
+    assert ok and len(starts) == 2 and not np.array_equal(starts[0], starts[1])
+    np.testing.assert_array_equal(starts[1], x)
+    assert Atoms('C3', fitted).get_angle(0, 1, 2) == pytest.approx(110.)
+
+
+def test_h_shift_bends_the_free_leg_and_preserves_the_ring_bond():
+    mol = Atoms('HCC', [[0., 1.09, 0.], [0., 0., 0.], [1.45, 0., 0.]])
+    species = SimpleNamespace(natom=3, atom=list(mol.symbols))
+    bond = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]])
+    ok, mol.positions = modify_coordinates(species, 'shift', mol.positions, [[1, 0, 2, 70.]], bond)
+    assert ok and mol.get_angle(1, 0, 2) == pytest.approx(70.)
+    assert mol.get_distance(1, 2) == pytest.approx(1.45)
+
+
 def test_ring_rotation_preserves_the_opposite_bond():
     from kinbot.stationary_pt import StationaryPoint
 

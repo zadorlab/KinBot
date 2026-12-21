@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import logging
 from pathlib import Path
+from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -50,6 +51,38 @@ def checked_energy(mol):
     if not np.isfinite(energy):
         raise ValueError('Nonfinite optimizer energy')
     return energy
+
+
+def follow_irc(mol, label, steps):
+    """Keep the last accepted Sella point if a later trial fails."""
+    from ase.io import read, write
+    from sella import IRC
+    from kinbot.modify_geom import valid_geometry
+
+    direction = {'F': 'forward', 'R': 'reverse'}[label[-1]]
+    irc = IRC(mol, trajectory=label + '.traj', dx=.1, eta=1e-4, gamma=0,
+              logfile=label + '_sella.log', keep_going=False)
+    data = {}
+    try:
+        for completed in irc.irun(fmax=.01, steps=steps, direction=direction):
+            if not irc.nsteps:  # Initial saddle
+                continue
+            if not valid_geometry(mol.positions, len(mol), .3):
+                raise ValueError('Invalid IRC geometry')
+            last = mol.get_positions()
+            data.update(irc_completed=bool(completed), irc_accepted_points=irc.nsteps)
+        if data.get('irc_completed'):
+            data['energy'] = checked_energy(mol)
+    except (CalledProcessError, RuntimeError, ValueError) as error:
+        if not data:
+            raise
+        data.update(irc_completed=False, reason=str(error) or type(error).__name__)
+    if not data:
+        raise ValueError('IRC produced no usable step')
+    mol.positions = last
+    if Path(label + '.traj').is_file():
+        write(label + '.xyz', read(label + '.traj', index=':'))
+    return data
 
 
 def run_sella(mol, label, settings, *, fmax, steps, order=0, constraints=None, retry=False):

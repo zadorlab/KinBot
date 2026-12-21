@@ -49,7 +49,7 @@ def read_all_energies(outfile, from_line=0):
     return energy
 
 def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
-              keep_input=False):
+              keep_input=False, with_status=False):
     """
     Read the final geometry from a Gaussian file.
     max2frag: if set to true, the last geometry is taken where
@@ -57,12 +57,14 @@ def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
               This is to avoid "exploding" IRC_prod trajectories.
     keep_input: retain input coordinates if Gaussian stopped before printing
                 a complete geometry table.
+    with_status: also report whether the last orientation supplied the coordinates.
     """
 
     with open(outfile) as f:
         lines = f.readlines()
 
     start = from_line  # start reading here
+    final = not from_line
     while 1:
         geom = (np.array(mol.positions, copy=True) if keep_input
                 else np.zeros((len(mol), 3)))
@@ -81,14 +83,15 @@ def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
                         raise ValueError('Incomplete Gaussian orientation table.')
                 except ValueError:
                     if keep_input:
+                        final = False
                         continue
                     raise
                 geom[:] = coords
-                start += index  # mark end for next loop if there is
+                start += index + 1  # Exclude this orientation on the next pass.
                 found = True
                 break
 
-        if not max2frag or (keep_input and not found):
+        if not max2frag or not found:
             break
         else:
             from kinbot.stationary_pt import StationaryPoint
@@ -101,8 +104,9 @@ def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
             fragments, maps = temp.start_multi_molecular()
             if len(fragments) <= 2:
                 break
+            final = False
 
-    return geom
+    return (geom, found and final) if with_status else geom
 
 def read_all_geoms(outfile, mol, charge=None, mult=None, from_line=0):
     """

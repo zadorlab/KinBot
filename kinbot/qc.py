@@ -283,6 +283,11 @@ class QuantumChemistry:
                     'scf': 'xqc'
                 }
 
+            # Intermediate searches may select their own method (e.g. AM1).
+            # Calculator recovery controls apply even without a theory profile.
+            for key, value in self.par['calc_kwargs'].items():
+                if key.lower() in ('scf_recovery', 'atomic_scf_symmetry', 'diatomic_scf_symmetry'):
+                    kwargs[key.lower()] = value
             return kwargs
 
         elif self.qc == 'qchem':

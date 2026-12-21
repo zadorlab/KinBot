@@ -107,8 +107,10 @@ def test_optimizer_rejects_nonfinite_energy_and_coincident_atoms():
         optimization.checked_energy(mol)
 
 
-@pytest.mark.parametrize('steps,ok', [(0, False), (1, False), (1, True), (2, True)])
-def test_endpoint_requires_actual_path_step_and_converged_product(tmp_path, monkeypatch, steps, ok):
+@pytest.mark.parametrize('steps,ok,orca', [(0, False, False), (1, False, False), (1, True, False),
+                                           (2, True, False), (2, True, True)])
+def test_endpoint_requires_actual_path_step_and_converged_product(tmp_path, monkeypatch, steps, ok, orca):
+    from subprocess import CalledProcessError
     import sella
     from ase.calculators.emt import EMT
 
@@ -118,11 +120,14 @@ def test_endpoint_requires_actual_path_step_and_converged_product(tmp_path, monk
     class PathSearch:
         def __init__(self, mol, **kwargs):
             self.mol = mol
+            assert kwargs['keep_going'] is False
 
         def irun(self, **kwargs):
             for self.nsteps in range(steps + 1):
                 self.mol.positions[1, 2] = .75 + .1 * self.nsteps
                 if self.nsteps == 2:
+                    if orca:
+                        raise CalledProcessError(1, 'orca')
                     raise RuntimeError('failed trial')
                 yield False
 
@@ -135,7 +140,8 @@ def test_endpoint_requires_actual_path_step_and_converged_product(tmp_path, monk
 
     monkeypatch.setattr(sella, 'Sella', optimizer)
     script = Path(kb_path, 'tpl/ase_sella_irc.tpl.py').read_text().format(
-        code='gaussian', Code='Gaussian', label='test_IRC_F', working_dir=tmp_path,
+        code='orca' if orca else 'gaussian', Code='ORCA' if orca else 'Gaussian',
+        label='test_IRC_F', working_dir=tmp_path,
         atom=['H', 'H'], geom=[[0, 0, 0], [0, 0, .75]], kwargs={}, prod_kwargs={},
         sella_kwargs={}, frequency_mode='auto', fmax=.01, steps=10, bimol=False, irc_maxpoints=1)
     exec(script, {})

@@ -1,16 +1,16 @@
 import os
-import numpy as np
 import pickle
 import shutil
 
 from ase import Atoms
 from ase.io import read, write
 
-from sella import Sella, IRC
+from sella import Sella
 
 from fairchem.core import FAIRChemCalculator
 from kinbot.fairchem_utils import load_predictor
 from kinbot.frequencies import calc_vibrations
+from kinbot.optimization import follow_irc
 
 
 if os.path.isfile('{label}_sella.log'):
@@ -23,35 +23,12 @@ kwargs = {kwargs}
 mol.info.update({{"charge": kwargs['charge'], "spin": kwargs['mult']}})
 mol.calc = FAIRChemCalculator(load_predictor('{fc_model_path}', '{fc_device}', compile_model={fc_compile}), task_name='{fc_task_name}')
 
-# irc
-irc = IRC(mol, 
-         trajectory='{label}.traj', 
-         dx=0.1, 
-         eta=1e-4, 
-         gamma=0, 
-         keep_going=True,
-         logfile='{label}_sella.log')
-if '{label}'.endswith('F'):
-    direction = 'forward'
-elif '{label}'.endswith('R'):
-    direction = 'reverse'
-
-# run
 try:
-    converged_irc = irc.run(fmax=0.01, steps={irc_maxpoints}, direction=direction)
-except RuntimeError:
-    pass
-# write xyz
-try:
-    traj = read('{label}.traj', index=':')
-    write('{label}.xyz', traj, format='xyz')
-except:
-    pass
-# save results
-e = mol.get_potential_energy()
-del mol.calc.results['forces']
-
-data={{'energy': e, 'status': 'normal'}}
+    data = follow_irc(mol, '{label}', {irc_maxpoints})
+    data['status'] = 'normal'
+except Exception as error:
+    data = dict(status='error', reason=str(error) or type(error).__name__,
+                irc_completed=False, irc_accepted_points=0)
 if {bimol}:
     data.update(backend='fc', method='{fc_model_path}', basis=None)
 mol_pkl = {{'sym': mol.symbols,
@@ -63,6 +40,8 @@ with open('{label}.pkl', 'wb') as f:
     pickle.dump(mol_pkl, f)
 with open('{label}_sella.log', 'a') as f:
     f.write('done\n')
+if data['status'] == 'error':
+    raise SystemExit
 
 # product optimization
 #prod_kwargs = {prod_kwargs}

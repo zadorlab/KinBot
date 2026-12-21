@@ -3,19 +3,16 @@ from pathlib import Path
 from ase import Atoms
 from ase.db import connect
 from ase.io import read, write
-from sella import IRC
 
 from kinbot.ase_modules.calculators.{code} import {Code}
 from kinbot.frequencies import profile_vibrations
-from kinbot.modify_geom import valid_geometry
-from kinbot.optimization import attach, checked_energy, file_label, run_sella
+from kinbot.optimization import attach, checked_energy, file_label, follow_irc, run_sella
 
 db = connect('{working_dir}/kinbot.db')
 mol = Atoms(symbols={atom}, positions={geom})
 kwargs = {kwargs}
 prod_kwargs = {prod_kwargs}
 label = file_label({Code}, '{label}', '{working_dir}')
-direction = {{'F': 'forward', 'R': 'reverse'}}[label[-1]]
 
 
 def save(suffix, **data):
@@ -26,31 +23,10 @@ def save(suffix, **data):
 
 try:
     with attach(mol, {Code}, kwargs):
-        irc = IRC(mol, trajectory=label + '.traj', dx=.1, eta=1e-4, gamma=0,
-                  logfile=label + '_sella.log', keep_going=True)
-        data = dict(irc_completed=False, irc_accepted_points=0)
-        try:
-            # ASE yields the initial saddle too. Only completed steps are endpoints.
-            for completed in irc.irun(fmax=.01, steps={irc_maxpoints}, direction=direction):
-                if not irc.nsteps:
-                    continue
-                if not valid_geometry(mol.positions, len(mol), .3):
-                    raise ValueError('Invalid IRC geometry')
-                last = mol.get_positions()
-                data.update(irc_completed=bool(completed), irc_accepted_points=irc.nsteps)
-        except (RuntimeError, ValueError) as error:
-            if not data['irc_accepted_points']:
-                raise
-            data.update(irc_completed=False, reason=str(error))
-        if not data['irc_accepted_points']:
-            raise ValueError('IRC produced no usable step')
-        mol.positions = last
-        if Path(label + '.traj').is_file():
-            write(label + '.xyz', read(label + '.traj', index=':'))
-        if data['irc_completed']:
-            data['energy'] = checked_energy(mol)
+        data = follow_irc(mol, label, {irc_maxpoints})
 except Exception as error:
-    save('', status='error', reason=str(error), irc_completed=False, irc_accepted_points=0)
+    save('', status='error', reason=str(error) or type(error).__name__,
+         irc_completed=False, irc_accepted_points=0)
 else:
     save('', status='normal', **data)
     name = label + '_prod'

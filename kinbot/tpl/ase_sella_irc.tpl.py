@@ -1,111 +1,48 @@
-import os
-import shutil
-import numpy as np
+from pathlib import Path
 
 from ase import Atoms
 from ase.db import connect
-
-from sella import Sella, IRC
+from ase.io import read, write
 
 from kinbot.ase_modules.calculators.{code} import {Code}
+from kinbot.frequencies import profile_vibrations
+from kinbot.optimization import attach, checked_energy, file_label, follow_irc, run_sella
 
 db = connect('{working_dir}/kinbot.db')
-mol = Atoms(symbols={atom}, 
-            positions={geom})
-
+mol = Atoms(symbols={atom}, positions={geom})
 kwargs = {kwargs}
-if '{Code}' == 'ORCA':
-    from kinbot.ase_modules.calculators.orca import OrcaProfile
-    kwargs['profile'] = OrcaProfile(command=kwargs['profile'])
+prod_kwargs = {prod_kwargs}
+label = file_label({Code}, '{label}', '{working_dir}')
 
-mol.calc = {Code}(**kwargs)
-if '{Code}' == 'Gaussian':
-    mol.get_potential_energy()
-    kwargs['guess'] = 'Read'
-    mol.calc = {Code}(**kwargs)
 
-if os.path.isfile('{label}_sella.log'):
-    os.remove('{label}_sella.log')
-irc = IRC(mol, 
-          trajectory='{label}.traj', 
-          dx=0.1, 
-          eta=1e-4, 
-          gamma=0, 
-          logfile='{label}_sella.log',
-          keep_going=True)
-if '{label}'.endswith('F'):
-    direction = 'forward'
-elif '{label}'.endswith('R'):
-    direction = 'reverse'
-else:
-    raise ValueError('Unexpected IRC name: {label}.')
+def save(suffix, **data):
+    db.write(mol, name='{label}' + suffix, data=data)
+    with open(label + suffix + '_sella.log', 'a') as handle:
+        handle.write('done\n')
+
+
 try:
-    converged_irc = irc.run(fmax=0.01, steps=100, direction=direction)
-    if converged_irc:
-        e = mol.get_potential_energy()
-        db.write(mol, name='{label}', data={{'energy': e, 'status': 'normal'}})
-        success = True
-    elif mol.positions is not None and mol.positions.any():
-        # although there is an error, continue from the final geometry
-        db.write(mol, name='{label}', data={{'status': 'normal'}})
-        success = True
-    else:
-        raise RuntimeError
-except (RuntimeError, ValueError):
-    if mol.positions is not None and mol.positions.any():
-        # although there is an error, continue from the final geometry
-        db.write(mol, name='{label}', data={{'status': 'normal'}})
-        success = True
-    else:
-        success = False
-        db.write(mol, name='{label}', data={{'status': 'error'}})
-
-with open('{label}_sella.log', 'a') as f:
-    f.write('done\n')
-
-if success:
-    prod_kwargs = {prod_kwargs}
-    if '{Code}' == 'ORCA':
-        prod_kwargs['profile'] = kwargs['profile']
-
-    mol.calc = {Code}(**prod_kwargs)
-    if '{Code}' == 'Gaussian':
-        mol.get_potential_energy()
-        kwargs['guess'] = 'Read'
-        mol.calc = {Code}(**prod_kwargs)
-    sella_kwargs = {sella_kwargs}
-    if sella_kwargs['internal'] == True and len(mol.symbols) < 5:
-        sella_kwargs['internal'] = False
-    opt = Sella(mol, 
-                order=0, 
-                trajectory='{label}_prod.traj', 
-                logfile='{label}_prod_sella.log',
-                **sella_kwargs)
+    with attach(mol, {Code}, kwargs):
+        data = follow_irc(mol, label, {irc_maxpoints})
+except Exception as error:
+    save('', status='error', reason=str(error) or type(error).__name__,
+         irc_completed=False, irc_accepted_points=0)
+else:
+    save('', status='normal', **data)
+    name = label + '_prod'
     try:
-        converged_opt = opt.run(fmax={fmax}, steps={steps})
-        if converged_opt:
-            e = mol.get_potential_energy()
-            db.write(mol, name='{label}_prod', 
-                     data={{'energy': e, 'status': 'normal'}})
-        else:
-            raise RuntimeError
-    except (RuntimeError, ValueError):
-        try:
-            sella_kwargs['internal'] = 1 - sella_kwargs['internal']
-            opt = Sella(mol,
-                order=0,
-                trajectory='{label}_prod.traj',
-                logfile='{label}_prod_sella.log',
-                **sella_kwargs)
-            converged_opt = opt.run(fmax={fmax}, steps={steps})
-            e = mol.get_potential_energy()
-            db.write(mol, name='{label}_prod',
-                     data={{'energy': e, 'status': 'normal'}})
-        except:
-            db.write(mol, name='{label}_prod', data={{'status': 'error'}})    
-    
-
-    with open('{label}_prod_sella.log', 'a') as f:
-        f.write('done\n')
-if os.path.isdir('{label}'):
-    shutil.rmtree('{label}')
+        with attach(mol, {Code}, prod_kwargs):
+            if not run_sella(mol, name, {sella_kwargs}, fmax={fmax}, steps={steps}, retry=True):
+                raise RuntimeError('Endpoint optimization reached step limit')
+            data = dict(energy=checked_energy(mol))
+            if {bimol}:
+                freq, zpe, hess = profile_vibrations(mol, name, '{frequency_mode}')
+                if freq is None:
+                    raise ValueError('Frequency calculation failed')
+                data.update(frequencies=freq, zpe=zpe, hess=hess)
+            if Path(name + '.traj').is_file():
+                write(name + '.xyz', read(name + '.traj', index=':'))
+    except Exception as error:
+        save('_prod', status='error', reason=str(error))
+    else:
+        save('_prod', status='normal', **data)

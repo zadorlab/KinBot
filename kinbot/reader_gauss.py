@@ -4,6 +4,7 @@ import logging
 import numpy as np
 import copy
 from kinbot import constants
+from kinbot.gaussian_input import keyword, route_options, fresh_guess
 
 """
 Functions to read Gaussian output files.
@@ -48,7 +49,7 @@ def read_all_energies(outfile, from_line=0):
     return energy
 
 def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
-              keep_input=False):
+              keep_input=False, with_status=False):
     """
     Read the final geometry from a Gaussian file.
     max2frag: if set to true, the last geometry is taken where
@@ -56,12 +57,14 @@ def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
               This is to avoid "exploding" IRC_prod trajectories.
     keep_input: retain input coordinates if Gaussian stopped before printing
                 a complete geometry table.
+    with_status: also report whether the last orientation supplied the coordinates.
     """
 
     with open(outfile) as f:
         lines = f.readlines()
 
     start = from_line  # start reading here
+    final = not from_line
     while 1:
         geom = (np.array(mol.positions, copy=True) if keep_input
                 else np.zeros((len(mol), 3)))
@@ -80,14 +83,15 @@ def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
                         raise ValueError('Incomplete Gaussian orientation table.')
                 except ValueError:
                     if keep_input:
+                        final = False
                         continue
                     raise
                 geom[:] = coords
-                start += index  # mark end for next loop if there is
+                start += index + 1  # Exclude this orientation on the next pass.
                 found = True
                 break
 
-        if not max2frag or (keep_input and not found):
+        if not max2frag or not found:
             break
         else:
             from kinbot.stationary_pt import StationaryPoint
@@ -100,8 +104,9 @@ def read_geom(outfile, mol, max2frag=False, charge=None, mult=None, from_line=0,
             fragments, maps = temp.start_multi_molecular()
             if len(fragments) <= 2:
                 break
+            final = False
 
-    return geom
+    return (geom, found and final) if with_status else geom
 
 def read_all_geoms(outfile, mol, charge=None, mult=None, from_line=0):
     """
@@ -390,19 +395,20 @@ def read_all_irc_geoms(outfile):
 
 
 def irc_retry_kwargs(kwargs):
-    """Retry from the original TS, with a fresh Hessian and smaller IRC step."""
+    """Recompute force constants for a failed corrector at the original TS."""
     result = kwargs.copy()
-    options = [value.strip() for value in result['irc'].split(',')]
-    step = next((int(value.split('=')[1]) for value in options
-                 if value.lower().startswith('stepsize=')), 10)
-    cycles = next((int(value.split('=')[1]) for value in options
-                   if value.lower().startswith('maxcycle=')), 20)
-    options = [value for value in options if value.lower() not in ('rcfc', 'calcfc', 'restart')
-               and not value.lower().startswith(('stepsize=', 'maxcycle='))]
-    options += ['CalcFC', f'StepSize={max(1, step // 2)}', f'MaxCycle={max(100, cycles)}']
-    result['irc'] = ','.join(options)
+    opts = {keyword(opt): opt for opt in route_options(result['irc'])}
+    if 'dvv' in opts:
+        return result
+    step = int(opts.pop('stepsize', 'StepSize=10').split('=')[1])
+    cycles = int(opts.pop('maxcycle', 'MaxCycle=20').split('=')[1])
+    for flag in ('rcfc', 'calcfc', 'restart'):
+        opts.pop(flag, None)
+    smaller = (-1 if step < 0 else 1) * max(1, abs(step) // 2)
+    result['irc'] = ','.join([*opts.values(), 'CalcFC', f'StepSize={smaller}',
+                              f'MaxCycle={max(100, cycles)}'])
     result.pop('geom', None)
-    result.pop('guess', None)
+    fresh_guess(result)
     return result
 
 
@@ -421,31 +427,21 @@ def write_irc_trajectory(outfile, destination):
     return False
 
 
-def correct_kwargs(outfile, kwargs, bimol=False):
-    """Function to correct errors by modifying the kwargs of the ase calculator.
-
-    @param outfile: Output file of gaussian (.log file)
-    @param kwargs: Original keyword arguments.
-    @return kwargs: New keyword arguments.
-    """
+def correct_kwargs(outfile, kwargs):
+    """Return a changed optimizer only for the matching native failure."""
+    from kinbot.utils import tail
     if 'opt' not in kwargs:
         return kwargs
-
-    from kinbot.utils import tail
-    outf_end = tail(outfile, 10)
-    # Bimolecular retries must not append the same Cartesian option repeatedly.
-    def has_cartesian():
-        options = kwargs['opt'].lower() if bimol else kwargs['opt']
-        return 'cartesian' in options
-
-    # Use cartesian coordinates when internal ones fail.
-    if 'Error in internal coordinate system' in outf_end \
-            and not has_cartesian():
-        kwargs['opt'] += ', cartesian'
-    elif 'Error termination request processed by link 9999.' in outf_end:
-        kwargs['opt'] = kwargs['opt'].replace('CalcFC', 'CalcAll')
-        kwargs.pop('freq', None)
-        if not has_cartesian():
-            kwargs['opt'] += ',Cartesian'
-
-    return kwargs
+    ending = tail(outfile, 15).lower()
+    limit = 'error termination request processed by link 9999' in ending
+    if not (limit or 'error in internal coordinate system' in ending):
+        return kwargs
+    result = kwargs.copy()
+    options = route_options(kwargs['opt'])
+    if limit and 'calcfc' in {keyword(opt) for opt in options}:
+        options = ['CalcAll' if keyword(opt) == 'calcfc' else opt for opt in options]
+        result.pop('freq', None)
+    if not any(keyword(opt) in ('cartesian', 'modredundant', 'modredun') for opt in options):
+        options.append('Cartesian')
+    result['opt'] = ','.join(options)
+    return result

@@ -235,7 +235,7 @@ def test_fairchem_endpoint_reuse_requires_optimization_convergence(converged):
 
 
 @pytest.mark.parametrize('bimol', [False, True])
-@pytest.mark.parametrize('converged', [False, True, 'error'])
+@pytest.mark.parametrize('converged', [False, True, 'error', 'no_point'])
 def test_fairchem_worker_records_endpoint_convergence_without_rejecting_irc(
         tmp_path, monkeypatch, bimol, converged):
     import pickle
@@ -267,8 +267,10 @@ def test_fairchem_worker_records_endpoint_convergence_without_rejecting_irc(
     module.FAIRChemCalculator = Calculator
     monkeypatch.setitem(sys.modules, 'fairchem.core', module)
     monkeypatch.setattr(fairchem_utils, 'load_predictor', lambda *args, **kwargs: None)
-    irc_run = Mock(return_value=True)
-    monkeypatch.setattr(sella, 'IRC', lambda *args, **kwargs: SimpleNamespace(run=irc_run))
+    irc_run = Mock(return_value=iter([True]))
+    if converged == 'no_point':
+        irc_run.side_effect = RuntimeError('No accepted IRC step')
+    monkeypatch.setattr(sella, 'IRC', lambda *args, **kwargs: SimpleNamespace(irun=irc_run, nsteps=1))
     monkeypatch.setattr(sella, 'Sella', Optimizer)
     monkeypatch.setattr(ase.io, 'read', lambda *args, **kwargs: [])
     monkeypatch.setattr(ase.io, 'write', lambda *args, **kwargs: None)
@@ -278,6 +280,13 @@ def test_fairchem_worker_records_endpoint_convergence_without_rejecting_irc(
         kwargs=dict(charge=0, mult=1), prod_kwargs={}, fc_model_path='test-model',
         fc_device='cpu', fc_task_name='omol', sella_kwargs={}, fmax=.03, steps=10,
         bimol=bimol, fc_compile=False, irc_maxpoints=30 if bimol else 100)
+    if converged == 'no_point':
+        with pytest.raises(SystemExit):
+            exec(compile(script, 'irc_F.py', 'exec'), {})
+        data = pickle.loads(Path('irc_F.pkl').read_bytes())['data']
+        assert data['status'] == 'error' and data['irc_accepted_points'] == 0
+        assert not Path('irc_F_prod.pkl').exists()
+        return
     exec(compile(script, 'irc_F.py', 'exec'), {})
     irc_run.assert_called_once_with(fmax=.01, steps=30 if bimol else 100, direction='forward')
     with Path('irc_F_prod.pkl').open('rb') as handle:

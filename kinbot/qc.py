@@ -233,7 +233,7 @@ class QuantumChemistry:
                         kwargs['guess'] = 'Read'
                     kwargs['irc'] = 'RCFC,{},MaxPoints={},StepSize={},MaxCycle={}'.format(irc, self.irc_maxpoints, self.irc_stepsize, self.irc_maxcycle)
                 else:
-                    kwargs['irc'] = 'RCFC,CalcFC,{},MaxPoints={},StepSize={},MaxCycle={}'.format(irc, self.irc_maxpoints, self.irc_stepsize, self.irc_maxcycle)
+                    kwargs['irc'] = 'CalcFC,{},MaxPoints={},StepSize={},MaxCycle={}'.format(irc, self.irc_maxpoints, self.irc_stepsize, self.irc_maxcycle)
                 kwargs.pop('freq', None)
             if high_level:
                 kwargs['method'] = self.high_level_method
@@ -283,6 +283,11 @@ class QuantumChemistry:
                     'scf': 'xqc'
                 }
 
+            # Intermediate searches may select their own method (e.g. AM1).
+            # Calculator recovery controls apply even without a theory profile.
+            for key, value in self.par['calc_kwargs'].items():
+                if key.lower() in ('scf_recovery', 'atomic_scf_symmetry', 'diatomic_scf_symmetry'):
+                    kwargs[key.lower()] = value
             return kwargs
 
         elif self.qc == 'qchem':
@@ -437,7 +442,7 @@ class QuantumChemistry:
                                    ppn=min(species.nel, self.ppn),
                                    qc_command=self.qc_command,
                                    working_dir=os.getcwd(),
-                                   fix=fix[0],
+                                   fix=list(map(int, fix[0])),
                                    code=code,  # Sella
                                    Code=Code,  # Sella
                                    order=species.wellorts,  # Sella
@@ -567,8 +572,8 @@ class QuantumChemistry:
                                    kwargs=kwargs,
                                    atom=plain_symbols(species.atom),
                                    geom=plain_geometry(geom),
-                                   fix=fix,
-                                   change=change,
+                                   fix=[list(map(int, row)) for row in fix],
+                                   change=[[*map(int, ids), float(value)] for *ids, value in change],
                                    ppn=min(species.nel, self.ppn),
                                    qc_command=self.qc_command,
                                    working_dir=os.getcwd(),
@@ -710,16 +715,8 @@ class QuantumChemistry:
             kwargs = self.merge_kwargs(kwargs)
         kwargs.pop('opt', None)
         if self.qc == 'gauss':
-            # Recovery has no predecessor checkpoint under its new job name.
-            # Preserve electronic-state choices (e.g. broken-symmetry Mix).
-            guess = kwargs.get('guess')
-            if isinstance(guess, str):
-                options = [option.strip() for option in guess.strip('()').split(',')
-                           if option.strip().lower() != 'read']
-                if any(options):
-                    kwargs['guess'] = ','.join(options)
-                else:
-                    kwargs.pop('guess', None)
+            from kinbot.gaussian_input import fresh_guess
+            fresh_guess(kwargs)
             kwargs.update(freq='', chk=os.path.basename(job), label=job)
             template_file = f'{kb_path}/tpl/ase_gauss_opt_well.tpl.py'
         else:
@@ -1019,11 +1016,12 @@ class QuantumChemistry:
             kwargs.pop('addsec', None)
             kwargs.pop('opt', None)
             kwargs.pop('freq', None)
-            template_file = f'{kb_path}/tpl/ase_sella_ts_end.tpl.py'
+            template_file = f'{kb_path}/tpl/ase_sella_opt_well.tpl.py'
         else:
-            template_file = f'{kb_path}/tpl/ase_{self.qc}_ts_end.tpl.py'
+            stage = 'opt_well' if self.qc == 'gauss' else 'ts_end'
+            template_file = f'{kb_path}/tpl/ase_{self.qc}_{stage}.tpl.py'
         template = open(template_file, 'r').read()
-        template = template.format(label=job, frequency_mode=self.frequency_mode,
+        template = template.format(label=job, order=1, frequency_mode=self.frequency_mode,
                                    bimol=bool(self.par['bimol']),
                                    optimizer=self.optimizer,
                                    profiled=getattr(self, 'theory_level', None) is not None,
@@ -1304,34 +1302,21 @@ class QuantumChemistry:
                 logger.warning(err_msg)
                 return -1
 
-        template_file = f'{kb_path}/tpl/{self.queuing}_python.tpl'
-        # These workers keep their inputs and results below the calculation
-        # directory, including when a custom queue header changes directory.
+        if self.queuing not in ('pbs', 'slurm'):
+            raise ValueError(f'Unsupported queuing system {self.queuing}')
+        worker = Path(kb_path, 'tpl', f'{self.queuing}_python.tpl')
+        fields = dict(name=job, ppn=max(1, nproc), queue_name=self.queue_name, errdir='perm',
+                      slurm_feature=getattr(self, 'slurm_feature', ''),
+                      python_file=shlex.quote(job + '.py'), arguments='')
+        job_template = Path(template_head_file).read_text().format(**fields) + '\n'
         root_worker = self.par.get('bimol') and job.startswith(('bimol/', 'product_spin/'))
-        if self.qc == 'orca' and not root_worker:
-            python_file = f'{os.path.basename(job)}.py'
-        else:
-            python_file = f'{job}.py'
-        job_template = open(template_head_file, 'r').read()
         if root_worker:
-            job_template += '\ncd ' + shlex.quote(os.getcwd()) + ' || exit 1\n'
-        job_template += open(template_file, 'r').read()
-        if self.qc == 'orca' and not root_worker:
-            if 'hir' not in job: 
-                job_template += '\ncp -r $SCRATCH_DIR/* $SLURM_SUBMIT_DIR/.\ncd /scratch/$USER\nrm -rf $SCRATCH_DIR'
-            else:
-                job_template += '\ncp -r $SCRATCH_DIR/* $SLURM_SUBMIT_DIR/hir/.\ncd /scratch/$USER\nrm -rf $SCRATCH_DIR'
-
-        if self.queuing == 'pbs':
-            job_template = job_template.format(name=job, ppn=max(1, nproc), queue_name=self.queue_name,
-                                               errdir='perm', python_file=python_file, arguments='')
-        elif self.queuing == 'slurm':
-            job_template = job_template.format(name=job, ppn=max(1, nproc), queue_name=self.queue_name, errdir='perm',
-                                               slurm_feature=self.slurm_feature, python_file=python_file, arguments='')
-        else:
-            logger.error('KinBot does not recognize queuing system {}.'.format(self.queuing))
-            logger.error('Exiting')
-            sys.exit()
+            job_template += 'cd ' + shlex.quote(os.getcwd()) + ' || exit 1\n'
+        elif self.qc == 'orca':
+            worker = worker.with_name('orca_python.tpl')
+            fields.update(workdir=shlex.quote(os.getcwd()), base=shlex.quote(Path(job).name),
+                          destination=shlex.quote(str(Path(job).absolute().parent)))
+        job_template += worker.read_text().format(**fields)
 
         qu_file = '{}{}'.format(job, constants.qext[self.queuing])
         with open(qu_file, 'w') as f_out_qu:
@@ -1965,27 +1950,8 @@ class QuantumChemistry:
         return atom, geom, dummy
 
     def merge_kwargs(self, kwargs):
-        user_kwargs = self.par['calc_kwargs']
-        for key, uvalue in user_kwargs.items():
-            if key in kwargs:
-                user_val_dict, val_dict = {}, {}
-                for field in uvalue.split(','):
-                    if len(field.split('=')) == 1:
-                        user_val_dict[field] = None
-                    elif len(field.split('=')) == 2:
-                        user_val_dict[field.split('=')[0]] = field.split('=')[1]
-                    else:
-                        raise ValueError(f'Unexpected value: {uvalue}')
-                for field in kwargs[key].split(','):
-                    if len(field.split('=')) == 1:
-                        val_dict[field] = None
-                    elif len(field.split('=')) == 2:
-                        val_dict[field.split('=')[0]] = field.split('=')[1]
-                    else:
-                        raise ValueError(f'Unexpected value: {uvalue}')
-                val_dict.update(user_val_dict)
-                kwargs[key] = ','.join([f'{k}={v}' if v is not None else k for k, v in val_dict.items() ])
-                
-            else:
-                kwargs[key] = uvalue
-        return kwargs
+        overrides = self.par['calc_kwargs']
+        if self.qc == 'gauss':
+            from kinbot.gaussian_input import merge_gaussian_kwargs
+            return merge_gaussian_kwargs(kwargs, overrides)
+        return {**kwargs, **overrides}

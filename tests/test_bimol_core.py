@@ -573,8 +573,7 @@ class TestBimol(unittest.TestCase):
         self.assertEqual(transition_state.freq, [-400., 200.])
         self.assertEqual(transition_state.reduced_freqs, [-400., 200.])
 
-    @patch('kinbot.qc.connect')
-    def test_final_gaussian_irc_uses_selected_geometry_and_fresh_hessian(self, _):
+    def test_final_gaussian_irc_uses_selected_geometry_and_fresh_hessian(self):
         parameters = default_parameters()
         parameters.update(bimol=1, qc='gauss', use_sella=0)
         qc = QuantumChemistry(parameters)
@@ -629,8 +628,7 @@ class TestBimol(unittest.TestCase):
             finally:
                 os.chdir(old)
 
-    @patch('kinbot.qc.connect')
-    def test_final_sella_irc_script_uses_selected_geometry(self, _):
+    def test_final_sella_irc_script_uses_selected_geometry(self):
         parameters = default_parameters()
         parameters['bimol'] = 1
         parameters['use_sella'] = 1
@@ -653,7 +651,7 @@ class TestBimol(unittest.TestCase):
                     script = Path(
                         f'{reaction.final_irc_name}_IRC_{direction}.py')
                     compile(script.read_text(), str(script), 'exec')
-                    self.assertIn('calc_vibrations', script.read_text())
+                    self.assertIn('profile_vibrations(mol, name,', script.read_text())
                 self.assertIn('.123', Path(
                     f'{reaction.final_irc_name}_IRC_F.py').read_text())
             finally:
@@ -747,7 +745,8 @@ class TestBimol(unittest.TestCase):
             def for_level(self, level):
                 return self
 
-            def get_qc_geom(self, name, natom, allow_error=1):
+            def get_qc_geom(self, name, natom, allow_error=0):
+                assert allow_error == 1
                 return 0, reactant if '_F_' in name else product
 
         reaction = Abstraction(
@@ -768,7 +767,8 @@ class TestBimol(unittest.TestCase):
             def for_level(self, level):
                 return self
 
-            def get_qc_geom(self, name, natom, allow_error=1):
+            def get_qc_geom(self, name, natom, allow_error=0):
+                assert allow_error == 1
                 return 0, reactant if '_F_' in name else unexpected
 
         reaction = Abstraction(

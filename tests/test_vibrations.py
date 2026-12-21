@@ -34,6 +34,17 @@ class TestVibrationWorkingDirectory(unittest.TestCase):
                 self.assertEqual(result, (None, None, None))
                 self.assertEqual(Path.cwd(), self.directory)
 
+    def test_profile_preserves_unrelated_cache_and_ignores_old_modes(self):
+        old = Path('conf/oh_vib')
+        (old / 'vib').mkdir(parents=True)
+        (old / 'vib/previous').touch()
+        (old / 'vib.xyz').write_text('previous')
+        with patch.object(frequencies, 'Vibrations', side_effect=RuntimeError):
+            result = frequencies.profile_vibrations(self.molecule, 'conf/oh')
+        self.assertEqual(result, (None, None, None))
+        self.assertTrue((old / 'vib/previous').exists())
+        self.assertEqual(list(Path('conf').iterdir()), [old])
+
     def test_success_restores_directory_and_preserves_results(self):
         vibrations = Mock(H=np.eye(9))
         vibrations.get_zero_point_energy.return_value = 0.5

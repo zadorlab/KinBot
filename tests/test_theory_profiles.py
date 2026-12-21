@@ -100,6 +100,17 @@ def assert_model(text, model, device):
     assert '/models/global.pt' not in text
 
 
+@pytest.mark.parametrize('sella', [0, 1])
+def test_unprofiled_intermediate_keeps_scf_controls_and_am1(workspace, sella):
+    controls = dict(scf_recovery=False, atomic_scf_symmetry=False, diatomic_scf_symmetry=False)
+    par = parameters(use_sella=sella, calc_kwargs=dict(controls, method='B3LYP'))
+    rxn = reaction(QuantumChemistry(par), par)
+    carry_out_reaction(rxn, 0, '')
+    options = literal(script(rxn.instance_name), 'kwargs')
+    assert options['method'] == 'am1'
+    assert controls.items() <= options.items()
+
+
 def test_ordinary_am1_prescreen_keeps_requested_g09(workspace):
     par = parameters(semi_emp_conformer_search=1, semi_emp_method='am1')
     assert resolve_profiles(par) == {}
@@ -228,7 +239,7 @@ def test_global_compile_option_reaches_every_fairchem_worker(workspace, enabled,
     qc.qc_opt(point, point.geom, high_level=1)
     qc.qc_conf(point, point.geom, 0, semi_emp=1)
     qc.qc_conf(point, point.geom, 1)
-    qc.qc_ring_conf(point, point.geom, [[2, 1, 0, 3]], [60.], 0, 0)
+    qc.qc_ring_conf(point, point.geom, [[2, 1]], [[3, 2, 1, 4, 60.]], 0, 0)
     Path('hir').mkdir()
     qc.qc_hir(point, point.geom, 0, 0,
               [[int(atom) + 1 for atom in point.dihed[0]]], False)
@@ -279,7 +290,7 @@ def test_prescreen_ring_and_l1_conformer_workers_use_assigned_models(workspace):
     point = methanol()
     qc.qc_conf(point, point.geom, 0, semi_emp=1)
     qc.qc_conf(point, point.geom, 1)
-    qc.qc_ring_conf(point, point.geom, [[2, 1, 0, 3]], [60.], 0, 0)
+    qc.qc_ring_conf(point, point.geom, [[2, 1]], [[3, 2, 1, 4, 60.]], 0, 0)
     name = 'conf/' + routing_name(point)
     for job in (name + '_semi_emp_0000', name + '_r0000_0000'):
         assert_model(script(job), '/models/small.pt', 'cpu')
@@ -319,6 +330,17 @@ def test_gaussian_ts_search_and_end_keep_profile_method_command_and_keywords(wor
         assert '/incorrect/global/command' not in text
 
 
+def test_sella_irc_drops_checkpoint_read_but_preserves_guess(workspace):
+    par = parameters(use_sella=1, calc_kwargs={'guess': 'Read,Mix,Always'})
+    qc = QuantumChemistry(par)
+    rxn = reaction(qc, par)
+    qc.get_qc_geom = Mock(return_value=(0, rxn.species.geom))
+    IRC(rxn, par).do_irc_calculations()
+    text = script(rxn.instance_name + '_IRC_F')
+    for name in ('kwargs', 'prod_kwargs'):
+        assert literal(text, name)['guess'] == 'Mix,Always'
+
+
 def test_ordinary_irc_uses_l1_model_for_path_and_endpoint(workspace):
     par = profile_parameters()
     qc = QuantumChemistry(par)
@@ -342,12 +364,11 @@ def test_fairchem_irc_point_limit_changes_only_bimolecular_workers(workspace, bi
     IRC(rxn, par).do_irc_calculations()
     for direction in ('F', 'R'):
         tree = ast.parse(script(rxn.instance_name + '_IRC_' + direction))
-        calls = {node.func.value.id: node for node in ast.walk(tree)
-                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                 and isinstance(node.func.value, ast.Name) and node.func.attr == 'run'}
-        steps = lambda call: next(ast.literal_eval(k.value) for k in call.keywords if k.arg == 'steps')
-        assert steps(calls['irc']) == expected
-        assert steps(calls['opt']) == 250
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        irc, = [node for node in calls if getattr(node.func, 'id', None) == 'follow_irc']
+        opt, = [node for node in calls if getattr(node.func, 'attr', None) == 'run']
+        assert ast.literal_eval(irc.args[2]) == expected
+        assert next(ast.literal_eval(k.value) for k in opt.keywords if k.arg == 'steps') == 250
 
 
 def test_final_bimol_irc_and_endpoints_use_selected_l2_gaussian(workspace):
@@ -1069,6 +1090,9 @@ def test_native_frequency_after_sella_keeps_geometry_and_executable(workspace, m
     assert mol.calc.command.startswith('/profile/g16 ')
     assert mol.calc.parameters['chk'] == 'methanol'
     assert not {'force', 'opt', 'guess', 'geom'} & set(mol.calc.parameters)
+    monkeypatch.setattr(reader_gauss, 'read_zpe', lambda *a: np.nan)
+    with pytest.raises(ValueError, match='non-finite'):
+        profile_vibrations(mol, 'conf/methanol', 'native_hessian')
 
 
 def test_saved_hir_without_a_route_is_not_assigned_a_level(workspace):
@@ -1119,7 +1143,8 @@ def test_profiled_sella_conformer_handoff_preserves_logs_modes_and_checkpoint(wo
     class FakeSella:
         def __init__(self, mol, trajectory, logfile, **kwargs):
             assert initial_guesses == [None]
-            assert mol.calc.parameters['guess'] == 'Read'
+            assert mol.calc.optimizer_forces
+            assert mol.calc.results['energy'] == -10.
             self.mol, self.trajectory, self.logfile = mol, trajectory, logfile
 
         def run(self, **kwargs):
@@ -1127,8 +1152,8 @@ def test_profiled_sella_conformer_handoff_preserves_logs_modes_and_checkpoint(wo
             Path(self.logfile).write_text('mock converged\n')
             return True
 
-    def vibrate(mol, label, mode):
-        path = Path(Path(label).name + '_vib')
+    def vibrate(mol, label):
+        path = Path(label + '_vib')
         path.mkdir()
         path.joinpath('vib.xyz').write_text(str(len(mol)) + '\nmode\n' + ''.join(
             f'{symbol} 0 0 0 1 2 3\n' for symbol in mol.get_chemical_symbols()))
@@ -1136,9 +1161,10 @@ def test_profiled_sella_conformer_handoff_preserves_logs_modes_and_checkpoint(wo
 
     monkeypatch.setattr(gaussian_module, 'Gaussian', FakeGaussian)
     monkeypatch.setattr(sella, 'Sella', FakeSella)
-    monkeypatch.setattr(frequencies, 'profile_vibrations', vibrate)
+    monkeypatch.setattr(frequencies, 'calc_vibrations', vibrate)
     runpy.run_path(job + '.py')
     assert Path(job + '_sella.log').read_text().endswith('done\n')
+    assert not Path(job + '_vib').exists()
     assert Path(job + '_vib.xyz').is_file()
     np.testing.assert_array_equal(qc.read_imag_mode(job, point.natom), [[1, 2, 3]] * point.natom)
     assert qc.check_qc(job) == 'normal'

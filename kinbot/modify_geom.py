@@ -1,310 +1,190 @@
-"""
-This class modifies a given geometry according to a set of coordinates that
-need to have a new value assigned.
-
-The optimization is done based on interatomic distances only
-The deviations of the the distances are weighted by the inverse of the distance itself
-"""
-import os
-import copy
+"""Fit reaction-path distances and verify the requested internal coordinates."""
 import logging
-import time
-import numpy as np
+import os
 
+import numpy as np
+from scipy.spatial.distance import pdist
 from ase import Atoms
 from ase.io import write
-from ase.calculators.singlepoint import SinglePointCalculator
-from ase.calculators.emt import EMT
-from ase.constraints import FixInternals
+from ase.geometry import get_dihedrals, get_dihedrals_derivatives
 from ase.data import atomic_numbers, covalent_radii
+from ase.calculators.singlepoint import SinglePointCalculator
 
-from kinbot import bfgs
-from kinbot import constants
-from kinbot import find_motif
-from kinbot import geometry
-from kinbot import zmatrix
+from kinbot import constants, find_motif, geometry, zmatrix
+from kinbot.molecular_symmetry import proper_fit
 
 logger = logging.getLogger('KinBot')
 
 
-class cost_function():
-    def __init__(self, coords):
-        self.coords = coords
+def _fit(positions, targets, record, torsions=()):
+    """Damped least squares with a 0.20 Å per-atom step limit."""
+    if not targets:
+        return positions
+    i, j, target, weight = np.array([row[:4] for row in targets]).T
+    i, j = i.astype(int), j.astype(int)
+    one_sided = np.array([len(row) == 5 for row in targets])
+    rows = np.arange(len(i))
 
-    def eval(self, x):
-        """
-        x is a vector of length 3N with N the number of atoms
-        containing the cartesian coordinates [x1, y1, z1, x2, ..., xN, yN, zN]
-        """
-        e = 0
-        for coord in self.coords:
-            i = coord[0]
-            j = coord[1]
-            d = coord[2]
-            weight = coord[3]
-            dc = (x[3 * i] - x[3 * j]) ** 2 + (x[3 * i + 1] - x[3 * j + 1]) ** 2 + (x[3 * i + 2] - x[3 * j + 2]) ** 2
-            if len(coord) == 5:
-                if dc < d:
-                    # add the one-sided potential
-                    e += ((dc - d) * weight) ** 2
-            else:
-                e += ((dc - d) * weight) ** 2
-        return e
+    if torsions:
+        ids = np.array([row[:-1] for row in torsions])
+        angles = np.array([row[-1] for row in torsions])
 
-    def gradient(self, x):
-        grad = np.zeros(len(x))
-        for coord in self.coords:
-            i = coord[0] #atom1
-            j = coord[1] #atom2
-            d = coord[2] #value^2
-            weight = coord[3]
-            dc = (x[3 * i] - x[3 * j]) ** 2 + (x[3 * i + 1] - x[3 * j + 1]) ** 2 + (x[3 * i + 2] - x[3 * j + 2]) ** 2 #current dist between i and j
-            if len(coord) == 5:
-                if dc < d:
-                    grad[3 * i] += 2 * ((dc - d) * weight) * 2 * (x[3 * i] - x[3 * j])
-                    grad[3 * i + 1] += 2 * ((dc - d) * weight) * 2 * (x[3 * i + 1] - x[3 * j + 1])
-                    grad[3 * i + 2] += 2 * ((dc - d) * weight) * 2 * (x[3 * i + 2] - x[3 * j + 2])
+    def residual(x):
+        delta = x[i] - x[j]
+        diff = np.einsum('ij,ij->i', delta, delta) - target
+        active = np.where(one_sided & (diff >= 0), 0., weight)
+        jac = np.zeros((len(i), *x.shape))
+        jac[rows, i] = 2 * active[:, None] * delta
+        jac[rows, j] = -jac[rows, i]
+        r = diff * active
+        if torsions:
+            # Interatomic distances alone cannot distinguish signed puckers.
+            vectors = np.diff(x[ids], axis=1).transpose(1, 0, 2)
+            error = (get_dihedrals(*vectors) - angles + 180.) % 360. - 180.
+            extra = np.zeros((len(ids), *x.shape))
+            extra[np.arange(len(ids))[:, None], ids] = get_dihedrals_derivatives(*vectors)
+            r = np.r_[r, 10 * np.radians(error)]
+            jac = np.concatenate((jac, 10 * np.radians(extra)))
+        return r, jac.reshape(len(r), -1)
 
-                    grad[3 * j] += 2 * ((dc - d) * weight) * 2 * (x[3 * i] - x[3 * j]) * -1
-                    grad[3 * j + 1] += 2 * ((dc - d) * weight) * 2 * (x[3 * i + 1] - x[3 * j + 1]) * -1
-                    grad[3 * j + 2] += 2 * ((dc - d) * weight) * 2 * (x[3 * i + 2] - x[3 * j + 2]) * -1
-            else:
-                grad[3 * i] += 2 * ((dc - d) * weight) * 2 * (x[3 * i] - x[3 * j])
-                grad[3 * i + 1] += 2 * ((dc - d) * weight) * 2 * (x[3 * i + 1] - x[3 * j + 1])
-                grad[3 * i + 2] += 2 * ((dc - d) * weight) * 2 * (x[3 * i + 2] - x[3 * j + 2])
-
-                grad[3 * j] += 2 * ((dc - d) * weight) * 2 * (x[3 * i] - x[3 * j]) * -1
-                grad[3 * j + 1] += 2 * ((dc - d) * weight) * 2 * (x[3 * i + 1] - x[3 * j + 1]) * -1
-                grad[3 * j + 2] += 2 * ((dc - d) * weight) * 2 * (x[3 * i + 2] - x[3 * j + 2]) * -1
-
-        return grad
-    
-    def hessian(self, atoms):
-        x = np.reshape(atoms.positions, 3 * len(atoms.positions))
-        hess = np.zeros((len(x),len(x)))
-        grad = self.gradient(x)
-        for x1 in range(len(x)):
-            for x2 in range(len(x)):
-                hess[x1][x2] = grad[x1] * grad[x2]
-
-        return hess
-
-
-def append_geom(natom, step, new_e, atom, x_new, grad, atoms_list, f_out=None):
-    if f_out is not None:
-        f_out.write('{}\nPoint  {} Energy=  {}\n'.format(natom, step, new_e))
-        for at in range(natom):
-            f_out.write(atom[at] + ' ')
-            [f_out.write(str(np.reshape(x_new, (natom, 3))[at][i]) + '  ') for i in range(3)]
-            f_out.write('\n')
-        step += 1
-
-    atoms = Atoms(symbols=atom, positions=np.reshape(x_new, (natom, 3)))
-    calc = SinglePointCalculator(atoms, energy=new_e, forces=10. * np.reshape(grad, (natom, 3)))
-    atoms.calc = calc
-    atoms_list.append(atoms)
-    return step
+    damping = 1.e-4
+    r, jac = residual(positions)
+    for _ in range(250):
+        gradient = jac.T @ r
+        if np.max(np.abs(gradient)) < 1.e-10 or damping > 1.e12:
+            break
+        normal = jac.T @ jac
+        normal.flat[::len(normal)+1] += damping * np.maximum(normal.diagonal(), 1.)
+        step = np.linalg.solve(normal, -gradient).reshape(-1, 3)
+        step -= step.mean(axis=0)
+        step /= max(1., np.linalg.norm(step, axis=1).max() / .20)
+        trial = positions + step
+        new_r, new_jac = residual(trial)
+        if new_r @ new_r < r @ r:
+            positions, r, jac = trial, new_r, new_jac
+            record(positions, 2., 2 * jac.T @ r)
+            damping = max(damping / 3, 1.e-12)
+            if np.linalg.norm(step) < 1.e-10:
+                break
+        else:
+            damping *= 10
+    return positions
 
 
 def modify_coordinates(species, name, geom, changes, bond, write_files=0, err=False):
-    """
-    Geom is the geometry (n x 3 matrix with n the number of atoms)
-    in cartesian coordinates
-    Changes is a list of lists, each list containing the coordinates
-    and their new value (atom indices start at 0):
-    To change a bond length: [atom1, atom2, bond_length]
-    To change a bond angle: [neighbor1, central_atom, neighbor2,
-                             angle_in_degrees]
-    To change a dihedral angle: [atom1, atom2, atom3, atom4,
-                                 dihedarl_angle_in_degrees]
+    """Fit zero-based distance (Å), angle and torsion (degree) targets."""
+    if not valid_geometry(geom, species.natom):
+        return 0, geom
+    geom = np.asarray(geom, dtype=float)
+    x = geom.copy()
+    frames = []
 
-    Bond is the bond matrix of the molecule
-    """
+    def record(point, energy=0., gradient=None):
+        if write_files:
+            frame = Atoms(species.atom, positions=point)
+            forces = np.zeros_like(point) if gradient is None else 10 * gradient.reshape(-1, 3)
+            frame.calc = SinglePointCalculator(frame, energy=energy, forces=forces)
+            frames.append(frame)
 
-    start_time = time.time()
-    logger.debug('Starting coordinate modification for {}'.format(name))
-    logger.debug('Changes:')
-    for c in changes:
-        logger.debug('\t{}'.format('\t'.join([str(ci) for ci in c])))
-
-    step = 1
-    atoms_list = []
-
-    count = 0
-    fname = '{}_{}.xyz'.format(name, count)
-    while os.path.exists(fname):
-        count += 1
-        fname = '{}_{}.xyz'.format(name, count)
-    f_out = None
-    if write_files:
-        f_out = open(fname, 'w')
-
-    new_geom = copy.deepcopy(geom)
-    step = append_geom(species.natom, step, 0., species.atom, new_geom, np.zeros((species.natom * 3)), atoms_list, f_out=f_out)
-
-    # change dihedrals, if necessary
-    for ci in changes:
-        if len(ci) == 5:
-            zmat_atom, zmat_ref, zmat, zmatorder = zmatrix.make_zmat_from_cart(species, ci[:-1], new_geom, 2)
-            # write_zmat(zmat_atom, zmat_ref, zmat, new_geom, species.atom)
-            orig_dih = zmat[3][2]
-            new_dih = ci[-1]
-            dih_diff = new_dih - orig_dih
-            zmat[3][2] += dih_diff
+    record(x)
+    torsions = [change for change in changes if len(change) == 5]
+    for *atoms, target in changes:
+        if len(atoms) == 4:
+            symbols, refs, zmat, order = zmatrix.make_zmat_from_cart(species, atoms, x, 2)
+            delta = target - zmat[3][2]
+            zmat[3][2] = target
             for i in range(4, species.natom):
-                if zmat_ref[i][2] == 4:
-                    zmat[i][2] += dih_diff
-                if zmat_ref[i][2] == 1:
-                    zmat[i][2] += dih_diff
-            new_geom = zmatrix.make_cart_from_zmat(zmat, zmat_atom, zmat_ref, species.natom, species.atom, zmatorder, err=err)
-            if new_geom == -1:
-                return -1, None 
-            # write_zmat(zmat_atom, zmat_ref, zmat, new_geom, species.atom)
-            step = append_geom(species.natom, step, 0., species.atom, new_geom, np.zeros((species.natom * 3)), atoms_list, f_out=f_out)
-        # change angles, if necessary
-        if len(ci) == 4:
-            # original angle in radians
-            orig_angle = geometry.calc_angle(new_geom[ci[0]], new_geom[ci[1]], new_geom[ci[2]])
-            new_angle = np.radians(ci[-1])  # new angle in radians
-
-            v1 = new_geom[ci[0]] - new_geom[ci[1]]
-            v2 = new_geom[ci[2]] - new_geom[ci[1]]
-            rot_ax = [0., 0., 0.]
-
-            # create a vector perpendicular to v1 and v2
-            # verify if points are collinear
-            if np.linalg.norm(np.cross(v1, v2)) == 0:
-                # rotate around any axis perpendicular to the axis along the three points:
-                if v1[0] != 0 or v1[1] != 0:
-                    rot_ax = [v1[1], -v1[0], 0.]
-                elif v1[0] != 0 or v1[2] != 0:
-                    rot_ax = [v1[2], 0., -v1[0]]
-                else:
-                    rot_ax = [1., 0., 0.]
-            else:
-                rot_ax = np.cross(v1, v2)
-
-            rot_ax = rot_ax / np.linalg.norm(rot_ax)
-            # rotate all the atoms on the side of the last atom
-            st, ats, ats2 = divide_atoms(ci[2], ci[1], bond, species.natom, species.atom)
-            if not st:
+                if refs[i][2] in (1, 4):
+                    zmat[i][2] += delta
+            trial = zmatrix.make_cart_from_zmat(zmat, symbols, refs, species.natom,
+                                                species.atom, order, err=err)
+            if not valid_geometry(trial, species.natom):
+                x = geom
                 break
-            for atj in ats:
-                new_geom[atj] = perform_rotation(new_geom[atj], new_geom[ci[1]], rot_ax, new_angle - orig_angle)
-                step = append_geom(species.natom, step, 1., species.atom, new_geom, np.zeros((species.natom * 3)), atoms_list, f_out=f_out)
+            x = proper_fit(trial, x)
+            record(x)
+        elif len(atoms) == 3:
+            i, j, k = atoms
+            v, w = x[i] - x[j], x[k] - x[j]
+            axis = np.cross(v, w)
+            if np.linalg.norm(axis) < 1.e-12:
+                axis = np.cross(v, np.eye(3)[np.argmin(np.abs(v))])
+            angle = np.radians(target) - geometry.calc_angle(x[i], x[j], x[k])
+            ok, moving, _ = divide_atoms(k, j, bond, species.natom, species.atom)
+            if ok:
+                axis /= np.linalg.norm(axis)
+                for at in moving:
+                    x[at] = perform_rotation(x[at], x[j], axis, angle)
+                record(x, 1.)
+        if not valid_geometry(x, species.natom):
+            x = geom
+            break
 
-        coords = get_coords(species, bond, new_geom, changes, 0)
-        # optimize the geometry to meet the coords list
-        x0 = np.reshape(new_geom, 3 * species.natom)
-        cost_fct = cost_function(coords)
-        logger.debug('Starting BFGS')
-        gs = ''  # initial geomtry string
-        for i, at in enumerate(species.atom):
-            x, y, z = new_geom[i]
-            gs += '{}, {:.8f}, {:.8f}, {:.8f}, \n'.format(at, x, y, z)
-        logger.debug("For the following initial geometry:\n" + gs)
-
-        # step_tol=1E-7, grad_tol=1E-7, line_tol=1E-10,
-        # inhess=None, max_step=100, max_lin_step=1000,
-        # use_grad_tol=1, use_step_tol=1
-        opt = bfgs.BFGS(step_tol=1E-12, grad_tol=1E-12)
-        x_opt, x_i, g_i = opt.optimize(cost_fct, x0)
-
-        new_geom = np.reshape(x_opt, (species.natom, 3))
-        for i, xi in enumerate(x_i):
-            geomi = np.reshape(xi, (species.natom, 3))
-            gradi = np.reshape(g_i[i], (species.natom, 3))
-            step = append_geom(species.natom, step, 2., species.atom, geomi, gradi, atoms_list, f_out=f_out)
+    # A preliminary rotation can fold a ring onto itself. Rebuild the
+    # distance targets from the unrotated geometry if validation fails.
+    fitted, success = geom, 0
+    for start in ([x] if np.array_equal(x, geom) else [x, geom]):
+        try:
+            targets = get_coords(species, bond, start, changes, geom)
+            trial = _fit(start, targets, record, torsions)
+        except (ZeroDivisionError, np.linalg.LinAlgError):
+            continue
+        if valid_geometry(trial, species.natom):
+            fitted = trial
+            success = control_changes(species, name, geom, fitted, changes, bond)
+            if success:
+                break
 
     if write_files:
-        write(fname.replace('.xyz', '.traj'), atoms_list)
-        f_out.close()
+        count = 0
+        while any(os.path.exists(f'{name}_{count}.{ext}') for ext in ('xyz', 'traj')):
+            count += 1
+        write(f'{name}_{count}.xyz', frames)
+        write(f'{name}_{count}.traj', frames)
+    return success, fitted
 
-    success = control_changes(species, name, geom, new_geom, changes, bond)
 
-    end_time = time.time()
-    logger.debug('Finished coordinate changes after {:.2f} seconds'.format(end_time - start_time))
-    return success, new_geom
+def valid_geometry(geom, natom, minimum=1.e-12):
+    """Require finite Cartesian triples and distinct atomic centers."""
+    try:
+        geom = np.asarray(geom, dtype=float)
+    except (ValueError, TypeError):
+        return False
+    return bool(geom.shape == (natom, 3) and np.isfinite(geom).all()
+                and np.all(pdist(geom) >= minimum))
 
 
 def control_changes(species, name, geom, new_geom, changes, bond):
-    """
-    This method controls three things:
-    1. the changes are all correct
-    2. the bonded atom pairs that are not part of the changes have the same bond length
-    3. the non-bonded atom pairs are far enough from each other
-    """
-    success = 1
-    gs = ''  # initial geomtry string
-    for i, at in enumerate(species.atom):
-        x, y, z = geom[i]
-        gs += '{}, {:.8f}, {:.8f}, {:.8f}, \n'.format(at, x, y, z)
+    """Check targets as well as bonds and contacts outside the constraints."""
+    if not valid_geometry(new_geom, species.natom):
+        return 0
+    x = np.asarray(new_geom)
+    distances, targets = set(), set()
+    for *atoms, target in changes:
+        i, j = sorted((atoms[0], atoms[-1]))
+        targets.add((i, j))
+        if len(atoms) == 2:
+            distances.add((i, j))
+            error = np.linalg.norm(x[i] - x[j]) - target
+        elif len(atoms) == 3:
+            error = geometry.calc_angle(*x[atoms]) - np.radians(target)
+        else:
+            angle = geometry.calc_dihedral(*x[atoms])[0]
+            error = np.radians((angle - target + 180.) % 360. - 180.)
+        if not np.isfinite(error) or abs(error) > .05:
+            logger.debug('%s: target %s for %s missed by %s', name, target, atoms, error)
+            return 0
 
-    cs = ''  # changes list
-    for ci in changes:
-        cs += '[{}]\n'.format(', '.join([str(cij) for cij in ci]))
-
-    # check if the changes are good
-    for ci in changes:
-        if len(ci) == 3:
-            bond_length = np.linalg.norm(new_geom[ci[0]] - new_geom[ci[1]])
-            if np.abs(bond_length - ci[2]) > 0.05:  # use a 0.05 Angstrom cutoff
-                logger.debug("The modified bond length is not correct")
-                logger.debug("Expected {}, got {}".format(ci[2], bond_length))
-                logger.debug("Species name: " + name)
-                logger.debug("For the following initial geometry:\n" + gs)
-                logger.debug("And the following change list:\n" + cs)
-                success = 0
-        elif len(ci) == 4:
-            angle = geometry.calc_angle(new_geom[ci[0]], new_geom[ci[1]], new_geom[ci[2]])
-            change_angle = np.radians(ci[3])
-            if np.abs(angle - change_angle) > 0.05:  # use a 0.05 radians cutoff
-                logger.debug("The modified angle is not correct")
-                logger.debug("Expected {}, got {}".format(change_angle, angle))
-                logger.debug("Species name: " + name)
-                logger.debug("For the following initial geometry:\n" + gs)
-                logger.debug("And the following change list:\n" + cs)
-                success = 0
-
-    # check if the bond lengths are good:
-    for i in range(species.natom - 1):
-        for j in range(i + 1, species.natom):
+    for i in range(species.natom):
+        for j in range(i+1, species.natom):
+            d = np.linalg.norm(x[i] - x[j])
             if bond[i][j] > 0:
-                is_change = 0
-                for ci in changes:
-                    if i in ci and j in ci:
-                        is_change = 1
-                        break
-                if not is_change:
-                    new_bond = np.linalg.norm(new_geom[i] - new_geom[j])
-                    orig_bond = np.linalg.norm(geom[i] - geom[j])
-                    if np.abs(new_bond - orig_bond) > 0.1:  # use a 0.1 Angstrom cutoff
-                        logger.debug("The bond length {} {} is not correct after modifications".format(i, j))
-                        logger.debug("Expected {}, got {}".format(orig_bond, new_bond))
-                        logger.debug("Species name: " + name)
-                        logger.debug("For the following initial geometry:\n" + gs)
-                        logger.debug("And the following change list:\n" + cs)
-                        success = 0
-
-    # check if non-bonded atoms are too close:
-    for i in range(species.natom - 1):
-        for j in range(i + 1, species.natom):
-            if bond[i][j] == 0:
-                dist = np.linalg.norm(new_geom[i] - new_geom[j])
-                try:
-                    minb = constants.st_bond[''.join(sorted([species.atom[i], species.atom[j]]))]
-                except KeyError:
-                    minb = 1.2 * (covalent_radii[atomic_numbers[species.atom[i]]] 
-                                  + covalent_radii[atomic_numbers[species.atom[j]]])
-
-                if dist < minb:
-                    logger.debug("The atoms {} {} are too close after modifications".format(i, j))
-                    logger.debug("Species name: " + name)
-                    logger.debug("For the following initial geometry:\n" + gs)
-                    logger.debug("And the following change list:\n" + cs)
-                    success = 0
-
-    return success
+                if (i, j) not in distances and abs(d - np.linalg.norm(geom[i] - geom[j])) > .1:
+                    return 0
+            elif (i, j) not in targets:
+                if d < _contact(species.atom[i], species.atom[j]):
+                    return 0
+    return 1
 
 
 def write_zmat(zmat_atom, zmat_ref, zmat, geom, atom):
@@ -326,59 +206,62 @@ def write_zmat(zmat_atom, zmat_ref, zmat, geom, atom):
         ff.write('\n')
 
 
-def get_coords(species, bond, geom, changes, mode):
-    """
-    list the (N*(N-1)) / 2 possible bond lengths and the value we optimize to
-    """
-    natom = species.natom
-    atom = species.atom
-    coords = []
-    for i in range(natom - 1):
-        for j in range(i + 1, natom):
-            is_change = 0  # the distance from i to j needs to be changed
-            change = []
-            for ci in changes:
-                if [i, j] == sorted([ci[0], ci[-2]]):
-                    is_change = 1
-                    change = ci
-            if is_change:
-                if len(change) == 3:
-                    coords.append([i, j, change[-1] ** 2, 1.]) #[atom1, atom2, value^2, 1]
-                elif len(change) == 4:
-                    # calculate the bond length that corresponds to the new angle
-                    b1 = np.linalg.norm(geom[i] - geom[change[1]])
-                    b2 = np.linalg.norm(geom[j] - geom[change[1]])
-                    a = np.radians(change[-1])
-                    d = b1 ** 2 + b2 ** 2 - 2 * b1 * b2 * np.cos(a)
-                    coords.append([i, j, d, 10]) #[atom1, atom2, value^2, 10]
-                elif len(change) == 5:
-                    # take the current interatomic distance
-                    d = np.linalg.norm(geom[i] - geom[j]) ** 2
-                    coords.append([i, j, d, 10]) #[atom1, atom2, value^2, 10]
-            else:
-                if mode == 0:
-                    d = np.linalg.norm(geom[i] - geom[j]) ** 2
-                    try:
-                        d_min = (constants.st_bond[''.join(sorted([atom[i], atom[j]]))] * 1.2) ** 2
-                    except KeyError:
-                        d_min = (1.44 * (covalent_radii[atomic_numbers[atom[i]]] 
-                                         + covalent_radii[atomic_numbers[atom[j]]])) ** 2
-                    if np.sqrt(d) < 4.:  # use a cutoff of 4 angstroms
-                        if bond[i][j] > 0:
-                            coords.append([i, j, d, 1. / d])  # use a larger weight for bonds
-                        else:
-                            # check if i and j have the same neighbor
-                            same_neighbor = 0
-                            for k in range(natom):
-                                if k != i and k != j:
-                                    if bond[i][k] > 0 and bond[j][k] > 0:
-                                        same_neighbor = 1
-                            if same_neighbor:
-                                coords.append([i, j, d, .5 / d])  # this is a shallow two-sided potential
-                            else:
-                                coords.append([i, j, d_min, 1. / d_min, 1])  # this is stronger one-sided potential
+def get_coords(species, bond, geom, changes, original):
+    """Distance targets, weighted local geometry and one-sided repulsion."""
+    connected = np.asarray(bond) > 0
+    # Keep original bonds through preliminary rotations. Requested lengths
+    # take precedence, regardless of the order of the constraints.
+    lengths = {(i, j): np.linalg.norm(original[i] - original[j])
+               for i, j in zip(*np.where(np.triu(connected, 1)))}
+    lengths.update({tuple(sorted(c[:2])): c[2] for c in changes if len(c) == 3})
+    targets = {pair: d*d for pair, d in lengths.items()}
+    for change in changes:
+        if len(change) != 4:
+            continue
+        i, k, j, degrees = change
+        ik, jk, ij = (tuple(sorted(pair)) for pair in ((i, k), (j, k), (i, j)))
+        a, b, c = lengths.get(ik), lengths.get(jk), lengths.get(ij)
+        cosine = np.cos(np.radians(degrees))
+        if c is None:
+            if a is None:
+                a = np.linalg.norm(geom[i] - geom[k])
+            if b is None:
+                b = np.linalg.norm(geom[j] - geom[k])
+            targets[ij] = a*a + b*b - 2*a*b*cosine
+        elif (a is None) != (b is None):
+            # A ring fixes the opposite side. Solve for the free leg if unique.
+            leg, fixed = (ik, b) if a is None else (jk, a)
+            if c > fixed:
+                distance = fixed*cosine + np.sqrt(c*c - fixed*fixed*(1 - cosine*cosine))
+                targets[leg] = distance**2
 
+    torsions = {tuple(sorted((c[0], c[3]))) for c in changes if len(c) == 5}
+    radii = [covalent_radii[atomic_numbers[a]] for a in species.atom]
+    coords = []
+    for i, j in zip(*np.triu_indices(species.natom, 1)):
+        if (i, j) in targets:
+            coords.append([i, j, targets[i, j], 10.])
+            continue
+        d2 = np.sum((geom[i] - geom[j])**2)
+        if d2 >= 16.:
+            continue
+        # Even two atoms with a common neighbor can collide during a ring fold.
+        coords.append([i, j, (radii[i] + radii[j])**2, 10., 1])
+        if (i, j) in torsions:
+            continue
+        if (connected[i] & connected[j]).any():
+            coords.append([i, j, d2, .5 / d2])
+        else:
+            limit = (1.2 * _contact(species.atom[i], species.atom[j]))**2
+            coords.append([i, j, limit, 1. / limit, 1])
     return coords
+
+
+def _contact(a, b):
+    limit = constants.st_bond.get(''.join(sorted([a, b])))
+    if limit is None:
+        return 1.2 * (covalent_radii[atomic_numbers[a]] + covalent_radii[atomic_numbers[b]])
+    return limit
 
 
 def divide_atoms(ati, atj, bond, natom, atom):

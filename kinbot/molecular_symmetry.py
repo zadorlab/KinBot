@@ -141,16 +141,22 @@ def _preserves_resonance(species, order):
     return mapped == states
 
 
-def proper_fit_errors(left, right):
-    """Per-atom distances after translation and a proper Kabsch rotation."""
+def proper_fit(left, right):
+    """Align left onto right by translation and a proper Kabsch rotation."""
     left = np.asarray(left, dtype=float)
     right = np.asarray(right, dtype=float)
     left = left - left.mean(axis=0)
-    right = right - right.mean(axis=0)
+    center = right.mean(axis=0)
+    right = right - center
     u, _, vt = np.linalg.svd(left.T @ right)
     correction = np.eye(3)
     correction[2, 2] = np.linalg.det(u @ vt)
-    return np.linalg.norm(left @ u @ correction @ vt - right, axis=1)
+    return left @ u @ correction @ vt + center
+
+
+def proper_fit_errors(left, right):
+    """Per-atom distances after translation and a proper Kabsch rotation."""
+    return np.linalg.norm(proper_fit(left, right) - right, axis=1)
 
 
 def proper_rmsd(left, right):

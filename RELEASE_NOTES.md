@@ -1,5 +1,30 @@
 # Unreleased
 
+## Reaction paths and QC workers
+
+KinBot fits signed torsions and ring puckers, using requested bond lengths
+to fit angles. If a rotation fails validation, the fit restarts from the
+original coordinates. A missed constraint warns and the search continues.
+
+Gaussian and Sella optimize products only from accepted IRC points.
+Gaussian restores the starting checkpoint for an IRC retry. A failed
+retry preserves the first usable path. Earlier product coordinates
+can identify fragments without inheriting the final energy or spectrum.
+
+Gaussian checks SCF convergence across all calculation steps. In
+`calc_kwargs`, set `scf_recovery`, `atomic_scf_symmetry` or
+`diatomic_scf_symmetry` to `false` to disable that option. A retry saves
+the failed inputs per job and retains the theory and convergence threshold.
+
+Gaussian `calc_kwargs` replace scalar settings and merge compound keywords.
+For ORCA, Q-Chem and UMA, each override replaces the whole value, so an
+ORCA `orcasimpleinput` override must include the method and basis.
+
+Sella retries ring conformers and IRC products once in the other coordinate
+system after optimizer failures. Bimolecular Sella IRCs use `irc_maxpoints`
+(default 30, previously fixed at 100). Offline UMA snapshots need the
+checkpoint and its matching atomic and elemental reference tables.
+
 ## Frequency projection and MESS assembly
 
 Vibrational projection now uses a deterministic mass-weighted basis. Invalid

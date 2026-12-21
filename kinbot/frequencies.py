@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import shutil
 import logging
 import numpy as np
@@ -333,21 +335,13 @@ def skip_rotor(name, rot):
 
 def calc_vibrations(mol, label):
     # this is a frequency calculator when ASE is used
-    mol.calc.label = f'{label}_vib'
+    mol.calc.label = os.path.basename(label) + '_vib'
     if 'chk' in mol.calc.parameters:
         del mol.calc.parameters['chk']
     from kinbot.ase_modules.calculators.gaussian import Gaussian
     if isinstance(mol.calc, Gaussian):
-        # Displacements run without the optimization checkpoint. Keep
-        # other guess options, but do not ask Gaussian to read that file.
-        guess = mol.calc.parameters.get('guess')
-        if isinstance(guess, str):
-            options = [option.strip() for option in guess.strip('()').split(',')
-                       if option.strip().lower() != 'read']
-            if options:
-                mol.calc.parameters['guess'] = ','.join(options)
-            else:
-                mol.calc.parameters.pop('guess', None)
+        from kinbot.gaussian_input import fresh_guess
+        fresh_guess(mol.calc.parameters)
     # Compute frequencies in a separate temporary directory to avoid
     # conflicts accessing the cache in parallel calculations.
     if not os.path.isdir(f'{label}_vib'):
@@ -390,18 +384,28 @@ def profile_vibrations(mol, label, mode='auto'):
     The native Hessian is read from the checkpoint by QuantumChemistry later.
     """
     if mode != 'native_hessian':
-        return calc_vibrations(mol, os.path.basename(label))
+        job = Path(label)
+        with TemporaryDirectory(dir=job.parent, prefix='vib-') as tmp:
+            result = calc_vibrations(mol, str(Path(tmp) / job.name))
+            modes = Path(tmp) / (job.name + '_vib') / 'vib.xyz'
+            if result[0] is not None and modes.is_file():
+                shutil.copy2(modes, label + '_vib.xyz')
+            return result
     from kinbot.ase_modules.calculators.gaussian import Gaussian
     from kinbot import reader_gauss
     from kinbot.utils import iowait
     if not isinstance(mol.calc, Gaussian):
         raise ValueError('Native Hessians after Sella require Gaussian.')
-    kwargs = dict(mol.calc.parameters)
-    for key in ('force', 'opt', 'guess', 'geom'):
-        kwargs.pop(key, None)
+    from kinbot.gaussian_input import fresh_guess
+    kwargs = {key: value for key, value in mol.calc.parameters.items()
+              if key.lower() not in {'force', 'opt', 'geom'}}
+    fresh_guess(kwargs)
     kwargs.update(freq='', chk=os.path.basename(label))
     mol.calc = Gaussian(label=label, command=mol.calc.command, **kwargs)
     mol.get_potential_energy()
     iowait(label + '.log', 'gauss')
-    return (reader_gauss.read_freq(label + '.log', mol.get_chemical_symbols()),
-            reader_gauss.read_zpe(label + '.log'), None)
+    freqs = reader_gauss.read_freq(label + '.log', mol.get_chemical_symbols())
+    zpe = reader_gauss.read_zpe(label + '.log')
+    if not np.isfinite(zpe) or not np.isfinite(freqs).all():
+        raise ValueError(f'{label}: non-finite Gaussian frequencies or zero-point energy')
+    return freqs, zpe, None
